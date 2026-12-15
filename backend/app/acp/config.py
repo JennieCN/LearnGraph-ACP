@@ -234,6 +234,7 @@ class ACPSettings:
     include_default_customizations: bool = False
     subprocess_buffer_limit: int = 16 * 1024 * 1024
     idle_ttl_seconds: int = 1800
+    idle_reaper_interval_seconds: float = 60.0
     max_sessions: int = 8
 
     @classmethod
@@ -250,6 +251,12 @@ class ACPSettings:
             ),
             idle_ttl_seconds=int(
                 os.environ.get("LEARNGRAPH_ACP_IDLE_TTL_SECONDS", "1800")
+            ),
+            idle_reaper_interval_seconds=max(
+                0.05,
+                float(
+                    os.environ.get("LEARNGRAPH_ACP_REAPER_INTERVAL_SECONDS", "60")
+                ),
             ),
             max_sessions=int(
                 os.environ.get("LEARNGRAPH_ACP_MAX_SESSIONS", "8")

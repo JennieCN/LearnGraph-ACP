@@ -483,34 +483,12 @@ def run_subapp_event_agent_once(payload: dict[str, Any]) -> bool:
                 idempotency_key=idempotency_key,
                 last_event_id=None,
             )
-            from app.acp import (
-                ACPChatStreamRunner,
-                get_acp_runtime,
-                install_acp_runtime,
-                is_acp_provider,
-            )
-
-            if is_acp_provider(service.model_provider):
-                if get_acp_runtime() is None:
-                    install_acp_runtime()
-                runner = ACPChatStreamRunner(
-                    service,
-                    permissions=context.permissions,
-                    auth_session_id=context.principal.session_id,
-                )
-                for _ in runner.create_stream(
-                    session.chat_session_id or "",
-                    request,
-                    idempotency_key=idempotency_key,
-                ):
-                    pass
-            else:
-                for _ in service.create_stream(
-                    session.chat_session_id or "",
-                    request,
-                    idempotency_key=idempotency_key,
-                ):
-                    pass
+            for _ in service.create_stream(
+                session.chat_session_id or "",
+                request,
+                idempotency_key=idempotency_key,
+            ):
+                pass
 
             submission = db.scalar(
                 select(MessageSubmission).where(

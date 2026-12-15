@@ -62,8 +62,39 @@ def binding_for(db: Session, provider: ProviderConfig) -> str:
     return _binding_payload_for(provider, secret, reference)
 
 
+def _is_acp_managed_balance(provider: ProviderConfig) -> bool:
+    return provider.provider_type == "antigravity_acp"
+
+
+def _acp_managed_balance_result() -> dict:
+    return {
+        "vendor": "antigravity_acp",
+        "vendor_label": "Antigravity ACP",
+        "is_available": True,
+        "balance_infos": [],
+        "notice": "本地 Antigravity ACP 账号托管，无需 HTTP 余额探测（可通过 agy usage 查看订阅额度）",
+        "queried_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _acp_managed_balance_status(provider: ProviderConfig) -> dict:
+    return {
+        "provider_id": provider.id,
+        "state": "ready",
+        "method_id": "antigravity_acp:managed",
+        "last_result": _acp_managed_balance_result(),
+        "last_attempt_at": None,
+        "next_query_at": None,
+        "last_error": None,
+        "auto_refresh_enabled": False,
+        "request_count": 0,
+    }
+
+
 def enqueue_initial(service, provider: ProviderConfig) -> None:
     # Called before create() commits: provider, secret and pending state are atomic.
+    if _is_acp_managed_balance(provider):
+        return
     service.db.flush()
     if service.db.get(ProviderBalanceState, provider.id) is None:
         service.db.add(ProviderBalanceState(
@@ -150,6 +181,9 @@ def statuses_for(service, providers: list[ProviderConfig] | None = None) -> list
     now = time.time()
     result: list[dict] = []
     for provider in items:
+        if _is_acp_managed_balance(provider):
+            result.append(_acp_managed_balance_status(provider))
+            continue
         row = rows_by_id.get(provider.id)
         if row and row.state != "invalidated":
             label = (provider.capabilities or {}).get("balance_access_key_reference")
@@ -166,6 +200,8 @@ def statuses_for(service, providers: list[ProviderConfig] | None = None) -> list
 
 def status_for(service, provider_id: str) -> dict:
     provider = service.providers.require(provider_id, "provider")
+    if _is_acp_managed_balance(provider):
+        return _acp_managed_balance_status(provider)
     row = service.db.get(ProviderBalanceState, provider.id)
     if row and row.state != "invalidated" and row.binding != binding_for(service.db, provider):
         invalidate(service, provider_id)
@@ -194,6 +230,8 @@ def status_for(service, provider_id: str) -> dict:
 
 def request_discovery(service, provider_id: str) -> dict:
     provider = service.providers.require(provider_id, "provider")
+    if _is_acp_managed_balance(provider):
+        return _acp_managed_balance_status(provider)
     current = status_for(service, provider.id)
     row = service.db.get(ProviderBalanceState, provider.id)
     if row and row.state in {"pending", "running"}:
@@ -329,6 +367,8 @@ class BudgetTransport(httpx.BaseTransport):
 
 def run_balance(service, provider_id: str, *, automatic=False, transport=None) -> dict | None:
     provider = service.providers.require(provider_id, "provider")
+    if _is_acp_managed_balance(provider):
+        return None if automatic else _acp_managed_balance_result()
     view = status_for(service, provider_id)
     row = service.db.get(ProviderBalanceState, provider_id)
     if not row or row.state not in {"pending", "ready"}:
@@ -443,10 +483,13 @@ def _tick() -> None:
         ).values(state="interrupted", run_token=None, next_query_at=None,
                  last_error="上次查询中断，已停止自动尝试"))
         db.commit()
-        row = db.scalar(select(ProviderBalanceState).join(ProviderConfig, ProviderConfig.id == ProviderBalanceState.provider_id).where(or_(
-            (ProviderBalanceState.state == "pending") & ProviderBalanceState.consumed.is_(False),
-            (ProviderBalanceState.state == "ready") & (ProviderBalanceState.next_query_at <= now) & ProviderConfig.enabled.is_(True),
-        )).order_by(ProviderBalanceState.last_attempt_at.asc()).limit(1))
+        row = db.scalar(select(ProviderBalanceState).join(ProviderConfig, ProviderConfig.id == ProviderBalanceState.provider_id).where(
+            ProviderConfig.provider_type != "antigravity_acp",
+            or_(
+                (ProviderBalanceState.state == "pending") & ProviderBalanceState.consumed.is_(False),
+                (ProviderBalanceState.state == "ready") & (ProviderBalanceState.next_query_at <= now) & ProviderConfig.enabled.is_(True),
+            ),
+        ).order_by(ProviderBalanceState.last_attempt_at.asc()).limit(1))
         if row:
             service = ProviderService(db, row.workspace_id, row.actor_id, get_settings())
             run_balance(service, row.provider_id, automatic=True)

@@ -412,21 +412,6 @@ def _detached_message_stream(
                         agent_mode=payload.agent_mode,
                     )
                     worker_service.location_resolver = location_resolver
-                    from app.acp import ACPChatStreamRunner, is_acp_provider
-
-                    if is_acp_provider(worker_service.model_provider):
-                        runner = ACPChatStreamRunner(
-                            worker_service,
-                            permissions=worker_context.permissions,
-                            auth_session_id=worker_context.principal.session_id,
-                        )
-                        yield from runner.create_stream(
-                            session_id,
-                            payload,
-                            idempotency_key=idempotency_key,
-                            last_event_id=last_event_id,
-                        )
-                        return
                 yield from worker_service.create_stream(
                     session_id,
                     payload,
@@ -485,20 +470,6 @@ def _detached_retry_stream(
                     search_route=payload.search_route,
                 )
                 worker_service.location_resolver = location_resolver
-                from app.acp import ACPChatStreamRunner, is_acp_provider
-
-                if is_acp_provider(worker_service.model_provider):
-                    runner = ACPChatStreamRunner(
-                        worker_service,
-                        permissions=worker_context.permissions,
-                        auth_session_id=worker_context.principal.session_id,
-                    )
-                    yield from runner.retry_message(
-                        session_id,
-                        message_id,
-                        payload,
-                    )
-                    return
                 yield from worker_service.retry_message(
                     session_id,
                     message_id,
@@ -2163,7 +2134,7 @@ def execute_turn_checkpoint_rewind(
         )
     except Exception:
         sandbox_svc = None
-    return CheckpointRewindResultView.model_validate(
+    result = CheckpointRewindResultView.model_validate(
         svc.execute_rewind(
             session_id,
             turn_id,
@@ -2172,6 +2143,10 @@ def execute_turn_checkpoint_rewind(
             sandbox_service=sandbox_svc,
         )
     )
+    from app.acp import reset_acp_session
+
+    reset_acp_session(session_id)
+    return result
 
 
 @router.post("/{session_id}/messages/{message_id}/retry")

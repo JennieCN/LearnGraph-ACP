@@ -1495,3 +1495,619 @@ def test_acp_web_search_preflight_route_and_tool_ergonomics(parity_env):
         assert _is_configured_fake_ip_address(lan_ip) is False
     assert is_cloud_metadata_address(meta_ip) is True
 
+
+# --------------------------------------------------------------------------- #
+# 8. Multi-Turn Consistency (Watermark, Cross-Model, Retry, Branch, Compact, Rewind)
+# --------------------------------------------------------------------------- #
+
+
+def test_acp_multiturn_consistency_watermark_retry_branch_compact_and_rewind(
+    parity_env: dict[str, Any],
+) -> None:
+    """P0-2: Verify cross-model switch, retry, branch lineage, compact, and rewind consistency."""
+    from types import SimpleNamespace
+
+    from app.acp.client import ACPSessionPool, _PooledACPSession
+    from app.acp.config import ACPSettings
+    from app.domain.models import ContextSummary
+
+    SessionFactory = parity_env["session_factory"]
+    settings = parity_env["settings"]
+    ws_id = parity_env["workspace_id"]
+    user_id = parity_env["user_id"]
+    session_id = parity_env["chat_session_id"]
+
+    # Fake pooled ACP pool that records every spawn & every prompt_builder(is_new) call.
+    spawn_counter = 0
+    destroyed_sessions: list[str] = []
+    recorded_prompts: list[tuple[bool, str]] = []
+
+    class _FakeConn:
+        async def set_config_option(self, opt_id: str, sid: str, value: str):
+            return SimpleNamespace(config_options=[])
+
+        async def prompt(self, *, session_id: str, prompt: list[Any]):
+            text = "\n".join(getattr(b, "text", "") for b in prompt)
+            recorded_prompts.append((len(text) > 2000, text))
+            return SimpleNamespace(stop_reason="end_turn", usage=None)
+
+        async def cancel(self, *, session_id: str):
+            return None
+
+    class _FakeProc:
+        returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    class _FakeCM:
+        async def __aexit__(self, *args) -> None:
+            return None
+
+    registry = TurnContextRegistry()
+    pool = ACPSessionPool(
+        ACPSettings(idle_ttl_seconds=1800),
+        registry,
+        mcp_url_provider=lambda: "",
+    )
+
+    async def _fake_spawn(chat_sid: str, *, attach_mcp: bool = True) -> _PooledACPSession:
+        nonlocal spawn_counter
+        spawn_counter += 1
+        token = registry.allocate_channel(chat_sid) if attach_mcp else None
+        return _PooledACPSession(
+            chat_session_id=chat_sid,
+            acp_session_id=f"fake-acp-{spawn_counter}",
+            channel_token=token,
+            cwd=str(parity_env["tmp_path"] / f"cwd-{spawn_counter}"),
+            client=LearnGraphACPClient(),
+            conn=_FakeConn(),
+            proc=_FakeProc(),
+            cm=_FakeCM(),
+            is_new_turn_pending=True,
+        )
+
+    orig_destroy = pool._destroy_entry
+
+    async def _tracked_destroy(entry: _PooledACPSession) -> None:
+        destroyed_sessions.append(entry.acp_session_id)
+        await orig_destroy(entry)
+
+    pool._spawn_session = _fake_spawn  # type: ignore[method-assign]
+    pool._destroy_entry = _tracked_destroy  # type: ignore[method-assign]
+    pool.start()
+
+    try:
+        provider = ACPModelProvider(provider_id="prov-acp-consist", model_id=ACP_DEFAULT_MODEL)
+        with SessionFactory() as db:
+            chat = ChatService(db, ws_id, user_id, provider, settings=settings)
+            runner = ACPChatStreamRunner(
+                chat,
+                acp_pool=pool,
+                permissions=parity_env["permissions"],
+                auth_session_id="auth-consist",
+            )
+
+            # Turn 1: cold spawn (#1)
+            list(runner.create_stream(session_id, MessageCreateRequest(content="第一轮问题", agent_mode=True)))
+            assert spawn_counter == 1
+            assert recorded_prompts[-1][0] is True
+
+            # Turn 2: watermark matches -> reuses warm session (#1), no respawn!
+            list(runner.create_stream(session_id, MessageCreateRequest(content="第二轮追问", agent_mode=True)))
+            assert spawn_counter == 1
+            assert recorded_prompts[-1][0] is False
+
+            # Simulate Turn 3 answered by another model (e.g. Google Gemini) directly in DB
+            ext_user = Message(
+                workspace_id=ws_id,
+                session_id=session_id,
+                role="user",
+                version=1,
+                status="completed",
+                content="第三轮用 Gemini 问的独特暗号 GEMINI_TOKEN_42",
+                parts=[],
+            )
+            db.add(ext_user)
+            db.flush()
+            ext_asst = Message(
+                workspace_id=ws_id,
+                session_id=session_id,
+                parent_message_id=ext_user.id,
+                role="assistant",
+                version=1,
+                status="completed",
+                content="Gemini 回复：收到了暗号 GEMINI_TOKEN_42",
+                parts=[],
+            )
+            db.add(ext_asst)
+            db.flush()
+            ext_ver = MessageVersion(
+                workspace_id=ws_id,
+                message_id=ext_asst.id,
+                version=1,
+                status="completed",
+                provider_trace={"provider_type": "gemini"},
+            )
+            db.add(ext_ver)
+            db.commit()
+
+            # Turn 4: ACP detects watermark mismatch -> destroys #1, spawns #2, injects Gemini turn!
+            list(runner.create_stream(session_id, MessageCreateRequest(content="第四轮切回 ACP", agent_mode=True)))
+            assert spawn_counter == 2
+            assert "fake-acp-1" in destroyed_sessions
+            assert recorded_prompts[-1][0] is True
+            assert "GEMINI_TOKEN_42" in recorded_prompts[-1][1]
+
+            # Retry: explicitly resets session (#2 destroyed, #3 spawned) and excludes retried turn
+            last_asst = db.scalar(
+                select(Message)
+                .where(Message.session_id == session_id, Message.role == "assistant")
+                .order_by(Message.created_at.desc(), Message.id.desc())
+                .limit(1)
+            )
+            assert last_asst is not None
+            list(runner.retry_message(session_id, last_asst.id))
+            assert spawn_counter == 3
+            assert "fake-acp-2" in destroyed_sessions
+
+            # Branched session: cold-start _build_session_context_summary inherits parent timeline
+            branch_session = ChatSession(
+                id=f"branch-{uuid4().hex[:8]}",
+                workspace_id=ws_id,
+                title="Branched Session",
+                status="active",
+                session_kind="branch",
+                parent_session_id=session_id,
+                source_message_id=ext_asst.id,
+            )
+            db.add(branch_session)
+            db.commit()
+            branch_summary = runner._build_session_context_summary(
+                branch_session,
+                node_ids=[],
+                attached_files=[],
+                exclude_message_ids=set(),
+            )
+            assert "GEMINI_TOKEN_42" in branch_summary
+
+            # Compact context: invokes reset_acp_session and cold-start injects ContextSummary + uncovered msgs
+            reset_calls: list[str] = []
+            with patch("app.acp.reset_acp_session", side_effect=lambda sid: reset_calls.append(sid) or True):
+                compact_res = chat.compact_context(session_id, force=True)
+            assert compact_res["skipped"] is False
+            assert session_id in reset_calls
+
+            after_compact_msg = Message(
+                workspace_id=ws_id,
+                session_id=session_id,
+                role="user",
+                version=1,
+                status="completed",
+                content="压缩之后的新消息 POST_COMPACT_MARKER",
+                parts=[],
+            )
+            db.add(after_compact_msg)
+            db.commit()
+
+            sess_row = db.get(ChatSession, session_id)
+            assert sess_row is not None
+            compacted_summary = runner._build_session_context_summary(
+                sess_row,
+                node_ids=[],
+                attached_files=[],
+                exclude_message_ids=set(),
+            )
+            assert "历史对话压缩摘要" in compacted_summary
+            assert "POST_COMPACT_MARKER" in compacted_summary
+
+            # Rewind router endpoint explicitly calls reset_acp_session
+            from app.api.routers.chat import execute_turn_checkpoint_rewind
+
+            rewind_resets: list[str] = []
+            ws_obj = db.get(Workspace, ws_id)
+            assert ws_obj is not None
+            ctx = WorkspaceContext(
+                principal=Principal(
+                    user_id=user_id,
+                    username="parity_user",
+                    tenant_id=parity_env["tenant_id"],
+                    session_id="sid-rewind",
+                    display_name="Parity User",
+                    is_system_admin=True,
+                    must_change_password=False,
+                ),
+                workspace=ws_obj,
+                permissions=parity_env["permissions"],
+            )
+            fake_rewind_view = {
+                "chat_session_id": session_id,
+                "turn_id": "turn-1",
+                "restored_paths": [],
+                "deleted_paths": [],
+                "skipped_paths": [],
+                "conflicts": [],
+            }
+            with (
+                patch("app.api.routers.chat.require_session_access", return_value=None),
+                patch(
+                    "app.api.routers.chat.SandboxCheckpointService.execute_rewind",
+                    return_value=fake_rewind_view,
+                ),
+                patch(
+                    "app.acp.reset_acp_session",
+                    side_effect=lambda sid: rewind_resets.append(sid) or True,
+                ),
+            ):
+                execute_turn_checkpoint_rewind(session_id, "turn-1", db, ctx, settings)
+            assert rewind_resets == [session_id]
+    finally:
+        asyncio.run(pool.close_all())
+
+
+# --------------------------------------------------------------------------- #
+# 9. Frontend 6 Input Contexts, Navigation, 3 Post-Turn Hooks, Prompt Slimming & Node Titles
+# --------------------------------------------------------------------------- #
+
+
+def test_acp_runner_frontend_contexts_navigation_hooks_and_prompt_slimming(
+    parity_env: dict[str, Any],
+) -> None:
+    """P0-4, P1-1, P1-3: 6 frontend contexts, quick nav, 3 post-turn hooks, slim prompt, node titles."""
+    from app.domain.models import Goal, Graph, GraphEdge, GraphNode
+    from app.domain.schemas.chat import (
+        ConversationReference,
+        DocumentSelectionContext,
+        MessageSelectionContext,
+        WorkspaceActiveResource,
+        WorkspaceContextSnapshot,
+        WorkspacePinnedReference,
+    )
+    from app.domain.schemas.stream_ui import UIAction
+
+    SessionFactory = parity_env["session_factory"]
+    settings = parity_env["settings"]
+    ws_id = parity_env["workspace_id"]
+    user_id = parity_env["user_id"]
+    session_id = parity_env["chat_session_id"]
+
+    from app.core.sqlite_document_projection import ensure_document_fts_locators
+
+    with parity_env["engine"].begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5("
+            "chunk_id UNINDEXED, workspace_id UNINDEXED, file_id UNINDEXED, content)"
+        )
+        ensure_document_fts_locators(conn)
+
+    with SessionFactory() as db:
+        # Prepare: a second session for conversation_reference, a message for selection_context,
+        # a FileRecord for document_selection & workspace seeding, and a 2-node graph for navigation + titles.
+        other_sess = ChatSession(
+            id=f"ref-sess-{uuid4().hex[:8]}",
+            workspace_id=ws_id,
+            title="Reference Session",
+            status="active",
+        )
+        db.add(other_sess)
+        ref_msg = Message(
+            workspace_id=ws_id,
+            session_id=other_sess.id,
+            role="assistant",
+            version=1,
+            status="completed",
+            content="跨会话参考结论 CROSS_REF_777",
+            parts=[],
+        )
+        db.add(ref_msg)
+
+        prior_msg = Message(
+            workspace_id=ws_id,
+            session_id=session_id,
+            role="assistant",
+            version=1,
+            status="completed",
+            content="这里是前文，中间包含引用目标句子 TARGET_QUOTE_888，这里是后文。",
+            parts=[],
+        )
+        db.add(prior_msg)
+
+        doc_path = parity_env["tmp_path"] / "notes.txt"
+        doc_path.write_text("重要文档段落内容 DOC_SEL_999", encoding="utf-8")
+        doc_file = FileRecord(
+            id=f"file-{uuid4().hex[:8]}",
+            workspace_id=ws_id,
+            created_by=user_id,
+            original_name="notes.txt",
+            object_key=f"uploads/{ws_id}/notes.txt",
+            mime_type="text/plain",
+            size_bytes=doc_path.stat().st_size,
+            sha256="a" * 64,
+            storage_status="stored",
+            parse_status="indexed",
+        )
+        db.add(doc_file)
+
+        goal = Goal(
+            id=f"goal-{uuid4().hex[:8]}",
+            workspace_id=ws_id,
+            title="动态规划学习目标",
+            raw_prompt="系统学习动态规划与背包问题",
+            status="confirmed",
+        )
+        db.add(goal)
+        graph = Graph(
+            id=f"graph-{uuid4().hex[:8]}",
+            workspace_id=ws_id,
+            goal_id=goal.id,
+            title="算法图谱",
+            status="active",
+            revision=1,
+        )
+        db.add(graph)
+        node1 = GraphNode(
+            id=f"node-1-{uuid4().hex[:6]}",
+            workspace_id=ws_id,
+            graph_id=graph.id,
+            label="动态规划基础",
+            description="讲解最优子结构与状态转移方程的核心思想",
+            node_type="root",
+        )
+        node2 = GraphNode(
+            id=f"node-2-{uuid4().hex[:6]}",
+            workspace_id=ws_id,
+            graph_id=graph.id,
+            label="背包问题进阶",
+            description="0-1 背包与完全背包的状态压缩技巧",
+            node_type="concept",
+        )
+        db.add_all([node1, node2])
+        db.add(
+            GraphEdge(
+                id=f"edge-{uuid4().hex[:8]}",
+                workspace_id=ws_id,
+                graph_id=graph.id,
+                source_node_id=node1.id,
+                target_node_id=node2.id,
+                relation="contains",
+            )
+        )
+        sess = db.get(ChatSession, session_id)
+        assert sess is not None
+        sess.graph_id = graph.id
+        sess.context_capsule = {"current_node_id": node1.id}
+        db.commit()
+
+        provider = ACPModelProvider(provider_id="prov-acp-ctx", model_id=ACP_DEFAULT_MODEL)
+        chat = ChatService(db, ws_id, user_id, provider, settings=settings)
+
+        # P1-1: Verify slimmed first-turn prompt size & preserved protocol contracts
+        runner_for_prompt = ACPChatStreamRunner(chat, permissions=parity_env["permissions"])
+        slim_prompt = runner_for_prompt._build_acp_system_prompt(
+            session_id=session_id,
+            user_text="测试",
+            node_ids=[],
+            file_ids=[],
+            goal_mode=False,
+            web_search_enabled=False,
+            search_route="disabled",
+            allowed_domains=[],
+        )
+        assert len(slim_prompt) < 6000, f"Prompt should be slimmed (<6000), got {len(slim_prompt)}"
+        for required_token in (
+            ":::svg",
+            "lg_ui_stream",
+            "lg_canvas_magic_card",
+            "action='contract'",
+            "lg_graph_create",
+            "lg_capability_search",
+        ):
+            assert required_token in slim_prompt
+
+        # Capture prompt blocks & turn_hint + verify all 6 contexts + 2 completion hooks
+        captured_prompts: list[str] = []
+        memory_calls: list[tuple[str, str, str, str]] = []
+        drain_calls: list[tuple[str, str]] = []
+        seed_calls: list[list[str]] = []
+
+        def _fake_stream(turn_ctx, prompt_blocks, model_id, thinking_mode, cancel_check):
+            captured_prompts.append("\n".join(getattr(b, "text", "") for b in prompt_blocks))
+            yield {"type": "text_delta", "text": "已完整收到所有上下文。"}
+            yield {"type": "prompt_completed", "stop_reason": "end_turn", "usage": {}}
+
+        runner = ACPChatStreamRunner(
+            chat,
+            permissions=parity_env["permissions"],
+            event_stream_override=_fake_stream,
+        )
+
+        payload = MessageCreateRequest(
+            content="请结合选区、引用和工作区上下文解答",
+            agent_mode=True,
+            node_ids=[node1.id],
+            file_ids=[doc_file.id],
+            document_selection=DocumentSelectionContext(
+                file_id=doc_file.id,
+                document_revision_id="rev-doc-1",
+                selected_text="DOC_SEL_999",
+                selected_text_hash="0" * 64,
+                locator={"locator_label": "第 1 段"},
+            ),
+            selection_context=MessageSelectionContext(
+                source_message_id=prior_msg.id,
+                selected_text="TARGET_QUOTE_888",
+            ),
+            conversation_reference=ConversationReference(
+                session_id=other_sess.id,
+                message_ids=[ref_msg.id],
+            ),
+            workspace_context=WorkspaceContextSnapshot(
+                active_resource=WorkspaceActiveResource(
+                    id=doc_file.id,
+                    kind="file",
+                    title="notes.txt",
+                ),
+                pinned_references=[
+                    WorkspacePinnedReference(
+                        resource_id=doc_file.id,
+                        kind="file",
+                        title="notes.txt",
+                        selected_text="PINNED_WORKSPACE_555",
+                    )
+                ],
+            ),
+            ui_action=UIAction(
+                part_id="part-ui-1",
+                revision=1,
+                action="document.block.explain",
+                block_id="blk-1",
+            ),
+        )
+
+        with (
+            patch.object(
+                chat,
+                "_seed_agent_workspace_inputs",
+                side_effect=lambda sid, files: seed_calls.append([f.id for f in files])
+                or ["工作区已注入附件: inputs/notes.txt"],
+            ),
+            patch(
+                "app.services.stream_ui.action_prompt",
+                return_value="UI_ACTION_PROMPT_666: 用户点击了选择方案 A",
+            ),
+            patch(
+                "app.services.durable_queue.enqueue_memory_extraction",
+                side_effect=lambda ws, sid, actor, mid: memory_calls.append((ws, sid, actor, mid)),
+            ),
+            patch(
+                "app.services.queued_turns.schedule_queued_turn_drain",
+                side_effect=lambda _db, ws, sid: drain_calls.append((ws, sid)),
+            ),
+        ):
+            raw_sse = list(runner.create_stream(session_id, payload))
+
+        assert _parse_sse(raw_sse)[-1][0] == "message.completed"
+        assert len(captured_prompts) == 1
+        prompt_str = captured_prompts[0]
+        assert "DOC_SEL_999" in prompt_str
+        assert "TARGET_QUOTE_888" in prompt_str
+        assert "CROSS_REF_777" in prompt_str
+        assert "PINNED_WORKSPACE_555" in prompt_str
+        assert "UI_ACTION_PROMPT_666" in prompt_str
+        assert "inputs/notes.txt" in prompt_str
+        assert seed_calls == [[doc_file.id]]
+
+        # Persisted user message parts include document_selection & selection_quote
+        user_msg = db.scalar(
+            select(Message)
+            .where(Message.session_id == session_id, Message.role == "user")
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(1)
+        )
+        assert user_msg is not None
+        part_types = {p.get("type") for p in (user_msg.parts or [])}
+        assert "document_selection" in part_types
+        assert "selection_quote" in part_types
+        assert "attachment" in part_types
+        assert (user_msg.provider_trace or {}).get("ui_action", {}).get("block_id") == "blk-1"
+
+        # Completion hooks fired
+        assert len(memory_calls) == 1
+        assert memory_calls[0][1] == session_id
+        assert drain_calls == [(ws_id, session_id)]
+
+        # P1-3: Non-first-turn turn_hint includes GraphNode label & description (not only UUID)
+        built_warm = runner._build_prompt_blocks(
+            is_new_session=False,
+            system_prompt=slim_prompt,
+            user_text="继续讲",
+            context_summary="",
+            turn_hint=f"选中节点: {node1.label} (id={node1.id}, 说明: {node1.description})",
+            image_blocks=[],
+        )
+        assert "动态规划基础" in built_warm[0].text
+        assert "最优子结构" in built_warm[0].text
+
+        # Verify actual runner turn_hint built inside _execute_acp_turn for non-first turn
+        captured_turn_hints: list[str] = []
+        orig_build_blocks = runner._build_prompt_blocks
+
+        def _spy_build_blocks(**kwargs):
+            captured_turn_hints.append(kwargs.get("turn_hint", ""))
+            return orig_build_blocks(**kwargs)
+
+        with patch.object(runner, "_build_prompt_blocks", side_effect=_spy_build_blocks):
+            list(
+                runner.create_stream(
+                    session_id,
+                    MessageCreateRequest(content="再展开一点", agent_mode=True, node_ids=[node1.id]),
+                )
+            )
+        assert captured_turn_hints
+        assert "动态规划基础" in captured_turn_hints[-1]
+        assert "最优子结构" in captured_turn_hints[-1]
+
+        # Learning-path quick navigation ("下一节") updates session.current_node_id to node2
+        with patch(
+            "app.services.study_guidance.study_route",
+            return_value=(node2, node2),
+        ):
+            list(
+                runner.create_stream(
+                    session_id,
+                    MessageCreateRequest(content="下一节", agent_mode=True),
+                )
+            )
+        db.refresh(sess)
+        assert sess.current_node_id == node2.id
+
+        # 3rd post-turn hook: GeneratorExit triggers acp cancel & converges DB streaming status
+        cancelled_sids: list[str] = []
+
+        def _slow_stream(turn_ctx, prompt_blocks, model_id, thinking_mode, cancel_check):
+            yield {"type": "text_delta", "text": "部分输出"}
+            yield {"type": "text_delta", "text": "第二段输出"}
+            yield {"type": "prompt_completed", "stop_reason": "end_turn", "usage": {}}
+
+        disconnect_runner = ACPChatStreamRunner(
+            chat,
+            permissions=parity_env["permissions"],
+            event_stream_override=_slow_stream,
+        )
+        with patch.object(
+            disconnect_runner,
+            "_cancel_session",
+            side_effect=lambda sid: cancelled_sids.append(sid),
+        ):
+            gen = disconnect_runner.create_stream(
+                session_id,
+                MessageCreateRequest(content="客户端中途断开测试", agent_mode=True),
+                idempotency_key=f"disconnect-{uuid4().hex[:8]}",
+            )
+            # Pull a couple of SSE frames, then abruptly close generator (triggers GeneratorExit)
+            first_chunk = next(gen)
+            assert first_chunk
+            gen.close()
+
+        assert cancelled_sids == [session_id]
+        latest_asst = db.scalar(
+            select(Message)
+            .where(Message.session_id == session_id, Message.role == "assistant")
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(1)
+        )
+        assert latest_asst is not None
+        assert latest_asst.status == "cancelled"
+        latest_ver = db.scalar(
+            select(MessageVersion)
+            .where(MessageVersion.message_id == latest_asst.id)
+            .order_by(MessageVersion.version.desc())
+            .limit(1)
+        )
+        assert latest_ver is not None and latest_ver.status == "cancelled"
+
+

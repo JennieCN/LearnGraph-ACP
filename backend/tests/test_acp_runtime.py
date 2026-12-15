@@ -232,7 +232,7 @@ def test_catalog_factory_probe_and_discovery(isolated_env: dict[str, Any]) -> No
     assert spec.requires_secret is False
     assert spec.supports_model_discovery is True
     assert spec.supports_probe is True
-    assert spec.brand_id == "googlegemini"
+    assert spec.brand_id == "antigravity"
     assert ACP_PROVIDER_TYPE in MODEL_PROVIDER_TYPES
 
     fake_agy = _make_fake_agy(isolated_env["tmp_path"])
@@ -1035,3 +1035,422 @@ def test_acp_fastmcp_goal_aliases_and_permission_denial_log(
         assert any("denied non-LearnGraph tool call" in rec.message for rec in caplog.records)
     finally:
         registry.unregister(token)
+
+
+# --------------------------------------------------------------------------- #
+# P0-1, P0-3, P1-2, P1-3, P2-1, P2-2 Regression Tests
+# --------------------------------------------------------------------------- #
+
+
+def test_unified_chat_service_acp_dispatch_no_recursion_and_auth_passthrough(
+    isolated_env: dict[str, Any],
+) -> None:
+    """ChatService.create_stream & retry_message auto-dispatch to ACP without recursion."""
+    from unittest.mock import patch
+
+    SessionFactory = isolated_env["session_factory"]
+    settings = isolated_env["settings"]
+    ws_id = isolated_env["workspace_id"]
+    user_id = isolated_env["user_id"]
+    chat_session_id = isolated_env["chat_session_id"]
+    perms = isolated_env["permissions"]
+
+    captured: list[dict[str, Any]] = []
+
+    def _fake_stream(self_runner, sid, payload, **kwargs):
+        captured.append(
+            {
+                "op": "create",
+                "sid": sid,
+                "content": payload.content,
+                "permissions": self_runner.permissions,
+                "auth_session_id": self_runner._resolve_auth_session_id(),
+            }
+        )
+        yield "event: message.completed\ndata: {}\n\n"
+
+    def _fake_retry(self_runner, sid, mid, payload=None):
+        captured.append(
+            {
+                "op": "retry",
+                "sid": sid,
+                "mid": mid,
+                "permissions": self_runner.permissions,
+                "auth_session_id": self_runner._resolve_auth_session_id(),
+            }
+        )
+        yield "event: message.completed\ndata: {}\n\n"
+
+    acp_provider = ACPModelProvider(provider_id="prov-acp-unified", model_id=ACP_DEFAULT_MODEL)
+
+    with SessionFactory() as db:
+        svc = ChatService(
+            db,
+            ws_id,
+            user_id,
+            acp_provider,
+            settings=settings,
+            workspace_permissions=perms,
+            auth_session_id="auth-sid-unified",
+        )
+        with (
+            patch("app.acp.get_acp_runtime", return_value=object()),
+            patch.object(ACPChatStreamRunner, "create_stream", _fake_stream),
+            patch.object(ACPChatStreamRunner, "retry_message", _fake_retry),
+        ):
+            chunks = list(
+                svc.create_stream(
+                    chat_session_id,
+                    MessageCreateRequest(content="后台入口自动走 ACP", agent_mode=True),
+                )
+            )
+            assert chunks
+            retry_chunks = list(
+                svc.retry_message(
+                    chat_session_id,
+                    isolated_env["assistant_message_id"],
+                )
+            )
+            assert retry_chunks
+
+    assert len(captured) == 2
+    assert captured[0]["op"] == "create"
+    assert captured[0]["permissions"] == perms
+    assert captured[0]["auth_session_id"] == "auth-sid-unified"
+    assert captured[1]["op"] == "retry"
+    assert captured[1]["mid"] == isolated_env["assistant_message_id"]
+    assert captured[1]["auth_session_id"] == "auth-sid-unified"
+
+    # Also verify real build_chat_service carries permissions + auth_session_id for background callers.
+    from app.services.chat_service_factory import build_chat_service
+
+    with SessionFactory() as db:
+        ws = db.get(Workspace, ws_id)
+        assert ws is not None
+        ctx = WorkspaceContext(
+            principal=isolated_env["principal"],
+            workspace=ws,
+            permissions=perms,
+        )
+        with patch(
+            "app.services.chat_service_factory.model_provider_for_workspace",
+            return_value=acp_provider,
+        ):
+            built = build_chat_service(
+                db, workspace_context=ctx, settings=settings, agent_mode=False
+            )
+            assert built._resolve_acp_permissions() == perms
+            assert built._resolve_acp_auth_session_id() == isolated_env["principal"].session_id
+
+
+def test_acp_model_provider_supports_agent_tools_multimodal_and_effort_off(
+    tmp_path: Path,
+) -> None:
+    """P0-3 + P1-2: supports_agent_tools=True, native multimodal stream_chat, and effort=none."""
+    import base64
+    from io import BytesIO
+    from unittest.mock import patch
+
+    from acp.schema import ImageContentBlock, TextContentBlock
+    from PIL import Image
+
+    from app.acp.adapter import _resolve_cli_model_and_effort
+    from app.providers.ports.model import ProviderChatMessage
+    from app.voice.model_bridge import ProviderChatClient
+
+    # 1. supports_agent_tools attribute on class & instance (fixes voice/model_bridge.py)
+    provider = ACPModelProvider(provider_id="prov-acp-robust", model_id=ACP_DEFAULT_MODEL)
+    assert ACPModelProvider.supports_agent_tools is True
+    assert provider.supports_agent_tools is True
+
+    # Voice bridge accepts tools without raising "does not support tools"
+    bridge = ProviderChatClient(provider)
+    assert getattr(bridge.provider, "supports_agent_tools", False) is True
+
+    # 2. thinking_mode="off" maps to CLI "--effort none"
+    assert _resolve_cli_model_and_effort("gemini-4-neon", "off") == ("gemini-4-neon", "none")
+    assert _resolve_cli_model_and_effort("gemini-4-neon", "none") == ("gemini-4-neon", "none")
+    assert _resolve_cli_model_and_effort("gemini-4-neon", "high") == ("gemini-4-neon", "high")
+    assert _resolve_cli_model_and_effort("gemini-4-neon", "") == ("gemini-4-neon", None)
+
+    # 3. stream_chat preserves content_parts images as native ImageContentBlock via ACP
+    buf = BytesIO()
+    Image.new("RGB", (8, 8), (12, 140, 220)).save(buf, format="PNG")
+    data_uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    sent_blocks: list[Any] = []
+
+    def _fake_multimodal(blocks):
+        sent_blocks.extend(blocks)
+        yield {"type": "thought_delta", "text": "先观察图片色块"}
+        yield {"type": "text_delta", "text": "这是一张蓝色方块图片。"}
+        yield {
+            "type": "prompt_completed",
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 20, "output_tokens": 10},
+        }
+
+    with patch.object(provider, "_stream_multimodal_acp_blocks", side_effect=_fake_multimodal):
+        events = list(
+            provider.stream_chat(
+                [
+                    ProviderChatMessage(
+                        role="user",
+                        content="这张图里有什么？",
+                        content_parts=[
+                            {"type": "input_image", "image_url": data_uri},
+                        ],
+                    )
+                ]
+            )
+        )
+
+    assert any(isinstance(b, TextContentBlock) for b in sent_blocks)
+    img_blocks = [b for b in sent_blocks if isinstance(b, ImageContentBlock)]
+    assert len(img_blocks) == 1
+    assert img_blocks[0].mime_type == "image/png"
+    assert any(ev.type == "text_delta" and "蓝色方块" in (ev.content or "") for ev in events)
+    assert any(ev.type == "completed" for ev in events)
+    assert provider.last_usage.get("input_tokens") == 20
+
+
+def test_acp_session_pool_thinking_off_and_idle_reaper() -> None:
+    """P1-2: thought_level actively switches down on 'off' + background reaper cleans idle sessions."""
+    import time
+    from types import SimpleNamespace
+
+    from app.acp.client import ACPSessionPool, _PooledACPSession
+
+    class _FakeConn:
+        def __init__(self, allowed_values: list[str], initial: str = "high") -> None:
+            self.calls: list[tuple[str, str, str]] = []
+            self.allowed_values = allowed_values
+            self.initial = initial
+
+        async def set_config_option(self, opt_id: str, session_id: str, value: str):
+            self.calls.append((opt_id, session_id, value))
+            return SimpleNamespace(
+                config_options=[
+                    SimpleNamespace(
+                        id="thought_level",
+                        current_value=value,
+                        options=[SimpleNamespace(value=v) for v in self.allowed_values],
+                    )
+                ]
+            )
+
+    class _FakeProc:
+        returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    class _FakeCM:
+        def __init__(self) -> None:
+            self.exited = False
+
+        async def __aexit__(self, *args) -> None:
+            self.exited = True
+
+    # 1. thinking_mode="off" switches thought_level to "none" when allowed, else "low".
+    registry = TurnContextRegistry()
+    pool = ACPSessionPool(
+        ACPSettings(idle_ttl_seconds=1, idle_reaper_interval_seconds=0.05),
+        registry,
+        mcp_url_provider=lambda: "",
+        reaper_interval_seconds=0.05,
+    )
+
+    async def _check_thought_off() -> None:
+        conn_with_none = _FakeConn(["none", "low", "medium", "high"])
+        entry1 = _PooledACPSession(
+            chat_session_id="s-none",
+            acp_session_id="acp-1",
+            channel_token=None,
+            cwd="/tmp/nonexistent-lg-1",
+            client=LearnGraphACPClient(),
+            conn=conn_with_none,
+            proc=_FakeProc(),
+            cm=_FakeCM(),
+            current_model="gemini-4-neon",
+            current_thought_level="high",
+            config_options=[
+                SimpleNamespace(
+                    id="thought_level",
+                    current_value="high",
+                    options=[SimpleNamespace(value=v) for v in ["none", "low", "medium", "high"]],
+                )
+            ],
+        )
+        await pool._apply_model_and_effort(
+            entry1, model_id="gemini-4-neon", thinking_mode="off"
+        )
+        assert ("thought_level", "acp-1", "none") in conn_with_none.calls
+        assert entry1.current_thought_level == "none"
+
+        conn_min_low = _FakeConn(["low", "medium", "high"])
+        entry2 = _PooledACPSession(
+            chat_session_id="s-low",
+            acp_session_id="acp-2",
+            channel_token=None,
+            cwd="/tmp/nonexistent-lg-2",
+            client=LearnGraphACPClient(),
+            conn=conn_min_low,
+            proc=_FakeProc(),
+            cm=_FakeCM(),
+            current_model="gemini-4-neon",
+            current_thought_level="high",
+            config_options=[
+                SimpleNamespace(
+                    id="thought_level",
+                    current_value="high",
+                    options=[SimpleNamespace(value=v) for v in ["low", "medium", "high"]],
+                )
+            ],
+        )
+        await pool._apply_model_and_effort(
+            entry2, model_id="gemini-4-neon", thinking_mode="off"
+        )
+        assert ("thought_level", "acp-2", "low") in conn_min_low.calls
+        assert entry2.current_thought_level == "low"
+
+    asyncio.run(_check_thought_off())
+
+    # 2. Background idle reaper automatically destroys expired idle sessions.
+    pool.start()
+    try:
+        expired_cm = _FakeCM()
+        expired_proc = _FakeProc()
+        fresh_cm = _FakeCM()
+        fresh_proc = _FakeProc()
+        pool._sessions["expired-sess"] = _PooledACPSession(
+            chat_session_id="expired-sess",
+            acp_session_id="acp-exp",
+            channel_token=None,
+            cwd="/tmp/nonexistent-lg-exp",
+            client=LearnGraphACPClient(),
+            conn=_FakeConn(["low"]),
+            proc=expired_proc,
+            cm=expired_cm,
+            last_used_at=time.monotonic() - 120.0,
+        )
+        pool._sessions["fresh-sess"] = _PooledACPSession(
+            chat_session_id="fresh-sess",
+            acp_session_id="acp-fresh",
+            channel_token=None,
+            cwd="/tmp/nonexistent-lg-fresh",
+            client=LearnGraphACPClient(),
+            conn=_FakeConn(["low"]),
+            proc=fresh_proc,
+            cm=fresh_cm,
+            last_used_at=time.monotonic() + 300.0,
+        )
+        deadline = time.monotonic() + 2.0
+        while "expired-sess" in pool._sessions and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert "expired-sess" not in pool._sessions
+        assert expired_cm.exited is True
+        assert "fresh-sess" in pool._sessions
+        assert fresh_cm.exited is False
+    finally:
+        asyncio.run(pool.close_all())
+        assert fresh_cm.exited is True
+
+
+def test_acp_large_image_compression_and_budget_guard(
+    isolated_env: dict[str, Any],
+) -> None:
+    """P1-3: Oversized images (>4MB) are proportionally compressed to stay within ACP frame limits."""
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.acp.adapter import ACP_SINGLE_IMAGE_MAX_BYTES, _prepare_image_bytes_for_acp
+
+    # Create a large high-entropy PNG exceeding 4 MiB.
+    width, height = 1600, 1200
+    noise = os.urandom(width * height * 3)
+    img = Image.frombytes("RGB", (width, height), noise)
+    raw_buf = BytesIO()
+    img.save(raw_buf, format="PNG", compress_level=0)
+    raw_bytes = raw_buf.getvalue()
+    assert len(raw_bytes) > ACP_SINGLE_IMAGE_MAX_BYTES
+
+    compressed, out_mime = _prepare_image_bytes_for_acp(
+        raw_bytes, "image/png", max_bytes=ACP_SINGLE_IMAGE_MAX_BYTES
+    )
+    assert len(compressed) <= ACP_SINGLE_IMAGE_MAX_BYTES
+    assert out_mime in {"image/jpeg", "image/png"}
+    with Image.open(BytesIO(compressed)) as decoded:
+        assert decoded.width > 0 and decoded.height > 0
+
+    # Also test strict custom budget cap (e.g. 50 KB)
+    tight, tight_mime = _prepare_image_bytes_for_acp(raw_bytes, "image/png", max_bytes=50_000)
+    assert len(tight) <= 50_000
+    assert tight_mime == "image/jpeg"
+
+
+def test_acp_brand_id_and_balance_probe_skip(isolated_env: dict[str, Any]) -> None:
+    """P2-1 & P2-2: brand_id='antigravity' everywhere and no unsupported balance probe noise."""
+    from app.domain.provider_balance_models import ProviderBalanceState
+    from app.services.provider_balance_lifecycle import (
+        request_discovery,
+        run_balance,
+        status_for,
+        statuses_for,
+    )
+
+    spec = provider_type_spec(ACP_PROVIDER_TYPE)
+    assert spec is not None
+    assert spec.brand_id == "antigravity"
+
+    fake_agy = _make_fake_agy(isolated_env["tmp_path"])
+    SessionFactory = isolated_env["session_factory"]
+    settings = isolated_env["settings"]
+    ws_id = isolated_env["workspace_id"]
+    user_id = isolated_env["user_id"]
+
+    with SessionFactory() as db:
+        svc = ProviderService(db, ws_id, user_id, settings)
+        created = svc.create(
+            ProviderCreateRequest(
+                display_name="ACP Balance Skip Test",
+                provider_type=ACP_PROVIDER_TYPE,
+                capabilities={"binary_path": fake_agy},
+            ),
+            auto_probe=False,
+        )
+        assert (created.capabilities or {}).get("brand_id") == "antigravity"
+        # No pending ProviderBalanceState row should be enqueued for antigravity_acp.
+        assert db.get(ProviderBalanceState, created.id) is None
+
+        st = status_for(svc, created.id)
+        assert st["state"] == "ready"
+        assert st["method_id"] == "antigravity_acp:managed"
+        assert st["last_error"] is None
+        assert st["auto_refresh_enabled"] is False
+        assert st["last_result"]["vendor"] == "antigravity_acp"
+
+        all_statuses = statuses_for(svc, [created])
+        assert len(all_statuses) == 1
+        assert all_statuses[0]["state"] == "ready"
+        assert all_statuses[0]["last_error"] is None
+
+        disc = request_discovery(svc, created.id)
+        assert disc["state"] == "ready"
+        assert db.get(ProviderBalanceState, created.id) is None
+
+        assert run_balance(svc, created.id, automatic=True) is None
+        manual = run_balance(svc, created.id, automatic=False)
+        assert manual is not None and manual["vendor"] == "antigravity_acp"
+        direct = svc.balance(created.id)
+        assert direct["vendor"] == "antigravity_acp"
+

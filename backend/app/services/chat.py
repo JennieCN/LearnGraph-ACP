@@ -961,11 +961,15 @@ class ChatService:
         settings: Settings | None = None,
         tool_worker_factory: Callable[[Session], AgentToolRuntime] | None = None,
         image_search_provider_loader: Callable[[], object] | None = None,
+        workspace_permissions: frozenset[str] = frozenset(),
+        auth_session_id: str | None = None,
     ) -> None:
         self.db = db
         self.workspace_id = workspace_id
         self.actor_id = actor_id
         self.tenant_id = tenant_id
+        self.workspace_permissions = frozenset(workspace_permissions)
+        self.auth_session_id = (auth_session_id or "").strip()
         self.context_builder = context_builder
         # Captured from the same ContextBuilder invocation that builds the
         # provider prompt. Benchmark and diagnostic callers can use this to
@@ -1032,6 +1036,27 @@ class ChatService:
         # locked flush rolled the session back. Executed inside
         # ``_recover_pending_events`` so the inner retry honors it too.
         self._stream_redo_fn: Callable[[], None] | None = None
+
+    def _resolve_acp_permissions(self) -> frozenset[str]:
+        if self.workspace_permissions:
+            return self.workspace_permissions
+        runtime = getattr(self, "agent_tool_runtime", None)
+        extensions = getattr(runtime, "extensions", None)
+        ext_perms = getattr(extensions, "permissions", None)
+        if ext_perms:
+            return frozenset(ext_perms)
+        return frozenset()
+
+    def _resolve_acp_auth_session_id(self) -> str:
+        if self.auth_session_id:
+            return self.auth_session_id
+        runtime = getattr(self, "agent_tool_runtime", None)
+        extensions = getattr(runtime, "extensions", None)
+        principal = getattr(extensions, "principal", None)
+        sid = getattr(principal, "session_id", None)
+        if isinstance(sid, str) and sid.strip():
+            return sid.strip()
+        return ""
 
     def _ensure_model_provider_available(self) -> None:
         if getattr(self.model_provider, "available", True):
@@ -12071,6 +12096,9 @@ class ChatService:
             before_tokens=estimated,
         )
         self.db.commit()
+        from app.acp import reset_acp_session
+
+        reset_acp_session(session_id)
         return {
             "skipped": False,
             "reason": None,
@@ -13536,6 +13564,8 @@ class ChatService:
         session_id: str,
         message_id: str,
         payload: MessageRetryRequest | None = None,
+        *,
+        _skip_acp_dispatch: bool = False,
     ) -> Iterable[str]:
         retry_payload = payload or MessageRetryRequest()
         generation_started_at = utc_now()
@@ -13543,6 +13573,28 @@ class ChatService:
         session = self.sessions.require(session_id, "session")
         from app.services.managed_agent_session import bind_chat_session
         bind_chat_session(self, session_id)
+        if not _skip_acp_dispatch:
+            from app.acp import (
+                ACPChatStreamRunner,
+                get_acp_runtime,
+                install_acp_runtime,
+                is_acp_provider,
+            )
+
+            if is_acp_provider(self.model_provider):
+                if get_acp_runtime() is None:
+                    install_acp_runtime()
+                runner = ACPChatStreamRunner(
+                    self,
+                    permissions=self._resolve_acp_permissions(),
+                    auth_session_id=self._resolve_acp_auth_session_id(),
+                )
+                yield from runner.retry_message(
+                    session_id,
+                    message_id,
+                    retry_payload,
+                )
+                return
         if session.status == "closed":
             raise AppError(409, "session_closed", "Closed sessions cannot retry messages")
         self._ensure_model_provider_available()
@@ -16304,6 +16356,7 @@ class ChatService:
         idempotency_key: str | None = None,
         last_event_id: str | None = None,
         record_project_activity: bool = True,
+        _skip_acp_dispatch: bool = False,
     ) -> Iterable[str]:
         self._response_locale = payload.response_locale
         session = self.sessions.require(session_id, "session")
@@ -16311,6 +16364,30 @@ class ChatService:
         bind_chat_session(self, session_id)
         if getattr(self, '_managed_control', None):
             self._managed_control.interactive_prompt = payload.content
+        if not _skip_acp_dispatch:
+            from app.acp import (
+                ACPChatStreamRunner,
+                get_acp_runtime,
+                install_acp_runtime,
+                is_acp_provider,
+            )
+
+            if is_acp_provider(self.model_provider):
+                if get_acp_runtime() is None:
+                    install_acp_runtime()
+                runner = ACPChatStreamRunner(
+                    self,
+                    permissions=self._resolve_acp_permissions(),
+                    auth_session_id=self._resolve_acp_auth_session_id(),
+                )
+                yield from runner.create_stream(
+                    session_id,
+                    payload,
+                    idempotency_key=idempotency_key,
+                    last_event_id=last_event_id,
+                    record_project_activity=record_project_activity,
+                )
+                return
         if session.status == "closed":
             raise AppError(409, "session_closed", "Closed sessions cannot accept new messages")
         self._validate_context(session_id, payload)

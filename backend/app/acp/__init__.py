@@ -44,6 +44,14 @@ class ACPRuntime:
             self.mcp_server.start()
         self.session_pool.start()
 
+    def reset_session(self, chat_session_id: str, *, wait: bool = True) -> bool:
+        """Invalidate and tear down any cached ACP subprocess for ``chat_session_id``."""
+        return self.session_pool.reset_session(chat_session_id, wait=wait)
+
+    def cancel(self, chat_session_id: str) -> None:
+        """Request cancellation of the active ACP prompt on ``chat_session_id``."""
+        self.session_pool.cancel(chat_session_id)
+
 
 def install_acp_runtime(
     app: Any = None,
@@ -121,6 +129,22 @@ def get_acp_runtime(app: Any = None) -> ACPRuntime | None:
     return _ACTIVE_RUNTIME
 
 
+def reset_acp_session(chat_session_id: str, app: Any = None, *, wait: bool = True) -> bool:
+    """Best-effort invalidation of any cached ACP session for ``chat_session_id``."""
+    runtime = get_acp_runtime(app)
+    if runtime is None:
+        return False
+    try:
+        return runtime.reset_session(chat_session_id, wait=wait)
+    except Exception:
+        logger.debug(
+            "ACP reset_session failed for chat_session_id=%s",
+            chat_session_id,
+            exc_info=True,
+        )
+        return False
+
+
 def is_acp_provider(provider: Any) -> bool:
     """Return True if ``provider`` represents an Antigravity ACP provider instance or row."""
     if provider is None:
@@ -176,4 +200,5 @@ __all__ = [
     "install_acp_runtime",
     "is_acp_provider",
     "probe_acp_binary",
+    "reset_acp_session",
 ]

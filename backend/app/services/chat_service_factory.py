@@ -446,4 +446,6 @@ def build_chat_service(
                 **runtime_kwargs,
             )
         ),
+        workspace_permissions=context.permissions,
+        auth_session_id=getattr(context.principal, "session_id", None),
     )

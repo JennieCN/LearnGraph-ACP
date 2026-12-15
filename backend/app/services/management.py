@@ -510,7 +510,7 @@ class ProviderService:
             from app.acp.config import ACP_DEFAULT_MODEL, SUPPORTED_MODEL_IDS
 
             acp_defaults = {
-                "brand_id": "googlegemini",
+                "brand_id": "antigravity",
                 "model_family": "antigravity_acp",
                 "provider_family": "antigravity_acp",
                 "capability_source": "official_catalog",
@@ -3211,6 +3211,15 @@ class ProviderService:
             or "deepseek" in default_model.casefold().split("/")[-1]
             or is_deepseek_chat_configuration(provider.provider_type, provider.base_url)
         )
+        if provider.provider_type == "antigravity_acp":
+            return {
+                "vendor": "antigravity_acp",
+                "vendor_label": "Antigravity ACP",
+                "is_available": True,
+                "balance_infos": [],
+                "notice": "本地 Antigravity ACP 账号托管，无需 HTTP 余额探测（可通过 agy usage 查看订阅额度）",
+                "queried_at": utc_now(),
+            }
         if provider.provider_type == "codex_chatgpt":
             return self._codex_usage(provider, transport=transport)
         if not provider.base_url:

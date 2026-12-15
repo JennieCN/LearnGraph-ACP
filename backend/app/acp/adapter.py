@@ -13,11 +13,13 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from acp.schema import ImageContentBlock, TextContentBlock
+from PIL import Image, UnidentifiedImageError
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import sessionmaker
 
@@ -32,6 +34,7 @@ from app.acp.context_registry import TurnContext
 from app.core.errors import AppError
 from app.domain.models import (
     ChatSession,
+    ContextSummary,
     EgressAuthorizationRequest,
     FetchAuthorizationRequest,
     FileRecord,
@@ -52,19 +55,123 @@ from app.domain.schemas.chat import (
     MessagePart,
     MessageRetryRequest,
 )
+from app.domain.schemas.files import FileReferenceCreate
 from app.providers.model_options import ModelCallOptions
 from app.providers.ports.model import (
     ProviderChatMessage,
     ProviderStreamEvent,
     ProviderUsage,
 )
+from app.services.file_references import FileReferenceService
 from app.services.graph_changes import GraphChangeSetService
 from app.services.mastery import MasteryService
-from app.services.rich_response import UICommandEvent, rich_events
+from app.services.rich_response import (
+    REQUIRED_STREAM_SVG_PROMPT,
+    UICommandEvent,
+    rich_events,
+)
 
 logger = logging.getLogger(__name__)
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Multimodal image transport guards (keep JSON-RPC frames well under 16 MiB).
+ACP_SINGLE_IMAGE_MAX_BYTES = 4 * 1024 * 1024
+ACP_TOTAL_IMAGES_MAX_BYTES = 10 * 1024 * 1024
+_ACP_IMAGE_MAX_DIMENSION = 2048
+
+_ACP_RICH_MEDIA_SUMMARY = """\
+### 三、原生富媒体、流式 UI、SVG 与画布精简规范
+- **表达原则**：默认 Markdown；按理解任务自主混排示意图、图表、配图或交互卡片，不向用户暴露内部工具名或协议细节；配图不编造 URL、不断言未观察的照片细节。
+- **独立正文示意图（原生流式 SVG `:::svg`）**：流程图/架构图/概念结构图直接在正文输出，无需调工具，不套 Markdown 代码围栏：
+  :::svg 唯一ID
+  {"viewBox":[0,0,640,320],"title":"示意图标题"}
+  {"id":"n1","tag":"rect","attrs":{"x":20,"y":40,"width":120,"height":60,"rx":8,"fill":"#dbeafe"}}
+  {"id":"t1","tag":"text","attrs":{"x":40,"y":75,"font-size":18},"text":"节点标签"}
+  :::
+  仅允许 `g/path/rect/circle/ellipse/line/polyline/polygon/text/tspan/title/desc`（支持 `parent_id`），禁用脚本、事件、`foreignObject`、`style`、`href`、`url()`、外链、滤镜与动画；画布宽 80..2400、高 80..3200、最多 400 节点、源码 ≤ 96 KiB。
+- **流式图文与图表（`lg_ui_stream`）**：直接 `mount` 实际内容，后续按返回 `base_revision` 做 `patch`/`data`，最后 `complete`；复用已有块写 `[[artifact:block_id:ID]]`。`document.blocks` 为先父后子的平面树（稳定 `id` + 可选 `parent_id`），支持文本/代码/公式/内嵌 `svg`/`image_block` 与 `section/row/columns/grid/card/media_text/tabs/accordion` 布局；`chart`/`table`/`graph`/`diagram`/`timeline`/`metric` 必须把参数嵌套在 `visual` 内（`chart`/`table` 用 `visual.props.columns` + `visual.rows`；`graph`/`diagram` 用 `visual.nodes` + `visual.edges`；`timeline`/`metric` 用 `visual.items`）。`image_block` 只填主题 `query`（不填 URL），提交后继续写正文无需等待。
+- **交互卡片与复杂协议按需查阅**：
+  - 交互式 HTML 卡片调用 `lg_canvas_magic_card(action='emit', arguments={...})`；需要完整画布渲染契约与运行时库清单时，按需调用 `lg_canvas_magic_card(action='contract')`。
+  - 多文件 Web App 优先用 `lg_desktop_workspace`（`preview_start` / `validate_web_app` / `publish_web_app`）或 `lg_sandbox`。
+  - 长尾工具与外部 MCP/Skill 能力按需先调 `lg_capability_search` 查精确工具名与参数摘要，再通过 `lg_runtime_invoke` 执行。"""
+
+
+def _prepare_image_bytes_for_acp(
+    raw_bytes: bytes,
+    mime_type: str,
+    *,
+    max_bytes: int = ACP_SINGLE_IMAGE_MAX_BYTES,
+) -> tuple[bytes, str]:
+    """Ensure an image stays within ACP frame size bounds via proportional Pillow resize."""
+    normalized_mime = (mime_type or "image/png").split(";", 1)[0].strip().lower() or "image/png"
+    if len(raw_bytes) <= max_bytes:
+        return raw_bytes, normalized_mime
+
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            img.load()
+            has_alpha = img.mode in {"RGBA", "LA", "PA"} or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            working = img.copy()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+        logger.warning(
+            "Unable to decode oversized ACP image (%d bytes, %s) for compression",
+            len(raw_bytes),
+            normalized_mime,
+        )
+        return raw_bytes, normalized_mime
+
+    # First cap extreme resolutions while preserving aspect ratio.
+    max_edge = max(working.width, working.height)
+    if max_edge > _ACP_IMAGE_MAX_DIMENSION:
+        scale = _ACP_IMAGE_MAX_DIMENSION / float(max_edge)
+        working = working.resize(
+            (max(1, int(working.width * scale)), max(1, int(working.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+
+    def _encode_jpeg(candidate: Image.Image, quality: int) -> bytes:
+        rgb = candidate
+        if rgb.mode in {"RGBA", "LA", "PA"} or (rgb.mode == "P" and "transparency" in rgb.info):
+            rgba = rgb.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            rgb = bg
+        elif rgb.mode != "RGB":
+            rgb = rgb.convert("RGB")
+        buf = BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+
+    def _encode_png(candidate: Image.Image) -> bytes:
+        buf = BytesIO()
+        candidate.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+    current = working
+    for _step in range(6):
+        if has_alpha and normalized_mime == "image/png":
+            png_bytes = _encode_png(current)
+            if len(png_bytes) <= max_bytes:
+                return png_bytes, "image/png"
+        for quality in (85, 75, 65, 55):
+            jpeg_bytes = _encode_jpeg(current, quality)
+            if len(jpeg_bytes) <= max_bytes:
+                return jpeg_bytes, "image/jpeg"
+        next_w = max(1, int(current.width * 0.75))
+        next_h = max(1, int(current.height * 0.75))
+        if next_w == current.width and next_h == current.height:
+            break
+        current = current.resize((next_w, next_h), Image.Resampling.LANCZOS)
+
+    # Final best-effort compact JPEG.
+    return _encode_jpeg(current, 45), "image/jpeg"
 
 _ACP_TUTOR_SYSTEM_PROMPT = """\
 你是 LearnGraph 的 AI 学习导师与智能体，正在通过 Antigravity ACP 协议为当前工作区提供完整辅导与执行能力。
@@ -181,6 +288,8 @@ def _resolve_cli_model_and_effort(
     """Map LearnGraph (model_id, thinking_mode) to ``agy -p`` flags."""
     base = (model_id or ACP_DEFAULT_MODEL).strip()
     effort = (thinking_mode or "").strip().casefold()
+    if effort in {"off", "none"}:
+        return base, "none"
     if effort in {"low", "medium", "high", "xhigh", "max"}:
         return base, effort
     return base, None
@@ -188,6 +297,8 @@ def _resolve_cli_model_and_effort(
 
 class ACPModelProvider:
     """``ModelProviderPort`` implementation backed by local ``agy`` CLI / ACP."""
+
+    supports_agent_tools: bool = True
 
     def __init__(
         self,
@@ -232,6 +343,9 @@ class ACPModelProvider:
         )
         self.capabilities = dict(
             capabilities or acp_model_capability_snapshot(self.model_id)
+        )
+        self.supports_agent_tools = bool(
+            self.capabilities.get("supports_agent_tools", True)
         )
         self.last_usage: ProviderUsage = {}
         self.last_request_id: str | None = None
@@ -350,18 +464,164 @@ class ACPModelProvider:
                 if proc.poll() is None:
                     proc.terminate()
 
+    def _extract_image_blocks_from_messages(
+        self, messages: list[ProviderChatMessage]
+    ) -> list[ImageContentBlock]:
+        """Extract multimodal image content_parts as native ACP ImageContentBlocks."""
+        blocks: list[ImageContentBlock] = []
+        remaining_budget = ACP_TOTAL_IMAGES_MAX_BYTES
+        for msg in messages:
+            for part in getattr(msg, "content_parts", None) or ():
+                if not isinstance(part, dict):
+                    continue
+                part_type = part.get("type")
+                raw_url: str | None = None
+                if part_type == "input_image":
+                    val = part.get("image_url")
+                    if isinstance(val, str):
+                        raw_url = val
+                elif part_type == "image_url":
+                    val = part.get("image_url")
+                    if isinstance(val, dict) and isinstance(val.get("url"), str):
+                        raw_url = val["url"]
+                    elif isinstance(val, str):
+                        raw_url = val
+                if not raw_url:
+                    continue
+                match = _DATA_IMAGE_URI_RE.match(raw_url.strip())
+                if not match:
+                    continue
+                mime = match.group(1).strip().lower()
+                b64_payload = re.sub(r"\s+", "", match.group(2))
+                try:
+                    raw_bytes = base64.b64decode(b64_payload, validate=False)
+                except Exception:
+                    continue
+                if not raw_bytes or remaining_budget <= 0:
+                    continue
+                cap = min(ACP_SINGLE_IMAGE_MAX_BYTES, remaining_budget)
+                prepared_bytes, prepared_mime = _prepare_image_bytes_for_acp(
+                    raw_bytes, mime, max_bytes=cap
+                )
+                if len(prepared_bytes) > remaining_budget:
+                    logger.warning(
+                        "Skipping ACP stream_chat image exceeding remaining payload budget"
+                    )
+                    continue
+                remaining_budget -= len(prepared_bytes)
+                blocks.append(
+                    ImageContentBlock(
+                        data=base64.b64encode(prepared_bytes).decode("ascii"),
+                        mime_type=prepared_mime,
+                    )
+                )
+        return blocks
+
+    def _stream_multimodal_acp_blocks(
+        self,
+        prompt_blocks: list[TextContentBlock | ImageContentBlock],
+    ) -> Iterable[dict[str, Any]]:
+        """Send multimodal prompt blocks through native ACP (active pool or ephemeral pool)."""
+        from app.acp import get_acp_runtime
+        from app.acp.context_registry import TurnContextRegistry
+
+        thinking_mode = str(self.actual_reasoning_effort or self.thinking_mode or "")
+        runtime = get_acp_runtime()
+        if runtime is not None:
+            yield from runtime.session_pool.stream_ephemeral_prompt(
+                prompt_blocks,
+                model_id=self.model_id,
+                thinking_mode=thinking_mode or None,
+            )
+            return
+
+        # Standalone fallback when no global ACPRuntime is installed in this process.
+        self._require_binary()
+        temp_pool = ACPSessionPool(
+            self.acp_settings,
+            TurnContextRegistry(),
+            mcp_url_provider=lambda: "",
+        )
+        try:
+            temp_pool.start()
+            yield from temp_pool.stream_ephemeral_prompt(
+                prompt_blocks,
+                model_id=self.model_id,
+                thinking_mode=thinking_mode or None,
+            )
+        finally:
+            import asyncio
+
+            try:
+                asyncio.run(temp_pool.close_all())
+            except RuntimeError:
+                loop = temp_pool._loop
+                if loop is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(loop.stop)
+
     def stream_chat(
         self,
         messages: list[ProviderChatMessage],
         *,
         tools: list[dict[str, Any]] | None = None,
     ) -> Iterable[ProviderStreamEvent]:
-        """Fallback structured chat implementation when invoked outside ACPChatStreamRunner."""
+        """Structured chat implementation when invoked outside ACPChatStreamRunner.
+
+        Preserves multimodal ``content_parts`` images by dispatching native ACP
+        ``ImageContentBlock`` payloads instead of dropping images to plain text.
+        """
         rendered_turns: list[str] = []
         for msg in messages:
             if msg.content:
                 rendered_turns.append(f"[{msg.role}]\n{msg.content}")
         prompt = "\n\n".join(rendered_turns)
+        image_blocks = self._extract_image_blocks_from_messages(messages)
+        if image_blocks:
+            prompt_blocks: list[TextContentBlock | ImageContentBlock] = [
+                TextContentBlock(text=prompt or "请结合附带图片回答。"),
+                *image_blocks,
+            ]
+            finish_reason = "stop"
+            for event in self._stream_multimodal_acp_blocks(prompt_blocks):
+                ev_type = event.get("type")
+                if ev_type == "error":
+                    exc = event.get("error")
+                    if isinstance(exc, Exception):
+                        raise exc
+                    raise AppError(
+                        502,
+                        "acp_multimodal_chat_failed",
+                        str(exc or "Antigravity ACP multimodal chat failed"),
+                    )
+                if ev_type == "thought_delta" and event.get("text"):
+                    yield ProviderStreamEvent(
+                        "reasoning_delta", content=str(event["text"])
+                    )
+                elif ev_type == "text_delta" and event.get("text"):
+                    yield ProviderStreamEvent(
+                        "text_delta", content=str(event["text"])
+                    )
+                elif ev_type == "prompt_completed":
+                    finish_reason = str(event.get("stop_reason") or "stop")
+                    usage = event.get("usage")
+                    if isinstance(usage, dict):
+                        self.last_usage = {
+                            "input_tokens": int(usage.get("input_tokens") or 0),
+                            "output_tokens": int(usage.get("output_tokens") or 0),
+                            "cached_input_tokens": int(
+                                usage.get("cached_input_tokens") or 0
+                            ),
+                            "cache_creation_input_tokens": int(
+                                usage.get("cache_creation_input_tokens") or 0
+                            ),
+                            "reasoning_tokens": int(
+                                usage.get("reasoning_tokens") or 0
+                            ),
+                        }
+            self.last_request_id = f"acp-chat-{uuid4().hex[:12]}"
+            yield ProviderStreamEvent("completed", finish_reason=finish_reason)
+            return
+
         for chunk in self.stream_answer(prompt):
             yield ProviderStreamEvent("text_delta", content=chunk)
         yield ProviderStreamEvent("completed", finish_reason="stop")
@@ -406,7 +666,15 @@ class ACPChatStreamRunner:
         self.actor_id = chat_service.actor_id
         self.tenant_id = chat_service.tenant_id
         self.model_provider = chat_service.model_provider
-        self.permissions = frozenset(permissions)
+        self.permissions = (
+            frozenset(permissions)
+            if permissions
+            else (
+                chat_service._resolve_acp_permissions()
+                if callable(getattr(chat_service, "_resolve_acp_permissions", None))
+                else frozenset()
+            )
+        )
         self._auth_session_id = (auth_session_id or "").strip()
         self._acp_pool = acp_pool
         # Optional test hook: callable(turn_context, prompt_blocks, model_id, thinking_mode, cancel_check) -> Iterable[dict]
@@ -415,6 +683,9 @@ class ACPChatStreamRunner:
     def _resolve_auth_session_id(self) -> str:
         if self._auth_session_id:
             return self._auth_session_id
+        chat_sid = getattr(self.chat, "auth_session_id", None)
+        if isinstance(chat_sid, str) and chat_sid.strip():
+            return chat_sid.strip()
         runtime = getattr(self.chat, "agent_tool_runtime", None)
         extensions = getattr(runtime, "extensions", None)
         principal = getattr(extensions, "principal", None)
@@ -422,6 +693,28 @@ class ACPChatStreamRunner:
         if isinstance(sid, str) and sid.strip():
             return sid.strip()
         return ""
+
+    def _reset_session(self, session_id: str) -> bool:
+        if self._acp_pool is not None:
+            return self._acp_pool.reset_session(session_id)
+        from app.acp import reset_acp_session
+
+        return reset_acp_session(session_id)
+
+    def _cancel_session(self, session_id: str) -> None:
+        try:
+            if self._acp_pool is not None:
+                self._acp_pool.cancel(session_id)
+                return
+            from app.acp import get_acp_runtime
+
+            runtime = get_acp_runtime()
+            if runtime is not None:
+                runtime.cancel(session_id)
+        except Exception:
+            logger.debug(
+                "ACP cancel_session failed for session %s", session_id, exc_info=True
+            )
 
     def _resolve_search_settings(
         self, payload: Any
@@ -493,24 +786,12 @@ class ACPChatStreamRunner:
         search_route: str,
         allowed_domains: list[str],
         message_kind: str | None = None,
+        require_stream_svg: bool = False,
     ) -> str:
-        sections: list[str] = [_ACP_TUTOR_SYSTEM_PROMPT]
+        sections: list[str] = [_ACP_TUTOR_SYSTEM_PROMPT, _ACP_RICH_MEDIA_SUMMARY]
 
-        # 1. Reuse LearnGraph native rich-response & Magic Card runtime catalogs.
-        try:
-            from app.services.rich_response import AGENT_CAPABILITY_CATALOG
-
-            catalog_text = AGENT_CAPABILITY_CATALOG.replace(
-                "ui_stream", "lg_ui_stream"
-            )
-            sections.append(
-                "### 三、原生富媒体、流式 UI 与 Magic Card 规范\n"
-                f"{catalog_text}\n"
-                "- 生成可交互 HTML 卡片时，使用 `lg_canvas_magic_card(action='emit', arguments={...})`（并可用 `action='contract'` 查询运行时库与渲染契约）。\n"
-                "- 构建多文件交互 Web App 时，优先使用 `lg_desktop_workspace`（`preview_start` / `validate_web_app` / `publish_web_app`）或 `lg_sandbox`。"
-            )
-        except Exception:
-            logger.debug("AGENT_CAPABILITY_CATALOG unavailable", exc_info=True)
+        if require_stream_svg:
+            sections.append(REQUIRED_STREAM_SVG_PROMPT)
 
         try:
             from app.services.runtime_libs import magic_card_runtime_capabilities_prompt
@@ -615,6 +896,74 @@ class ACPChatStreamRunner:
             )
         return runtime.session_pool
 
+    def _prior_session_timeline(
+        self,
+        session_id: str,
+        *,
+        exclude_message_ids: set[str],
+        before_message_id: str | None = None,
+    ) -> list[Message]:
+        """Return ordered user/assistant timeline (with branch inheritance) prior to current turn."""
+        try:
+            timeline = list(self.chat._session_timeline(session_id))
+        except Exception:
+            logger.debug(
+                "Fallback to local message query for session %s timeline",
+                session_id,
+                exc_info=True,
+            )
+            timeline = list(
+                self.db.scalars(
+                    select(Message)
+                    .where(
+                        Message.workspace_id == self.workspace_id,
+                        Message.session_id == session_id,
+                    )
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                )
+            )
+        if before_message_id is not None:
+            cutoff = next(
+                (idx for idx, msg in enumerate(timeline) if msg.id == before_message_id),
+                None,
+            )
+            if cutoff is not None:
+                timeline = timeline[:cutoff]
+        return [
+            msg
+            for msg in timeline
+            if msg.id not in exclude_message_ids
+            and msg.role in {"user", "assistant"}
+        ]
+
+    def _compute_timeline_watermark(
+        self,
+        session_id: str,
+        *,
+        exclude_message_ids: set[str],
+        before_message_id: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Return (last_completed_message_id, latest_version_id) before the current turn."""
+        prior = self._prior_session_timeline(
+            session_id,
+            exclude_message_ids=exclude_message_ids,
+            before_message_id=before_message_id,
+        )
+        completed = [msg for msg in prior if msg.status == "completed"]
+        if not completed:
+            return None, None
+        last_msg = completed[-1]
+        latest_version_id = self.db.scalar(
+            select(MessageVersion.id)
+            .where(
+                MessageVersion.workspace_id == self.workspace_id,
+                MessageVersion.message_id == last_msg.id,
+            )
+            .order_by(MessageVersion.version.desc())
+            .limit(1)
+        )
+        return last_msg.id, latest_version_id
+
     def _build_session_context_summary(
         self,
         session: ChatSession,
@@ -622,6 +971,7 @@ class ACPChatStreamRunner:
         node_ids: list[str],
         attached_files: list[FileRecord],
         exclude_message_ids: set[str],
+        before_message_id: str | None = None,
     ) -> str:
         sections: list[str] = []
         if session.goal_id:
@@ -667,30 +1017,66 @@ class ACPChatStreamRunner:
             )
             sections.append(f"- 本轮附带文件: {file_desc}")
 
-        # Include concise recent conversation history when initializing a fresh ACP session.
-        recent_rows = list(
-            self.db.scalars(
-                select(Message)
-                .where(
-                    Message.workspace_id == self.workspace_id,
-                    Message.session_id == session.id,
-                    Message.role.in_(("user", "assistant")),
-                )
-                .order_by(Message.created_at.desc())
-                .limit(12)
-            )
+        # Rebuild full session lineage (including parent branch history) and honor /compact ContextSummary.
+        prior_timeline = self._prior_session_timeline(
+            session.id,
+            exclude_message_ids=exclude_message_ids,
+            before_message_id=before_message_id,
         )
+        covered_ids: set[str] = set()
+        latest_summary: ContextSummary | None = None
+        if prior_timeline:
+            prefix_lookup = getattr(self.chat, "_latest_prefix_summary", None)
+            if callable(prefix_lookup):
+                try:
+                    matched = prefix_lookup(session.id, prior_timeline)
+                    if matched is not None:
+                        latest_summary, covered_ids = matched
+                except Exception:
+                    logger.debug("ContextSummary prefix lookup skipped", exc_info=True)
+            if latest_summary is None:
+                candidate = self.db.scalar(
+                    select(ContextSummary)
+                    .where(
+                        ContextSummary.workspace_id == self.workspace_id,
+                        ContextSummary.session_id == session.id,
+                    )
+                    .order_by(ContextSummary.version.desc())
+                    .limit(1)
+                )
+                if candidate is not None and (candidate.summary or "").strip():
+                    candidate_ids = set(candidate.source_message_ids or [])
+                    prior_id_set = {m.id for m in prior_timeline}
+                    if not candidate_ids or candidate_ids.issubset(prior_id_set):
+                        latest_summary = candidate
+                        covered_ids = candidate_ids
+
+        if latest_summary is not None and (latest_summary.summary or "").strip():
+            summary_body = latest_summary.summary.strip()
+            if len(summary_body) > 4000:
+                summary_body = summary_body[:4000] + "…"
+            sections.append(f"### 历史对话压缩摘要\n{summary_body}")
+
+        remaining_messages = [
+            msg for msg in prior_timeline if msg.id not in covered_ids
+        ]
         history_lines: list[str] = []
-        for msg in reversed(recent_rows):
-            if msg.id in exclude_message_ids:
-                continue
+        char_budget = 8000
+        for msg in reversed(remaining_messages[-24:]):
             text = (msg.content or "").strip()
             if not text:
                 continue
-            snippet = text[:400] + ("…" if len(text) > 400 else "")
-            history_lines.append(f"[{msg.role}] {snippet}")
+            snippet = text[:600] + ("…" if len(text) > 600 else "")
+            line = f"[{msg.role}] {snippet}"
+            if history_lines and len(line) > char_budget:
+                break
+            history_lines.append(line)
+            char_budget -= len(line)
+            if len(history_lines) >= 16:
+                break
         if history_lines:
-            sections.append("### 近期对话摘要\n" + "\n".join(history_lines[-8:]))
+            history_lines.reverse()
+            sections.append("### 近期对话摘要\n" + "\n".join(history_lines))
 
         return "\n".join(sections)
 
@@ -698,9 +1084,17 @@ class ACPChatStreamRunner:
         self, attached_files: list[FileRecord]
     ) -> list[ImageContentBlock]:
         blocks: list[ImageContentBlock] = []
+        remaining_budget = ACP_TOTAL_IMAGES_MAX_BYTES
         for file_rec in attached_files:
             if not self.chat._is_multimodal_image(file_rec):
                 continue
+            if remaining_budget <= 0:
+                logger.warning(
+                    "ACP image payload total budget (%d bytes) reached; skipping file %s",
+                    ACP_TOTAL_IMAGES_MAX_BYTES,
+                    file_rec.id,
+                )
+                break
             path = Path(file_rec.storage_path)
             if not path.is_file():
                 continue
@@ -713,10 +1107,23 @@ class ACPChatStreamRunner:
                 or mimetypes.guess_type(file_rec.original_name)[0]
                 or "image/png"
             )
+            per_image_cap = min(ACP_SINGLE_IMAGE_MAX_BYTES, remaining_budget)
+            prepared_bytes, prepared_mime = _prepare_image_bytes_for_acp(
+                raw_bytes, mime, max_bytes=per_image_cap
+            )
+            if len(prepared_bytes) > remaining_budget:
+                logger.warning(
+                    "Skipping ACP image %s (%d bytes) exceeding remaining budget (%d bytes)",
+                    file_rec.id,
+                    len(prepared_bytes),
+                    remaining_budget,
+                )
+                continue
+            remaining_budget -= len(prepared_bytes)
             blocks.append(
                 ImageContentBlock(
-                    data=base64.b64encode(raw_bytes).decode("ascii"),
-                    mime_type=mime,
+                    data=base64.b64encode(prepared_bytes).decode("ascii"),
+                    mime_type=prepared_mime,
                 )
             )
         return blocks
@@ -752,6 +1159,7 @@ class ACPChatStreamRunner:
         *,
         idempotency_key: str | None = None,
         last_event_id: str | None = None,
+        record_project_activity: bool = True,
     ) -> Iterable[str]:
         session = self.chat.sessions.require(session_id, "session")
         if session.status == "closed":
@@ -786,41 +1194,388 @@ class ACPChatStreamRunner:
                     "No completed submission exists for this replay cursor",
                 )
 
+        # Learning-path quick navigation ("下一章" / "下一节" updates session.current_node_id).
+        if (
+            session.current_node_id
+            and session.graph_id
+            and payload.message_kind != "subapp_event"
+        ):
+            from app.services.study_guidance import study_route
+
+            focus = self.db.get(GraphNode, session.current_node_id)
+            can_read = self.chat.learning_context_access_checker or (lambda _k, _i: True)
+            if (
+                focus
+                and focus.workspace_id == self.workspace_id
+                and focus.graph_id == session.graph_id
+                and can_read("node", focus.id)
+            ):
+                command = payload.content.strip().rstrip("。！! ")
+                next_chapter = command in {
+                    "下一章",
+                    "直接下一章",
+                    "继续下一章",
+                    "进入下一章",
+                    "直接讲下一章",
+                    "跳到下一章",
+                }
+                next_lesson = command in {
+                    "下一节",
+                    "下一节点",
+                    "下一个知识点",
+                    "跳过",
+                    "跳过这一节",
+                }
+                if next_chapter or next_lesson:
+                    next_node, chapter, *_ = study_route(
+                        self.db, self.workspace_id, self.actor_id, focus
+                    )
+                    target = chapter if next_chapter else next_node
+                    if target and can_read("node", target.id):
+                        payload = payload.model_copy(update={"node_ids": [target.id]})
+                        session.context_capsule = {
+                            **(session.context_capsule or {}),
+                            "current_node_id": target.id,
+                        }
+                elif not payload.node_ids:
+                    payload = payload.model_copy(update={"node_ids": [focus.id]})
+
         attached_files = self.chat._attached_files(payload.file_ids)
-        user_parts: list[dict[str, Any]] = [
-            self.chat._part_snapshot(str(uuid4()), "text", "completed", payload.content)
-        ]
-        for file_rec in attached_files:
-            user_parts.append(
-                self.chat._part_snapshot(
-                    str(uuid4()),
-                    "attachment",
-                    "completed",
-                    file_rec.original_name,
-                    {
-                        "file_id": file_rec.id,
-                        "filename": file_rec.original_name,
-                        "mime_type": file_rec.mime_type,
-                        "parse_status": file_rec.parse_status,
-                    },
-                )
+
+        # Seed non-image attachments into the session workspace inputs/ tree.
+        workspace_seed_notes: list[str] = []
+        if attached_files:
+            workspace_seed_notes = self.chat._seed_agent_workspace_inputs(
+                session_id, attached_files
             )
+
+        # 1. Message selection quote context.
+        message_selection_context = ""
+        message_selection_data: dict[str, Any] | None = None
+        if payload.selection_context is not None:
+            (
+                message_selection_context,
+                message_selection_data,
+            ) = self.chat._message_selection_context(
+                session_id,
+                payload.selection_context,
+            )
+
+        # 2. Cross-conversation reference context.
+        reference_context, reference_snapshots = (
+            self.chat._conversation_reference(payload.conversation_reference)
+            if payload.conversation_reference is not None
+            else ("", [])
+        )
+
+        # 3. Document selection context & verified/unverified source matching.
+        document_selection_context = ""
+        selection_source: dict[str, Any] | None = None
+        selection_status = "none"
+        document_selection_snapshot: dict[str, Any] | None = None
+        if payload.document_selection is not None:
+            document_selection_context = self.chat._authorized_context(
+                [],
+                [],
+                payload.content,
+                document_selection=payload.document_selection,
+                agent_mode=bool(payload.agent_mode),
+            )
+            requested_chunk_id = payload.document_selection.chunk_id
+            for source in self.chat.document_source_results:
+                if source.get("file_id") != payload.document_selection.file_id:
+                    continue
+                if (
+                    requested_chunk_id is not None
+                    and source.get("chunk_id") != requested_chunk_id
+                ):
+                    continue
+                status = source.get("selection_status")
+                if status == "verified":
+                    selection_source = source
+                    selection_status = "verified"
+                    break
+                if selection_source is None and status == "unverified_degraded":
+                    selection_source = source
+                    selection_status = "unverified_degraded"
+            selected_file = self.chat.files.require(
+                payload.document_selection.file_id,
+                "selected document",
+            )
+            document_selection_snapshot = self.chat._part_snapshot(
+                str(uuid4()),
+                "document_selection",
+                "completed",
+                payload.document_selection.selected_text,
+                data={
+                    "file_id": payload.document_selection.file_id,
+                    "filename": selected_file.original_name,
+                    "document_revision_id": (
+                        payload.document_selection.document_revision_id
+                    ),
+                    "chunk_id": payload.document_selection.chunk_id,
+                    "locator": dict(payload.document_selection.locator),
+                    "locator_label": str(
+                        selection_source.get("locator")
+                        if selection_source is not None
+                        else payload.document_selection.locator.get("locator_label")
+                        or ""
+                    ),
+                    "selected_text_hash": (
+                        payload.document_selection.selected_text_hash.lower()
+                    ),
+                    "selection_status": selection_status,
+                    "verified_locator": (
+                        selection_source.get("locator")
+                        if selection_source is not None and selection_status == "verified"
+                        else None
+                    ),
+                    "verified_locator_json": (
+                        selection_source.get("locator_json")
+                        if selection_source is not None and selection_status == "verified"
+                        else None
+                    ),
+                    "retrieval_trace_id": (
+                        selection_source.get("retrieval_trace_id")
+                        if selection_source is not None
+                        else None
+                    ),
+                },
+            )
+
+        # 4. Workspace context (right-panel open/active/pinned resources).
+        workspace_context_block = self.chat._format_workspace_context(
+            payload.workspace_context
+        )
+
+        # 5. UI action & IM quote context.
+        ui_context = ""
+        if payload.ui_action is not None:
+            from app.services.stream_ui import action_prompt
+
+            ui_context = action_prompt(
+                self.db, self.workspace_id, session_id, payload.ui_action
+            )
+        im_quote_context = (
+            getattr(self.chat, "_im_quote_context", "")
+            if self.chat._prompt_origin() in {"wechat", "feishu"}
+            else ""
+        )
+        if not isinstance(im_quote_context, str):
+            im_quote_context = ""
+        if im_quote_context:
+            ui_context = "\n\n".join(
+                value for value in (ui_context, im_quote_context) if value
+            )
+
+        # 6. Stickers.
+        sticker_snapshots = self.chat._user_sticker_snapshots(payload)
+        effective_user_text = payload.content + self.chat._sticker_history_stub(
+            sticker_snapshots, current=True
+        )
+
+        extra_turn_context = "\n\n".join(
+            section
+            for section in (
+                document_selection_context,
+                message_selection_context,
+                reference_context,
+                workspace_context_block,
+                ui_context,
+                "\n".join(workspace_seed_notes) if workspace_seed_notes else "",
+            )
+            if section
+        )
+
+        message_selection_snapshot: dict[str, Any] | None = None
+        if (
+            payload.selection_context is not None
+            and message_selection_data is not None
+        ):
+            message_selection_snapshot = self.chat._part_snapshot(
+                str(uuid4()),
+                "selection_quote",
+                "completed",
+                payload.selection_context.selected_text,
+                data=message_selection_data,
+            )
+
+        attachment_snapshots = [
+            self.chat._part_snapshot(
+                str(uuid4()),
+                "attachment",
+                "completed",
+                file_rec.original_name,
+                {
+                    "file_id": file_rec.id,
+                    "filename": file_rec.original_name,
+                    "mime_type": file_rec.mime_type,
+                    "media_type": file_rec.mime_type,
+                    "parse_status": file_rec.parse_status,
+                    "input_mode": (
+                        "multimodal_image"
+                        if self.chat._is_multimodal_image(file_rec)
+                        else (
+                            "indexed_document"
+                            if file_rec.parse_status == "indexed"
+                            else "workspace_input"
+                        )
+                    ),
+                },
+            )
+            for file_rec in attached_files
+        ]
+
+        user_context_snapshots: list[dict[str, Any]] = [
+            *sticker_snapshots,
+            *reference_snapshots,
+            *(
+                [message_selection_snapshot]
+                if message_selection_snapshot is not None
+                else []
+            ),
+            *(
+                [document_selection_snapshot]
+                if document_selection_snapshot is not None
+                else []
+            ),
+            *attachment_snapshots,
+        ]
+        user_part_id = str(uuid4())
+        user_part_type = (
+            "subapp_event" if payload.message_kind == "subapp_event" else "text"
+        )
+        user_part_data: dict[str, Any] = (
+            {"learning_node_ids": list(payload.node_ids)} if payload.node_ids else {}
+        )
+        if payload.sticker_ids and payload.content == "[表情]" and user_context_snapshots:
+            first_sticker = user_context_snapshots.pop(0)
+            user_part_type = "sticker"
+            user_part_data = first_sticker["data"]
+        if payload.message_kind == "subapp_event":
+            user_part_data = {
+                **user_part_data,
+                "subapp_event_id": payload.subapp_event_id,
+                "event_type": payload.subapp_event_id or "",
+            }
+
+        self.chat._apply_first_message_title_fallback(session, payload.content)
+        if record_project_activity and session.project_id:
+            from app.services.project_activity import touch_project_activity
+
+            touch_project_activity(
+                self.db, self.workspace_id, project_id=session.project_id
+            )
+
+        generation_started_at = utc_now()
+        generation_started_monotonic = time.monotonic()
+
+        user_provider_trace: dict[str, Any] = {
+            **self.chat._turn_origin_trace(),
+            "node_ids": list(payload.node_ids),
+            "file_ids": list(payload.file_ids),
+        }
+        if payload.ui_action or im_quote_context:
+            user_provider_trace["ui_context"] = ui_context
+            if payload.ui_action is not None:
+                user_provider_trace["ui_action"] = payload.ui_action.model_dump()
+
+        user_parts: list[dict[str, Any]] = [
+            self.chat._part_snapshot(
+                user_part_id,
+                user_part_type,
+                "completed",
+                payload.content,
+                data=user_part_data,
+            ),
+            *user_context_snapshots,
+        ]
         user_message = self.chat.messages.add(
             Message(
                 workspace_id=self.workspace_id,
                 session_id=session_id,
+                parent_message_id=payload.parent_message_id,
                 role="user",
                 version=1,
                 status="completed",
                 content=payload.content,
+                created_at=generation_started_at,
                 parts=user_parts,
-                provider_trace={"node_ids": payload.node_ids, "file_ids": payload.file_ids},
+                provider_trace=user_provider_trace,
             )
         )
+        user_version = self.chat.message_versions.add(
+            MessageVersion(
+                workspace_id=self.workspace_id,
+                message_id=user_message.id,
+                version=1,
+                status="completed",
+                provider_trace=self.chat._turn_origin_trace(),
+            )
+        )
+        self.chat.message_parts.add(
+            MessagePartRecord(
+                id=user_part_id,
+                workspace_id=self.workspace_id,
+                message_version_id=user_version.id,
+                ordinal=0,
+                part_type=user_part_type,
+                status="completed",
+                content=payload.content,
+                data=user_part_data,
+            )
+        )
+        for ordinal, snapshot in enumerate(user_context_snapshots, start=1):
+            self.chat.message_parts.add(
+                MessagePartRecord(
+                    id=snapshot["id"],
+                    workspace_id=self.workspace_id,
+                    message_version_id=user_version.id,
+                    ordinal=ordinal,
+                    part_type=snapshot["type"],
+                    status="completed",
+                    content=snapshot["content"] or "",
+                    data=snapshot["data"] or {},
+                )
+            )
+        for file_id in dict.fromkeys(payload.file_ids):
+            FileReferenceService(self.db, self.workspace_id).add(
+                file_id,
+                FileReferenceCreate(
+                    target_type="message",
+                    target_id=user_message.id,
+                    relation="chat_context",
+                ),
+            )
+        if payload.document_selection is not None and selection_source is not None:
+            raw_locator = selection_source.get("locator")
+            verified_locator = (
+                raw_locator
+                if isinstance(raw_locator, str) and selection_status == "verified"
+                else ""
+            )
+            FileReferenceService(self.db, self.workspace_id).add(
+                payload.document_selection.file_id,
+                FileReferenceCreate(
+                    target_type="message",
+                    target_id=user_message.id,
+                    relation="chat_selection",
+                    locator=verified_locator,
+                    metadata={
+                        "document_revision_id": (
+                            payload.document_selection.document_revision_id
+                        ),
+                        "chunk_id": payload.document_selection.chunk_id,
+                        "selected_text_hash": (
+                            payload.document_selection.selected_text_hash.lower()
+                        ),
+                        "selection_status": selection_status,
+                        "retrieval_trace_id": selection_source.get("retrieval_trace_id"),
+                    },
+                ),
+            )
         self.db.flush()
 
-        generation_started_at = utc_now()
-        generation_started_monotonic = time.monotonic()
         provider_trace = self._initial_provider_trace(
             payload=payload,
             generation_started_at=generation_started_at,
@@ -917,7 +1672,7 @@ class ACPChatStreamRunner:
             acknowledgement=acknowledgement,
             text_part_id=text_part_id,
             submission=submission,
-            user_text=payload.content,
+            user_text=effective_user_text,
             node_ids=list(payload.node_ids),
             attached_files=attached_files,
             provider_trace=provider_trace,
@@ -931,6 +1686,8 @@ class ACPChatStreamRunner:
             information_context=information_context,
             goal_mode=bool(getattr(payload, "goal_mode", False)),
             message_kind=getattr(payload, "message_kind", None),
+            extra_turn_context=extra_turn_context,
+            require_stream_svg=bool(getattr(payload, "require_stream_svg", False)),
         )
 
     def retry_message(
@@ -1021,6 +1778,9 @@ class ACPChatStreamRunner:
             )
         )
 
+        # Invalidate any cached ACP subprocess so retry never sees the discarded answer in its context.
+        self._reset_session(session_id)
+
         web_search_enabled, effective_search_route, allowed_domains = (
             self._resolve_search_settings(retry_req)
         )
@@ -1050,6 +1810,12 @@ class ACPChatStreamRunner:
             information_context=information_context,
             goal_mode=bool(prev_trace.get("goal_mode", False)),
             message_kind=None,
+            history_before_message_id=parent.id,
+            require_stream_svg=bool(
+                retry_payload.require_stream_svg
+                if retry_payload.require_stream_svg is not None
+                else prev_trace.get("require_stream_svg") is True
+            ),
         )
 
     def resume_fetch_generation(self, request_id: str) -> dict[str, str]:
@@ -1406,6 +2172,8 @@ class ACPChatStreamRunner:
         extra_turn_context: str = "",
         initial_sources: list[dict[str, Any]] | None = None,
         resume_from_existing_version: bool = False,
+        history_before_message_id: str | None = None,
+        require_stream_svg: bool = False,
     ) -> Iterator[str]:
         session_id = session.id
         resolved_domains = list(allowed_domains or [])
@@ -1582,7 +2350,7 @@ class ACPChatStreamRunner:
             )
             sequence += 1
 
-        # Build dynamic system prompt, context summary and images BEFORE committing & releasing SQLite write lock.
+        # Build dynamic system prompt, context summary, watermark, and images BEFORE committing & releasing SQLite write lock.
         system_prompt = self._build_acp_system_prompt(
             session_id=session_id,
             user_text=user_text,
@@ -1593,16 +2361,48 @@ class ACPChatStreamRunner:
             search_route=search_route,
             allowed_domains=resolved_domains,
             message_kind=message_kind,
+            require_stream_svg=require_stream_svg,
+        )
+        expected_synced_message_id, expected_synced_version_id = (
+            self._compute_timeline_watermark(
+                session_id,
+                exclude_message_ids={user_message.id, assistant_message.id},
+                before_message_id=history_before_message_id,
+            )
         )
         context_summary = self._build_session_context_summary(
             session,
             node_ids=node_ids,
             attached_files=attached_files,
             exclude_message_ids={user_message.id, assistant_message.id},
+            before_message_id=history_before_message_id,
         )
         turn_hint_lines: list[str] = []
         if node_ids:
-            turn_hint_lines.append(f"选中节点 ID: {', '.join(node_ids)}")
+            selected_nodes = list(
+                self.db.scalars(
+                    select(GraphNode).where(
+                        GraphNode.workspace_id == self.workspace_id,
+                        GraphNode.id.in_(node_ids),
+                    )
+                )
+            )
+            nodes_by_id = {n.id: n for n in selected_nodes}
+            node_summaries: list[str] = []
+            for nid in node_ids[:12]:
+                node = nodes_by_id.get(nid)
+                if node is not None:
+                    desc = (node.description or "").strip()
+                    if len(desc) > 120:
+                        desc = desc[:120] + "…"
+                    node_summaries.append(
+                        f"{node.label} (id={node.id}"
+                        + (f", 说明: {desc}" if desc else "")
+                        + ")"
+                    )
+                else:
+                    node_summaries.append(f"(id={nid})")
+            turn_hint_lines.append(f"选中节点: {'; '.join(node_summaries)}")
         if attached_files:
             turn_hint_lines.append(
                 "附带文件: "
@@ -1612,6 +2412,8 @@ class ACPChatStreamRunner:
             turn_hint_lines.append(
                 f"本轮联网搜索已开启（search_route={search_route}）"
             )
+        if require_stream_svg:
+            turn_hint_lines.append(REQUIRED_STREAM_SVG_PROMPT)
         if message_kind == "subapp_event":
             turn_hint_lines.append(
                 "双向子应用事件回流：请使用 lg_subapp(action='observe') 与 lg_subapp(action='patch_state') 处理。"
@@ -1686,8 +2488,6 @@ class ACPChatStreamRunner:
 
         # Commit initial rows so the embedded FastMCP server sees user/assistant messages immediately.
         self.db.commit()
-        for env in initial_events:
-            yield self.chat._encode_event(env)
 
         turn_context = TurnContext(
             workspace_id=self.workspace_id,
@@ -2159,6 +2959,11 @@ class ACPChatStreamRunner:
                     model_id=self.model_provider.model_id,
                     thinking_mode=thinking_mode,
                     cancel_check=cancel_check,
+                    check_watermark=True,
+                    expected_synced_message_id=expected_synced_message_id,
+                    expected_synced_version_id=expected_synced_version_id,
+                    next_synced_message_id=assistant_message.id,
+                    next_synced_version_id=assistant_version.id,
                 )
             for item in source_iter:
                 item_type = item.get("type")
@@ -2175,7 +2980,11 @@ class ACPChatStreamRunner:
                 else:
                     yield _ACPWrappedEvent("acp_event", item)
 
+        terminal_event_persisted = False
         try:
+            for env in initial_events:
+                yield self.chat._encode_event(env)
+
             for event in rich_events(_raw_provider_stream(), allow_tool_calls=True):
                 if cancel_check():
                     was_cancelled = True
@@ -2490,6 +3299,7 @@ class ACPChatStreamRunner:
                 yield from _emit_side_effect(effect)
 
             if was_cancelled:
+                terminal_event_persisted = True
                 yield from self._finalize_cancelled(
                     session_id=session_id,
                     assistant_message=assistant_message,
@@ -2593,6 +3403,21 @@ class ACPChatStreamRunner:
             if submission is not None:
                 submission.status = "completed"
             self.chat._touch_session(session_id)
+            try:
+                from app.services.durable_queue import enqueue_memory_extraction
+
+                enqueue_memory_extraction(
+                    self.workspace_id,
+                    session_id,
+                    self.actor_id,
+                    assistant_message.id,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to enqueue memory extraction for session %s",
+                    session_id,
+                    exc_info=True,
+                )
 
             part_completed_ev = self.chat._append_event(
                 session_id=session_id,
@@ -2682,14 +3507,104 @@ class ACPChatStreamRunner:
                 },
             )
             self.db.commit()
+            terminal_event_persisted = True
             yield self.chat._encode_event(part_completed_ev)
             for item in extra_events:
                 yield item
             for item in moved_events:
                 yield item
             yield self.chat._encode_event(completed_ev)
+            try:
+                from app.services.queued_turns import schedule_queued_turn_drain
+
+                schedule_queued_turn_drain(self.db, self.workspace_id, session_id)
+            except Exception:
+                logger.debug("Queued turn drain scheduling skipped", exc_info=True)
+        except GeneratorExit:
+            if not terminal_event_persisted:
+                self._cancel_session(session_id)
+                try:
+                    if not self.db.is_active:
+                        self.db.rollback()
+                    for part in streamed_parts:
+                        if part.status == "streaming":
+                            part.status = "failed"
+                            self.chat._append_event(
+                                session_id=session_id,
+                                message_id=assistant_message.id,
+                                message_version_id=assistant_version.id,
+                                part_id=part.id,
+                                sequence=sequence,
+                                event_type="part.failed",
+                                payload={
+                                    "part": self.chat._part_snapshot(
+                                        part.id,
+                                        part.part_type,
+                                        "failed",
+                                        part.content,
+                                        part.data,
+                                        sequence=part.ordinal,
+                                    ),
+                                    "error": {"code": "client_disconnected"},
+                                },
+                            )
+                            sequence += 1
+                    text_record.status = "failed"
+                    text_record.content = final_text
+                    assistant_message.content = final_text
+                    assistant_message.status = "cancelled"
+                    assistant_version.status = "cancelled"
+                    assistant_message.parts = (
+                        self.chat._finalized_message_parts_snapshot(assistant_version.id)
+                    )
+                    if submission is not None:
+                        submission.status = "cancelled"
+                    self.chat.audit.record(
+                        actor_id=self.actor_id,
+                        action="message.stream_cancelled",
+                        resource_type="message",
+                        resource_id=assistant_message.id,
+                    )
+                    self.chat._append_event(
+                        session_id=session_id,
+                        message_id=assistant_message.id,
+                        message_version_id=assistant_version.id,
+                        part_id=text_record.id,
+                        sequence=sequence,
+                        event_type="part.failed",
+                        payload={
+                            "part": self.chat._part_snapshot(
+                                text_record.id,
+                                "text",
+                                "failed",
+                                final_text,
+                            ),
+                            "error": {"code": "client_disconnected"},
+                        },
+                    )
+                    sequence += 1
+                    self.chat._append_event(
+                        session_id=session_id,
+                        message_id=assistant_message.id,
+                        message_version_id=assistant_version.id,
+                        part_id=None,
+                        sequence=sequence,
+                        event_type="message.cancelled",
+                        payload={"status": "cancelled"},
+                    )
+                    self.db.commit()
+                    terminal_event_persisted = True
+                except Exception:
+                    logger.debug(
+                        "Failed to converge ACP GeneratorExit state for session %s",
+                        session_id,
+                        exc_info=True,
+                    )
+            raise
         except Exception as exc:
             logger.exception("ACP chat stream failed for session %s", session_id)
+            if not self.db.is_active:
+                self.db.rollback()
             error_code = exc.code if isinstance(exc, AppError) else "acp_stream_failed"
             error_msg = exc.message if isinstance(exc, AppError) else str(exc) or "ACP stream failed"
             text_record.status = "failed"
@@ -2712,6 +3627,7 @@ class ACPChatStreamRunner:
                 },
             )
             self.db.commit()
+            terminal_event_persisted = True
             yield self.chat._encode_event(failed_ev)
         finally:
             turn_context.release_pending_acks()
