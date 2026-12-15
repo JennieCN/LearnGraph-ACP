@@ -235,7 +235,11 @@ def run(root: Path, dist: Path, *, port: int = PORT, portable: bool = False) -> 
     # Never inherit a Web deployment's database, queues, proxy, or sandbox settings.
     for name in list(os.environ):
         upper = name.upper()
-        if upper.startswith("LEARNGRAPH_") and not upper.startswith("LEARNGRAPH_ACP_"):
+        if (
+            upper.startswith("LEARNGRAPH_")
+            and not upper.startswith("LEARNGRAPH_ACP_")
+            and upper != "LEARNGRAPH_SSRF_FAKE_IP_RANGES"
+        ):
             del os.environ[name]
     host_dir = Path(__file__).resolve().parent
     repo_root = host_dir.parent.parent

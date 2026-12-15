@@ -9,6 +9,7 @@ import mimetypes
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 from acp.schema import ImageContentBlock, TextContentBlock
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.acp.client import ACPSessionPool, _build_sanitized_subprocess_env
@@ -31,6 +32,8 @@ from app.acp.context_registry import TurnContext
 from app.core.errors import AppError
 from app.domain.models import (
     ChatSession,
+    EgressAuthorizationRequest,
+    FetchAuthorizationRequest,
     FileRecord,
     Goal,
     Graph,
@@ -39,6 +42,7 @@ from app.domain.models import (
     Message,
     MessageControl,
     MessagePartRecord,
+    MessageStreamEvent,
     MessageSubmission,
     MessageVersion,
     utc_now,
@@ -63,32 +67,44 @@ logger = logging.getLogger(__name__)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 _ACP_TUTOR_SYSTEM_PROMPT = """\
-你是 LearnGraph 的 AI 学习导师，正在通过 Antigravity ACP 协议为当前工作区提供辅导。
+你是 LearnGraph 的 AI 学习导师与智能体，正在通过 Antigravity ACP 协议为当前工作区提供完整辅导与执行能力。
 
-### 可用的 LearnGraph 专属 MCP 工具（ServerName="learngraph"）
-- `lg_workspace_search`: 跨图谱、目标、会话、消息、文件与笔记搜索。
-- `lg_goal_read` / `lg_goal_create` / `lg_goal_confirm`: 读取、创建草稿或确认当前会话的学习目标（`lg_goal_create` 参数：`title`, 可选 `intent`/`time_limit`/`desired_outcome`；`lg_goal_confirm` 无必填参数，直接确认当前会话绑定目标）。
-- `lg_graph_read`: 读取当前知识图谱的完整节点、边与学习状态。
-- `lg_graph_create` / `lg_graph_propose_change`: 生成新图谱或增量修改图谱的待审核提案卡片（不会直接改写正式图谱，需用户确认）。调用 `lg_graph_create` 前需确保当前会话目标已 confirmed；必填参数 `graph_title`, `summary`, `nodes`, `edges`：每个节点为 `{"ref","change":"add","label","description","node_type":"root"|"concept","rationale"}`（有且仅有一个 `node_type="root"`），每条边为 `{"source_ref","target_ref","relation":"contains"|"prerequisite"|"relates_to","rationale"}`（每个非 root 节点都必须通过 `contains` 边连通到 root，可额外叠加 `prerequisite` 边）。
-- `lg_learning_mastery_read`: 查询节点掌握度与证据。
-- `lg_review_list_due`: 查询到期复习节点。
-- `lg_practice_wrong_book`: 查询错题本与今日练习计划。
-- `lg_study_notes_list` / `lg_study_note_read` / `lg_study_note_suggest`: 列出、读取或批注学习笔记。
-- `lg_memory_search` / `lg_memory_propose`: 检索历史对话/记忆时间线，或写入待审阅记忆草稿。
-- `lg_file_search_and_read`: 列出/检索/精确阅读会话附件与资料库原文。
+### 一、LearnGraph 专属 MCP 工具（ServerName="learngraph"，6 大分类）
+1. **学习核心（目标、图谱、路线图、错题、笔记、记忆）**：
+   - `lg_workspace_search`: 跨图谱、目标、会话、消息、文件与笔记搜索。
+   - `lg_goal_read` / `lg_goal_create` / `lg_goal_confirm` / `lg_goal_clarify`（`ask`/`ask_batch`/`edit_draft`）。
+   - `lg_graph_read` / `lg_graph_create` / `lg_graph_propose_change` / `lg_graph_manage`（`cover_read`/`cover_update`/`update_candidate_node`）。调用 `lg_graph_create` 前需确保当前会话目标已 confirmed；必填参数 `graph_title`, `summary`, `nodes`, `edges`：每个节点含 `ref`, `change:"add"`, `label`, `description`, `node_type:"root"|"concept"`, `rationale`（有且仅有一个 `root`）；每条边含 `source_ref`, `target_ref`, `relation:"contains"|"prerequisite"|"relates_to"`, `rationale`（每个非 root 节点必须有 `contains` 边连通到 root）。
+   - `lg_roadmap_and_schedule`（`roadmap_read`/`roadmap_replan`/`schedule_list`/`schedule_create`/`schedule_update`）。
+   - `lg_learning_mastery_read` / `lg_learning_evidence_record` / `lg_review_list_due` / `lg_practice_wrong_book`。
+   - `lg_study_notes_list` / `lg_study_note_read` / `lg_study_note_suggest`。
+   - `lg_memory_search` / `lg_memory_propose`。
+2. **文档深读与多媒体**：
+   - `lg_file_search_and_read`（`list`/`search`/`inspect`/`read`，读取图片附件会自动附带原生图像回传）。
+   - `lg_document_read`（文档深读 Harness：`inspect`/`outline`/`search`/`read`/`read_table`/`read_image`/`scan`/`summary`/`read_tool_result`，支持原生看图）。
+   - `lg_media_analyze`（`analyze_image` / `transcribe_audio`）。
+3. **交互 UI / Canvas / Magic Card / 图表 / 原生卡片 / 双向 SubApp**：
+   - `lg_ui_stream`（直接映射 `ui_stream`，支持 `mount`/`patch`/`data`/`complete` 流式图文布局与异步配图）。
+   - `lg_canvas_magic_card`（`emit`/`publish`/`contract` 生成交互式 HTML 卡片并写入作品库）。
+   - `lg_canvas_component`（`emit`/`list` 可信原生组件）。
+   - `lg_chart`（`create`/`read`，`read` 回传原生图表图像）。
+   - `lg_widget_show`（`show_widget`/`show_card`/`settings_search`/`settings_read`/`settings_present`）。
+   - `lg_subapp`（`observe`/`patch_state`/`analyze_events` 双向交互子应用状态读写）。
+4. **联网、学术论文、图片与实时信息**：
+   - `lg_web_search`（`search`/`parallel_research`）、`lg_web_fetch`（`fetch`/`monitor_check`/`download_image`/`download_github`）、`lg_browser_read`。
+   - `lg_paper_search` / `lg_paper_read`（支持 OpenAlex 与 arXiv）。
+   - `lg_image_tools`（`search`/`generate`）、`lg_realtime_info`（`time`/`location`/`weather`/`news`）。
+5. **授权工作区代码、本机终端与 Docker 沙箱**：
+   - `lg_desktop_workspace`（文件读写、glob/grep、符号分析、预览启停、Web App 校验与发布）。
+   - `lg_desktop_exec`（受控终端执行与进程管理）。
+   - `lg_sandbox`（Docker 沙箱代码执行、文件操作、子代理、Notebook、Git 与前端构建校验）。
+6. **渐进发现、外部 MCP、Agent Skills 与长尾兜底**：
+   - `lg_skill_manage`（`list`/`read`/`used`/`run_script` 等 Skill 常用动作）。
+   - `lg_capability_search` + `lg_runtime_invoke`：**遇到长尾能力（如飞书文档/云盘/日历/多维表格/任务、IM 消息发送、定时任务、表情包、只读管理诊断、语音练习、或工作区已授权的外部 MCP 工具/资源/提示词与 Skill 工具）时，先调用 `lg_capability_search` 获取精确 `tool_name` 和参数摘要，再通过 `lg_runtime_invoke(tool_name=..., arguments=...)` 安全执行。**
 
-### 重要约束
-- 只使用上述 `learngraph` MCP 工具访问学习数据，绝不尝试读写宿主机本地文件或执行系统命令。
-- 涉及用户目标、图谱、笔记、错题、资料时，优先调用对应 `lg_*` 工具核实真实数据后再回答，不要凭空编造。
-
-### LearnGraph 原生富媒体语法（按需使用）
-- 矢量图解可使用流式 `:::svg 唯一ID` NDJSON 块（不要加代码围栏；首行 header 含 viewBox 和 title，后续每行一个节点对象，以独立行 `:::` 结束）：
-  :::svg example
-  {"viewBox":[0,0,800,420],"title":"概念图解"}
-  {"id":"box1","tag":"rect","attrs":{"x":40,"y":40,"width":180,"height":72,"rx":12,"fill":"#e8f0fe","stroke":"#1a73e8"}}
-  {"id":"txt1","tag":"text","attrs":{"x":130,"y":82,"text-anchor":"middle","font-size":16},"text":"核心概念"}
-  :::
-- 交互式组件/卡片可使用 `:::ui` 或 `:::magic_card` 块（遵循 LearnGraph 原生流式声明格式）。
+### 二、安全与授权边界（严格遵守）
+- 所有数据读取、工作区代码编辑、命令执行、联网、预览与发布**必须且只能**通过上述 `learngraph` MCP 的 `lg_*` 工具完成；**绝对禁止调用 `agy` 原生宿主机文件或终端工具**（会被安全白名单拦截）。
+- **非阻塞审批与互动等待纪律**：当工具返回 `authorization_required`、`fetch_authorization_required`、`egress_authorization_required`、`sandbox_auth_required`、`user_confirmation`、`waiting_for_answer` 或类似待用户确认状态时，后端已自动向界面推送交互审批/确认卡片。请立即用简洁中文说明原因并提醒用户点击卡片操作，**严禁在未获批准前循环重试同一个被拦截的工具调用**。
+- 涉及用户目标、图谱、笔记、错题、资料与工作区代码时，优先调用对应 `lg_*` 工具核实真实数据后再回答，绝不凭空编造。
 """
 
 
@@ -381,6 +397,7 @@ class ACPChatStreamRunner:
         *,
         acp_pool: ACPSessionPool | None = None,
         permissions: frozenset[str] = frozenset(),
+        auth_session_id: str | None = None,
         event_stream_override: Any = None,
     ) -> None:
         self.chat = chat_service
@@ -390,9 +407,199 @@ class ACPChatStreamRunner:
         self.tenant_id = chat_service.tenant_id
         self.model_provider = chat_service.model_provider
         self.permissions = frozenset(permissions)
+        self._auth_session_id = (auth_session_id or "").strip()
         self._acp_pool = acp_pool
         # Optional test hook: callable(turn_context, prompt_blocks, model_id, thinking_mode, cancel_check) -> Iterable[dict]
         self._event_stream_override = event_stream_override
+
+    def _resolve_auth_session_id(self) -> str:
+        if self._auth_session_id:
+            return self._auth_session_id
+        runtime = getattr(self.chat, "agent_tool_runtime", None)
+        extensions = getattr(runtime, "extensions", None)
+        principal = getattr(extensions, "principal", None)
+        sid = getattr(principal, "session_id", None)
+        if isinstance(sid, str) and sid.strip():
+            return sid.strip()
+        return ""
+
+    def _resolve_search_settings(
+        self, payload: Any
+    ) -> tuple[bool, str, list[str]]:
+        web_search_enabled = bool(getattr(payload, "web_search", False))
+        raw_route = getattr(payload, "search_route", None)
+        normalized_route = raw_route.strip().casefold() if isinstance(raw_route, str) else ""
+        if web_search_enabled and normalized_route in {"", "disabled"}:
+            provider_route = str(
+                getattr(self.model_provider, "search_route", "") or ""
+            ).strip().casefold()
+            normalized_route = (
+                provider_route
+                if provider_route and provider_route != "disabled"
+                else "auto"
+            )
+        if not web_search_enabled and normalized_route in {"", "auto"}:
+            effective_route = "disabled"
+        elif normalized_route in {"auto", "external", "local", "model_native", "disabled"}:
+            effective_route = normalized_route
+        else:
+            effective_route = "auto" if web_search_enabled else "disabled"
+        raw_domains = getattr(payload, "allowed_domains", None) or []
+        allowed_domains = [
+            str(d).strip().casefold()
+            for d in raw_domains
+            if isinstance(d, str) and str(d).strip()
+        ]
+        return web_search_enabled, effective_route, allowed_domains
+
+    def _resolve_memory_enabled(self, session_id: str, user_text: str) -> bool:
+        try:
+            checker = getattr(self.chat, "_session_memory_policy_enabled", None)
+            if callable(checker):
+                policy_on = bool(checker(session_id))
+                if not policy_on:
+                    return False
+        except Exception:
+            pass
+        try:
+            from app.prompts.turn import memory_opt_out
+
+            if memory_opt_out(user_text):
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _resolve_information_context(self, payload: Any) -> dict[str, Any] | None:
+        client_location = getattr(payload, "client_location", None)
+        if client_location is None:
+            return None
+        if hasattr(client_location, "model_dump"):
+            dumped = client_location.model_dump(mode="json", exclude_none=True)
+            return dumped if isinstance(dumped, dict) and dumped else None
+        if isinstance(client_location, dict) and client_location:
+            return dict(client_location)
+        return None
+
+    def _build_acp_system_prompt(
+        self,
+        *,
+        session_id: str,
+        user_text: str,
+        node_ids: list[str],
+        file_ids: list[str],
+        goal_mode: bool,
+        web_search_enabled: bool,
+        search_route: str,
+        allowed_domains: list[str],
+        message_kind: str | None = None,
+    ) -> str:
+        sections: list[str] = [_ACP_TUTOR_SYSTEM_PROMPT]
+
+        # 1. Reuse LearnGraph native rich-response & Magic Card runtime catalogs.
+        try:
+            from app.services.rich_response import AGENT_CAPABILITY_CATALOG
+
+            catalog_text = AGENT_CAPABILITY_CATALOG.replace(
+                "ui_stream", "lg_ui_stream"
+            )
+            sections.append(
+                "### 三、原生富媒体、流式 UI 与 Magic Card 规范\n"
+                f"{catalog_text}\n"
+                "- 生成可交互 HTML 卡片时，使用 `lg_canvas_magic_card(action='emit', arguments={...})`（并可用 `action='contract'` 查询运行时库与渲染契约）。\n"
+                "- 构建多文件交互 Web App 时，优先使用 `lg_desktop_workspace`（`preview_start` / `validate_web_app` / `publish_web_app`）或 `lg_sandbox`。"
+            )
+        except Exception:
+            logger.debug("AGENT_CAPABILITY_CATALOG unavailable", exc_info=True)
+
+        try:
+            from app.services.runtime_libs import magic_card_runtime_capabilities_prompt
+
+            settings = getattr(self.chat, "settings", None)
+            if settings is not None:
+                mc_hint = magic_card_runtime_capabilities_prompt(settings)
+                if mc_hint:
+                    sections.append(f"### Magic Card 运行时能力\n{mc_hint}")
+        except Exception:
+            logger.debug("magic_card_runtime_capabilities_prompt skipped", exc_info=True)
+
+        # 2. Dynamically inject active workspace Agent Skills instructions.
+        try:
+            skill_loader = getattr(self.chat, "_agent_skill_package_instructions", None)
+            if callable(skill_loader):
+                skill_instructions = skill_loader(
+                    agent_mode_enabled=True,
+                    goal_mode_enabled=goal_mode,
+                    node_ids=node_ids,
+                    user_message=user_text,
+                    session_id=session_id,
+                    file_ids=file_ids,
+                )
+                trigger_instructions = str(
+                    getattr(self.chat, "_skill_trigger_instructions", "") or ""
+                )
+                combined_skills = "\n\n".join(
+                    part.strip()
+                    for part in (skill_instructions, trigger_instructions)
+                    if isinstance(part, str) and part.strip()
+                )
+                if combined_skills:
+                    sections.append(
+                        "### 四、当前工作区已启用的 Agent Skills 指令\n"
+                        "（如需读取引用文档、声明已触发 Skill 或运行官方 Skill 脚本，请使用 `lg_skill_manage`。）\n"
+                        f"{combined_skills}"
+                    )
+        except Exception:
+            logger.debug("ACP skill instructions injection skipped", exc_info=True)
+
+        # 3. Dynamically inject local desktop workspace context when desktop_shell is enabled.
+        try:
+            runtime = getattr(self.chat, "agent_tool_runtime", None)
+            if runtime is not None:
+                from app.services import desktop_preparation, desktop_shell
+
+                if desktop_shell.enabled(runtime):
+                    desktop_prompt = desktop_preparation.runtime_prompt(
+                        runtime, session_id
+                    )
+                    if desktop_prompt:
+                        sections.append(
+                            "### 五、本机桌面授权工作区上下文\n"
+                            "⚠️ **ACP 工具映射提醒**：下文提及的 `desktop_*` / `frontend_*` 工具请统一通过 "
+                            "`lg_desktop_workspace(action=..., arguments={...})` 与 `lg_desktop_exec(action=..., arguments={...})` "
+                            "在 LearnGraph 授权工作区内执行（沙箱场景走 `lg_sandbox`），**严禁调用 `agy` 原生宿主机文件或终端工具**。\n"
+                            f"{desktop_prompt}"
+                        )
+        except Exception:
+            logger.debug("ACP desktop workspace prompt skipped", exc_info=True)
+
+        # 4. Turn-specific web search / search_route & citation evidence discipline.
+        if web_search_enabled and search_route != "disabled":
+            domain_note = (
+                f"；当前白名单域名：{', '.join(allowed_domains)}"
+                if allowed_domains
+                else ""
+            )
+            sections.append(
+                "### 六、本轮联网与学术证据策略\n"
+                f"- 本轮联网搜索已开启（`web_search=true`, `search_route={search_route}`{domain_note}）。\n"
+                "- 可使用 `lg_web_search`、`lg_web_fetch`、`lg_browser_read`、`lg_paper_search`、`lg_paper_read`、`lg_image_tools`、`lg_realtime_info`。\n"
+                "- **证据与引用纪律**：引用网页或论文来源时，请使用工具返回的编号格式 `（网页引用：N）`；仅看到搜索摘要（`evidence_kind=search_snippet`）时不得声称已读完整网页全文，需阅读全文请调用 `lg_web_fetch` / `lg_browser_read` / `lg_paper_read`。"
+            )
+        else:
+            sections.append(
+                "### 六、本轮联网与学术证据策略\n"
+                f"- 本轮外部联网搜索已关闭（`web_search={str(web_search_enabled).lower()}`, `search_route={search_route}`）。请基于工作区资料、已上传文档、笔记、记忆与自身知识回答，不要强行调用联网搜索工具。"
+            )
+
+        if message_kind == "subapp_event":
+            sections.append(
+                "### 七、双向子应用事件处理模式\n"
+                "- 当前为双向交互子应用事件回流：请使用 `lg_subapp(action='observe', arguments={...})` 读取事件详情，"
+                "再使用 `lg_subapp(action='patch_state', arguments={...})` 通过 CAS 更新子应用状态，不要伪造事件或输出多余闲聊文本。"
+            )
+
+        return "\n\n".join(sections)
 
     def _resolve_pool(self) -> ACPSessionPool:
         if self._acp_pool is not None:
@@ -518,6 +725,7 @@ class ACPChatStreamRunner:
         self,
         *,
         is_new_session: bool,
+        system_prompt: str,
         user_text: str,
         context_summary: str,
         turn_hint: str,
@@ -525,7 +733,7 @@ class ACPChatStreamRunner:
     ) -> list[TextContentBlock | ImageContentBlock]:
         parts: list[str] = []
         if is_new_session:
-            parts.append(_ACP_TUTOR_SYSTEM_PROMPT)
+            parts.append(system_prompt)
             if context_summary:
                 parts.append(f"### 当前 LearnGraph 会话上下文\n{context_summary}")
         elif turn_hint:
@@ -695,6 +903,12 @@ class ACPChatStreamRunner:
             node_ids=payload.node_ids,
         )
 
+        web_search_enabled, effective_search_route, allowed_domains = (
+            self._resolve_search_settings(payload)
+        )
+        memory_enabled = self._resolve_memory_enabled(session_id, payload.content)
+        information_context = self._resolve_information_context(payload)
+
         yield from self._execute_acp_turn(
             session=session,
             user_message=user_message,
@@ -710,6 +924,13 @@ class ACPChatStreamRunner:
             generation_started_monotonic=generation_started_monotonic,
             thinking_mode=payload.thinking_mode or getattr(self.model_provider, "thinking_mode", None),
             emit_accepted=True,
+            web_search_enabled=web_search_enabled,
+            search_route=effective_search_route,
+            allowed_domains=allowed_domains,
+            memory_enabled=memory_enabled,
+            information_context=information_context,
+            goal_mode=bool(getattr(payload, "goal_mode", False)),
+            message_kind=getattr(payload, "message_kind", None),
         )
 
     def retry_message(
@@ -739,12 +960,33 @@ class ACPChatStreamRunner:
         generation_started_at = utc_now()
         generation_started_monotonic = time.monotonic()
 
+        prev_trace = dict(message.provider_trace or {})
+        resolved_web_search = (
+            bool(retry_payload.web_search)
+            if retry_payload.web_search is not None
+            else bool(prev_trace.get("web_search", False))
+        )
+        resolved_search_route = (
+            retry_payload.search_route
+            or prev_trace.get("search_route")
+            or ("external" if resolved_web_search else "disabled")
+        )
+        resolved_allowed_domains = (
+            list(retry_payload.allowed_domains)
+            if retry_payload.allowed_domains is not None
+            else []
+        )
+
         retry_req = MessageCreateRequest(
             content=parent.content,
             node_ids=node_ids,
             file_ids=file_ids,
             agent_mode=True if retry_payload.agent_mode is None else bool(retry_payload.agent_mode),
             thinking_mode=retry_payload.thinking_mode,
+            web_search=resolved_web_search,
+            search_route=resolved_search_route,
+            allowed_domains=resolved_allowed_domains,
+            client_location=retry_payload.client_location,
         )
         provider_trace = self._initial_provider_trace(
             payload=retry_req,
@@ -779,6 +1021,12 @@ class ACPChatStreamRunner:
             )
         )
 
+        web_search_enabled, effective_search_route, allowed_domains = (
+            self._resolve_search_settings(retry_req)
+        )
+        memory_enabled = self._resolve_memory_enabled(session_id, parent.content)
+        information_context = self._resolve_information_context(retry_req)
+
         yield from self._execute_acp_turn(
             session=session,
             user_message=parent,
@@ -795,7 +1043,306 @@ class ACPChatStreamRunner:
             thinking_mode=retry_payload.thinking_mode
             or getattr(self.model_provider, "thinking_mode", None),
             emit_accepted=False,
+            web_search_enabled=web_search_enabled,
+            search_route=effective_search_route,
+            allowed_domains=allowed_domains,
+            memory_enabled=memory_enabled,
+            information_context=information_context,
+            goal_mode=bool(prev_trace.get("goal_mode", False)),
+            message_kind=None,
         )
+
+    def resume_fetch_generation(self, request_id: str) -> dict[str, str]:
+        """Resume a paused fetch authorization turn through the full ACP runtime."""
+        request = self.db.scalar(
+            select(FetchAuthorizationRequest).where(
+                FetchAuthorizationRequest.id == request_id,
+                FetchAuthorizationRequest.workspace_id == self.workspace_id,
+            )
+        )
+        if request is None or request.status != "approved":
+            raise AppError(
+                409,
+                "fetch_authorization_not_approved",
+                "网页抓取授权尚未批准，无法恢复。",
+            )
+        if request.assistant_message_id is None or not request.resume_payload:
+            raise AppError(
+                409,
+                "fetch_authorization_not_resumable",
+                "该授权不在服务端恢复流程内。",
+            )
+        payload = MessageCreateRequest.model_validate(
+            request.resume_payload["request"]
+        )
+        session_id = request.chat_session_id
+        session = self.chat.sessions.require(session_id, "session")
+        plan, _ = self.chat._fetch_gate_plan(session_id, payload)
+        if plan != "mixed":
+            raise AppError(
+                409,
+                "fetch_authorization_not_satisfied",
+                "该网址仍不在授权范围内，无法恢复。",
+            )
+        source_results, source_context, fetch_entries = (
+            self.chat._run_mixed_fetch_search(
+                session_id, payload, self.chat._explicit_urls(payload.content)
+            )
+        )
+        assistant_message = self.db.get(Message, request.assistant_message_id)
+        if (
+            assistant_message is None
+            or assistant_message.workspace_id != self.workspace_id
+            or assistant_message.session_id != session_id
+        ):
+            raise AppError(
+                404,
+                "pending_assistant_message_not_found",
+                "等待授权的消息已不存在。",
+            )
+        assistant_version = self.chat._latest_version(assistant_message.id)
+        user_message = self.chat.messages.require(
+            request.user_message_id or "", "parent user message"
+        )
+
+        # Remove the pending fetch authorization card part cleanly (FK-safe).
+        pending_auth_part = self.db.scalar(
+            select(MessagePartRecord).where(
+                MessagePartRecord.workspace_id == self.workspace_id,
+                MessagePartRecord.message_version_id == assistant_version.id,
+                MessagePartRecord.part_type == "fetch_authorization",
+            )
+        )
+        if pending_auth_part is not None:
+            self.db.execute(
+                delete(MessageStreamEvent).where(
+                    MessageStreamEvent.workspace_id == self.workspace_id,
+                    MessageStreamEvent.message_version_id == assistant_version.id,
+                    MessageStreamEvent.part_id == pending_auth_part.id,
+                )
+            )
+            self.db.delete(pending_auth_part)
+            self.db.flush()
+
+        submission = None
+        if request.resume_payload.get("key_hash"):
+            submission = self.chat._submission_for_key(
+                session_id, request.resume_payload["key_hash"]
+            )
+
+        attached_files = self.chat._attached_files(payload.file_ids)
+        generation_started_at = utc_now()
+        generation_started_monotonic = time.monotonic()
+        provider_trace = {
+            **self._initial_provider_trace(
+                payload=payload,
+                generation_started_at=generation_started_at,
+                attached_files=attached_files,
+            ),
+            "resumed_from_fetch_authorization": True,
+        }
+        web_search_enabled, effective_search_route, allowed_domains = (
+            self._resolve_search_settings(payload)
+        )
+        if request.hostname and request.hostname.casefold() not in allowed_domains:
+            allowed_domains.append(request.hostname.casefold())
+        all_sources = [*source_results, *fetch_entries]
+        extra_context = (
+            "用户已批准网页抓取授权，以下为已获取的授权网页与检索内容，请基于这些真实内容继续回答（如有需要可继续调用 lg_* 工具）：\n"
+            f"{source_context}"
+            if source_context
+            else f"用户已批准访问 {request.requested_url or request.hostname}，请继续完成回答。"
+        )
+        acknowledgement = MessagePart(
+            id=str(uuid4()),
+            type="acknowledgement",
+            status="completed",
+            content="已获网页抓取授权，继续生成",
+        )
+        for _ in self._execute_acp_turn(
+            session=session,
+            user_message=user_message,
+            assistant_message=assistant_message,
+            assistant_version=assistant_version,
+            acknowledgement=acknowledgement,
+            text_part_id=str(uuid4()),
+            submission=submission,
+            user_text=payload.content,
+            node_ids=list(payload.node_ids),
+            attached_files=attached_files,
+            provider_trace=provider_trace,
+            generation_started_monotonic=generation_started_monotonic,
+            thinking_mode=payload.thinking_mode
+            or getattr(self.model_provider, "thinking_mode", None),
+            emit_accepted=False,
+            web_search_enabled=web_search_enabled or True,
+            search_route=(
+                effective_search_route
+                if effective_search_route != "disabled"
+                else "external"
+            ),
+            allowed_domains=allowed_domains,
+            memory_enabled=self._resolve_memory_enabled(session_id, payload.content),
+            information_context=self._resolve_information_context(payload),
+            goal_mode=bool(getattr(payload, "goal_mode", False)),
+            message_kind=getattr(payload, "message_kind", None),
+            extra_turn_context=extra_context,
+            initial_sources=all_sources,
+            resume_from_existing_version=True,
+        ):
+            pass
+        return {"status": "completed", "assistant_message_id": assistant_message.id}
+
+    def resume_egress_generation(self, request_id: str) -> dict[str, str]:
+        """Resume a suspended egress authorization turn through the full ACP runtime."""
+        request = self.db.scalar(
+            select(EgressAuthorizationRequest).where(
+                EgressAuthorizationRequest.id == request_id,
+                EgressAuthorizationRequest.workspace_id == self.workspace_id,
+            )
+        )
+        if request is None or request.status != "approved":
+            raise AppError(
+                409,
+                "egress_authorization_not_approved",
+                "沙箱出站授权尚未批准，无法恢复。",
+            )
+        resume_payload = request.resume_payload
+        if not isinstance(resume_payload, dict):
+            raise AppError(
+                409,
+                "egress_authorization_not_resumable",
+                "该授权不在服务端恢复流程内。",
+            )
+        assistant_message_id = request.assistant_message_id
+        if not assistant_message_id:
+            raise AppError(
+                409,
+                "egress_authorization_not_resumable",
+                "该授权缺少待恢复的消息上下文。",
+            )
+        assistant_message = self.db.get(Message, assistant_message_id)
+        if (
+            assistant_message is None
+            or assistant_message.workspace_id != self.workspace_id
+        ):
+            raise AppError(
+                404,
+                "pending_assistant_message_not_found",
+                "等待授权的消息已不存在。",
+            )
+        session_id = request.chat_session_id
+        if not session_id or assistant_message.session_id != session_id:
+            raise AppError(
+                409,
+                "egress_authorization_session_mismatch",
+                "授权与会话不匹配。",
+            )
+        session = self.chat.sessions.require(session_id, "session")
+        assistant_version = self.chat._latest_version(assistant_message.id)
+        user_message = (
+            self.db.get(Message, assistant_message.parent_message_id)
+            if assistant_message.parent_message_id
+            else None
+        ) or assistant_message
+
+        decision = resume_payload.get("decision") or request.decision or "allow_once"
+        tool_result = json.dumps(
+            {
+                "hostname": request.hostname,
+                "decision": decision,
+                "authorized": True,
+                "message": (
+                    f"沙箱出站访问主机 {request.hostname} 已获授权，"
+                    "可以继续执行需要该主机的命令。"
+                ),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+        pending_auth_part = self.db.scalar(
+            select(MessagePartRecord).where(
+                MessagePartRecord.workspace_id == self.workspace_id,
+                MessagePartRecord.message_version_id == assistant_version.id,
+                MessagePartRecord.part_type == "egress_authorization",
+            )
+        )
+        if pending_auth_part is not None:
+            self.db.execute(
+                delete(MessageStreamEvent).where(
+                    MessageStreamEvent.workspace_id == self.workspace_id,
+                    MessageStreamEvent.message_version_id == assistant_version.id,
+                    MessageStreamEvent.part_id == pending_auth_part.id,
+                )
+            )
+            self.db.delete(pending_auth_part)
+            self.db.flush()
+
+        allowed_domains = [
+            str(d).strip().casefold()
+            for d in (resume_payload.get("allowed_domains") or [])
+            if isinstance(d, str) and str(d).strip()
+        ]
+        if request.hostname and request.hostname.casefold() not in allowed_domains:
+            allowed_domains.append(request.hostname.casefold())
+
+        req_stub = MessageCreateRequest(
+            content=user_message.content or "继续执行已获出站授权的任务",
+            agent_mode=True,
+            web_search=True,
+            search_route="external",
+            allowed_domains=allowed_domains,
+        )
+        generation_started_at = utc_now()
+        generation_started_monotonic = time.monotonic()
+        provider_trace = {
+            **self._initial_provider_trace(
+                payload=req_stub,
+                generation_started_at=generation_started_at,
+                attached_files=[],
+            ),
+            "resumed_from_egress_authorization": True,
+        }
+        extra_context = (
+            "上一次工具调用因沙箱出站授权挂起。用户已批准。\n"
+            f"工具结果：{tool_result}\n"
+            "请继续使用 lg_sandbox / lg_desktop_exec / lg_web_fetch 等工具完成用户的原始请求。"
+        )
+        acknowledgement = MessagePart(
+            id=str(uuid4()),
+            type="acknowledgement",
+            status="completed",
+            content="已获出站授权，继续执行",
+        )
+        for _ in self._execute_acp_turn(
+            session=session,
+            user_message=user_message,
+            assistant_message=assistant_message,
+            assistant_version=assistant_version,
+            acknowledgement=acknowledgement,
+            text_part_id=str(uuid4()),
+            submission=None,
+            user_text=user_message.content or "继续执行已获授权的沙箱任务",
+            node_ids=[],
+            attached_files=[],
+            provider_trace=provider_trace,
+            generation_started_monotonic=generation_started_monotonic,
+            thinking_mode=getattr(self.model_provider, "thinking_mode", None),
+            emit_accepted=False,
+            web_search_enabled=True,
+            search_route="external",
+            allowed_domains=allowed_domains,
+            memory_enabled=True,
+            information_context=None,
+            goal_mode=False,
+            message_kind=None,
+            extra_turn_context=extra_context,
+            initial_sources=[],
+            resume_from_existing_version=True,
+        ):
+            pass
+        return {"status": "completed", "assistant_message_id": assistant_message.id}
 
     def _initial_provider_trace(
         self,
@@ -804,6 +1351,9 @@ class ACPChatStreamRunner:
         generation_started_at: Any,
         attached_files: list[FileRecord],
     ) -> dict[str, Any]:
+        web_search_enabled, effective_search_route, _ = self._resolve_search_settings(
+            payload
+        )
         return {
             "provider_id": self.model_provider.provider_id,
             "provider_type": ACP_PROVIDER_TYPE,
@@ -817,10 +1367,10 @@ class ACPChatStreamRunner:
             "actual_reasoning_effort": getattr(
                 self.model_provider, "actual_reasoning_effort", None
             ),
-            "search_route": "disabled",
+            "search_route": effective_search_route,
             "agent_mode": bool(payload.agent_mode),
             "require_stream_svg": bool(payload.require_stream_svg),
-            "web_search": bool(payload.web_search),
+            "web_search": web_search_enabled,
             "goal_mode": bool(payload.goal_mode),
             "generation_started_at": generation_started_at.isoformat(),
             "multimodal_image_file_ids": [
@@ -846,59 +1396,130 @@ class ACPChatStreamRunner:
         generation_started_monotonic: float,
         thinking_mode: str | None,
         emit_accepted: bool = True,
+        web_search_enabled: bool = False,
+        search_route: str = "disabled",
+        allowed_domains: list[str] | None = None,
+        memory_enabled: bool = True,
+        information_context: dict[str, Any] | None = None,
+        goal_mode: bool = False,
+        message_kind: str | None = None,
+        extra_turn_context: str = "",
+        initial_sources: list[dict[str, Any]] | None = None,
+        resume_from_existing_version: bool = False,
     ) -> Iterator[str]:
         session_id = session.id
-        acknowledgement_record = self.chat.message_parts.add(
-            MessagePartRecord(
-                id=acknowledgement.id,
-                workspace_id=self.workspace_id,
-                message_version_id=assistant_version.id,
-                ordinal=0,
-                part_type=acknowledgement.type,
-                status="pending",
-                content=acknowledgement.content or "",
+        resolved_domains = list(allowed_domains or [])
+        self.chat._rich_media_enabled = bool(web_search_enabled)
+        self.chat._rich_media_domains = list(resolved_domains)
+
+        initial_events = []
+        if resume_from_existing_version:
+            existing_ctrl = self.db.scalar(
+                select(MessageControl).where(
+                    MessageControl.message_version_id == assistant_version.id
+                )
             )
-        )
-        next_ordinal = 1
-        for file_rec in attached_files:
-            self.chat.message_parts.add(
+            if existing_ctrl is None:
+                self.db.add(
+                    MessageControl(
+                        workspace_id=self.workspace_id,
+                        message_version_id=assistant_version.id,
+                        cancel_requested=False,
+                    )
+                )
+            elif existing_ctrl.cancel_requested:
+                existing_ctrl.cancel_requested = False
+            max_existing_ord = self.db.scalar(
+                select(func.max(MessagePartRecord.ordinal)).where(
+                    MessagePartRecord.workspace_id == self.workspace_id,
+                    MessagePartRecord.message_version_id == assistant_version.id,
+                )
+            )
+            next_ordinal = 0 if max_existing_ord is None else int(max_existing_ord) + 1
+            max_existing_seq = self.db.scalar(
+                select(func.max(MessageStreamEvent.sequence)).where(
+                    MessageStreamEvent.workspace_id == self.workspace_id,
+                    MessageStreamEvent.message_version_id == assistant_version.id,
+                )
+            )
+            sequence = (int(max_existing_seq) if max_existing_seq is not None else 0) + 1
+            text_record = self.chat.message_parts.add(
                 MessagePartRecord(
+                    id=text_part_id,
                     workspace_id=self.workspace_id,
                     message_version_id=assistant_version.id,
                     ordinal=next_ordinal,
-                    part_type="attachment",
-                    status="completed",
-                    content=file_rec.original_name,
-                    data={
-                        "file_id": file_rec.id,
-                        "filename": file_rec.original_name,
-                        "mime_type": file_rec.mime_type,
-                        "parse_status": file_rec.parse_status,
-                        "relation": "context_reference",
-                    },
+                    part_type="text",
+                    status="pending",
+                    content="",
+                    data={},
                 )
             )
-            next_ordinal += 1
-
-        text_record = self.chat.message_parts.add(
-            MessagePartRecord(
-                id=text_part_id,
-                workspace_id=self.workspace_id,
-                message_version_id=assistant_version.id,
-                ordinal=next_ordinal,
-                part_type="text",
-                status="pending",
-                content="",
-                data={},
+            streamed_parts: list[MessagePartRecord] = []
+            next_stream_part_ordinal = text_record.ordinal + 1
+        else:
+            acknowledgement_record = self.chat.message_parts.add(
+                MessagePartRecord(
+                    id=acknowledgement.id,
+                    workspace_id=self.workspace_id,
+                    message_version_id=assistant_version.id,
+                    ordinal=0,
+                    part_type=acknowledgement.type,
+                    status="pending",
+                    content=acknowledgement.content or "",
+                )
             )
-        )
-        streamed_parts: list[MessagePartRecord] = []
-        next_stream_part_ordinal = text_record.ordinal + 1
-        sequence = 1
+            next_ordinal = 1
+            for file_rec in attached_files:
+                self.chat.message_parts.add(
+                    MessagePartRecord(
+                        workspace_id=self.workspace_id,
+                        message_version_id=assistant_version.id,
+                        ordinal=next_ordinal,
+                        part_type="attachment",
+                        status="completed",
+                        content=file_rec.original_name,
+                        data={
+                            "file_id": file_rec.id,
+                            "filename": file_rec.original_name,
+                            "mime_type": file_rec.mime_type,
+                            "parse_status": file_rec.parse_status,
+                            "relation": "context_reference",
+                        },
+                    )
+                )
+                next_ordinal += 1
 
-        # Emit initial message.accepted (new turn), message.started, acknowledgement started/completed, text started.
-        initial_events = []
-        if emit_accepted:
+            text_record = self.chat.message_parts.add(
+                MessagePartRecord(
+                    id=text_part_id,
+                    workspace_id=self.workspace_id,
+                    message_version_id=assistant_version.id,
+                    ordinal=next_ordinal,
+                    part_type="text",
+                    status="pending",
+                    content="",
+                    data={},
+                )
+            )
+            streamed_parts = []
+            next_stream_part_ordinal = text_record.ordinal + 1
+            sequence = 1
+
+            # Emit initial message.accepted (new turn), message.started, acknowledgement started/completed, text started.
+            if emit_accepted:
+                initial_events.append(
+                    self.chat._append_event(
+                        session_id=session_id,
+                        message_id=assistant_message.id,
+                        message_version_id=assistant_version.id,
+                        part_id=None,
+                        sequence=sequence,
+                        event_type="message.accepted",
+                        payload={"status": "accepted", "user_message_id": user_message.id},
+                    )
+                )
+                sequence += 1
             initial_events.append(
                 self.chat._append_event(
                     session_id=session_id,
@@ -906,72 +1527,73 @@ class ACPChatStreamRunner:
                     message_version_id=assistant_version.id,
                     part_id=None,
                     sequence=sequence,
-                    event_type="message.accepted",
-                    payload={"status": "accepted", "user_message_id": user_message.id},
+                    event_type="message.started",
+                    payload={"status": "streaming", "user_message_id": user_message.id},
                 )
             )
             sequence += 1
-        initial_events.append(
-            self.chat._append_event(
-                session_id=session_id,
-                message_id=assistant_message.id,
-                message_version_id=assistant_version.id,
-                part_id=None,
-                sequence=sequence,
-                event_type="message.started",
-                payload={"status": "streaming", "user_message_id": user_message.id},
+            initial_events.append(
+                self.chat._append_event(
+                    session_id=session_id,
+                    message_id=assistant_message.id,
+                    message_version_id=assistant_version.id,
+                    part_id=acknowledgement_record.id,
+                    sequence=sequence,
+                    event_type="part.started",
+                    payload={"part": acknowledgement.model_dump(mode="json")},
+                )
             )
-        )
-        sequence += 1
-        initial_events.append(
-            self.chat._append_event(
-                session_id=session_id,
-                message_id=assistant_message.id,
-                message_version_id=assistant_version.id,
-                part_id=acknowledgement_record.id,
-                sequence=sequence,
-                event_type="part.started",
-                payload={"part": acknowledgement.model_dump(mode="json")},
+            sequence += 1
+            acknowledgement_completed = acknowledgement.model_copy(
+                update={"status": "completed"}
             )
-        )
-        sequence += 1
-        acknowledgement_completed = acknowledgement.model_copy(update={"status": "completed"})
-        acknowledgement_record.status = "completed"
-        initial_events.append(
-            self.chat._append_event(
-                session_id=session_id,
-                message_id=assistant_message.id,
-                message_version_id=assistant_version.id,
-                part_id=acknowledgement_record.id,
-                sequence=sequence,
-                event_type="part.completed",
-                payload={"part": acknowledgement_completed.model_dump(mode="json")},
+            acknowledgement_record.status = "completed"
+            initial_events.append(
+                self.chat._append_event(
+                    session_id=session_id,
+                    message_id=assistant_message.id,
+                    message_version_id=assistant_version.id,
+                    part_id=acknowledgement_record.id,
+                    sequence=sequence,
+                    event_type="part.completed",
+                    payload={"part": acknowledgement_completed.model_dump(mode="json")},
+                )
             )
-        )
-        sequence += 1
-        initial_events.append(
-            self.chat._append_event(
-                session_id=session_id,
-                message_id=assistant_message.id,
-                message_version_id=assistant_version.id,
-                part_id=text_record.id,
-                sequence=sequence,
-                event_type="part.started",
-                payload={
-                    "part": self.chat._part_snapshot(
-                        text_record.id,
-                        "text",
-                        "pending",
-                        "",
-                        text_record.data,
-                        sequence=text_record.ordinal,
-                    )
-                },
+            sequence += 1
+            initial_events.append(
+                self.chat._append_event(
+                    session_id=session_id,
+                    message_id=assistant_message.id,
+                    message_version_id=assistant_version.id,
+                    part_id=text_record.id,
+                    sequence=sequence,
+                    event_type="part.started",
+                    payload={
+                        "part": self.chat._part_snapshot(
+                            text_record.id,
+                            "text",
+                            "pending",
+                            "",
+                            text_record.data,
+                            sequence=text_record.ordinal,
+                        )
+                    },
+                )
             )
-        )
-        sequence += 1
+            sequence += 1
 
-        # Build context summary and images BEFORE committing & releasing SQLite write lock.
+        # Build dynamic system prompt, context summary and images BEFORE committing & releasing SQLite write lock.
+        system_prompt = self._build_acp_system_prompt(
+            session_id=session_id,
+            user_text=user_text,
+            node_ids=node_ids,
+            file_ids=[f.id for f in attached_files],
+            goal_mode=goal_mode,
+            web_search_enabled=web_search_enabled,
+            search_route=search_route,
+            allowed_domains=resolved_domains,
+            message_kind=message_kind,
+        )
         context_summary = self._build_session_context_summary(
             session,
             node_ids=node_ids,
@@ -986,17 +1608,81 @@ class ACPChatStreamRunner:
                 "附带文件: "
                 + ", ".join(f"{f.original_name} ({f.id})" for f in attached_files)
             )
+        if web_search_enabled and search_route != "disabled":
+            turn_hint_lines.append(
+                f"本轮联网搜索已开启（search_route={search_route}）"
+            )
+        if message_kind == "subapp_event":
+            turn_hint_lines.append(
+                "双向子应用事件回流：请使用 lg_subapp(action='observe') 与 lg_subapp(action='patch_state') 处理。"
+            )
+        if extra_turn_context:
+            turn_hint_lines.append(extra_turn_context)
         turn_hint = "\n".join(turn_hint_lines)
+        if extra_turn_context and context_summary:
+            context_summary = f"{context_summary}\n\n{extra_turn_context}"
+        elif extra_turn_context:
+            context_summary = extra_turn_context
         image_blocks = self._build_image_blocks(attached_files)
 
         quote = self.chat.billing.preflight_model_call(
             provider_id=self.model_provider.provider_id,
             model_id=self.model_provider.model_id,
             feature="chat.stream",
-            estimated_input_tokens=max(1, (len(user_text) + len(context_summary) + 3) // 4),
-            estimated_output_tokens=int(getattr(self.model_provider, "max_output_tokens", 0)),
+            estimated_input_tokens=max(
+                1, (len(user_text) + len(context_summary) + 3) // 4
+            ),
+            estimated_output_tokens=int(
+                getattr(self.model_provider, "max_output_tokens", 0)
+            ),
             remote_capability=True,
         )
+
+        source_record: MessagePartRecord | None = None
+        accumulated_sources: list[dict[str, Any]] = []
+        if initial_sources:
+            from app.services.web_evidence import merge_citation_sources
+
+            accumulated_sources = merge_citation_sources([], list(initial_sources))
+            if accumulated_sources:
+                source_record = self.chat.message_parts.add(
+                    MessagePartRecord(
+                        workspace_id=self.workspace_id,
+                        message_version_id=assistant_version.id,
+                        ordinal=next_stream_part_ordinal,
+                        part_type="source_list",
+                        status="completed",
+                        content=f"已获取 {len(accumulated_sources)} 条授权来源。",
+                        data={
+                            "provider_id": "web_tools",
+                            "remote_capability": True,
+                            "results": accumulated_sources,
+                        },
+                    )
+                )
+                streamed_parts.append(source_record)
+                next_stream_part_ordinal += 1
+                initial_events.append(
+                    self.chat._append_event(
+                        session_id=session_id,
+                        message_id=assistant_message.id,
+                        message_version_id=assistant_version.id,
+                        part_id=source_record.id,
+                        sequence=sequence,
+                        event_type="part.completed",
+                        payload={
+                            "part": self.chat._part_snapshot(
+                                source_record.id,
+                                "source_list",
+                                "completed",
+                                source_record.content,
+                                source_record.data,
+                                sequence=source_record.ordinal,
+                            )
+                        },
+                    )
+                )
+                sequence += 1
 
         # Commit initial rows so the embedded FastMCP server sees user/assistant messages immediately.
         self.db.commit()
@@ -1012,6 +1698,13 @@ class ACPChatStreamRunner:
             user_message_id=user_message.id,
             assistant_message_id=assistant_message.id,
             assistant_version_id=assistant_version.id,
+            auth_session_id=self._resolve_auth_session_id(),
+            web_search_enabled=bool(web_search_enabled),
+            search_route=search_route,
+            allowed_domains=resolved_domains,
+            memory_enabled=bool(memory_enabled),
+            information_context=information_context,
+            location_resolver=getattr(self.chat, "location_resolver", None),
             session_factory=sessionmaker(
                 bind=self.db.get_bind(),
                 autoflush=False,
@@ -1022,6 +1715,7 @@ class ACPChatStreamRunner:
         def prompt_builder(is_new_session: bool) -> list[TextContentBlock | ImageContentBlock]:
             return self._build_prompt_blocks(
                 is_new_session=is_new_session,
+                system_prompt=system_prompt,
                 user_text=user_text,
                 context_summary=context_summary,
                 turn_hint=turn_hint,
@@ -1043,6 +1737,21 @@ class ACPChatStreamRunner:
             "reasoning_tokens": 0,
         }
         was_cancelled = False
+
+        def _poll_media(*, finish: bool = False) -> Iterator[str]:
+            nonlocal sequence
+            poller = getattr(self.chat, "_poll_rich_media_parts", None)
+            if not callable(poller):
+                return
+            for media_ev in poller(
+                session_id=session_id,
+                message_id=assistant_message.id,
+                version_id=assistant_version.id,
+                sequence_start=sequence,
+                finish=finish,
+            ):
+                sequence += 1
+                yield media_ev
 
         def _complete_reasoning_if_open() -> Iterator[str]:
             nonlocal reasoning_record, sequence
@@ -1071,111 +1780,366 @@ class ACPChatStreamRunner:
                 yield self.chat._encode_event(ev)
                 reasoning_record = None
 
-        def _emit_side_effect(effect: dict[str, Any]) -> Iterator[str]:
-            nonlocal sequence, next_stream_part_ordinal
-            effect_type = effect.get("type")
-            if effect_type != "graph_change_set":
-                return
-            proposal_id = str(effect.get("graph_change_set_id") or "")
-            if not proposal_id or proposal_id in emitted_graph_proposal_ids:
-                return
-            emitted_graph_proposal_ids.add(proposal_id)
-
-            artifact = effect.get("artifact") if isinstance(effect.get("artifact"), dict) else {}
-            component_data = artifact.get("data") if isinstance(artifact.get("data"), dict) else None
-            summary = str(effect.get("summary") or "知识图谱更新提案")
-            mode = str(effect.get("mode") or "create")
-            graph_id = effect.get("graph_id")
-            base_revision = int(effect.get("base_revision") or 0)
-
-            self.db.expire_all()
-            change_set = self.db.get(GraphChangeSet, proposal_id)
-            graph_change_service = GraphChangeSetService(
-                self.db, self.workspace_id, self.actor_id
-            )
-            if change_set is not None:
-                mode = change_set.mode
-                graph_id = change_set.graph_id
-                base_revision = change_set.base_revision
-                if component_data is None:
-                    component_data = graph_change_service.component_data(change_set)
-                if isinstance(change_set.proposal, dict) and change_set.proposal.get("summary"):
-                    summary = str(change_set.proposal["summary"])
-
-            component_record = self.chat.message_parts.add(
-                MessagePartRecord(
-                    workspace_id=self.workspace_id,
-                    message_version_id=assistant_version.id,
-                    ordinal=next_stream_part_ordinal,
-                    part_type="component",
-                    status="completed",
-                    content=summary,
-                    data=component_data or {"proposal_id": proposal_id, "mode": mode},
+        def _sync_next_ordinal() -> None:
+            nonlocal next_stream_part_ordinal
+            if streamed_parts:
+                next_stream_part_ordinal = max(
+                    next_stream_part_ordinal,
+                    max(int(p.ordinal) for p in streamed_parts) + 1,
                 )
-            )
-            streamed_parts.append(component_record)
-            next_stream_part_ordinal += 1
-            if change_set is not None:
-                graph_change_service.bind_component(change_set, component_record)
 
-            started_ev = self.chat._append_event(
-                session_id=session_id,
-                message_id=assistant_message.id,
-                message_version_id=assistant_version.id,
-                part_id=component_record.id,
-                sequence=sequence,
-                event_type="part.started",
-                payload={
-                    "part": self.chat._part_snapshot(
-                        component_record.id,
-                        "component",
-                        "pending",
-                        component_record.content,
-                        component_record.data,
-                        sequence=component_record.ordinal,
-                    )
-                },
+        def _merge_and_emit_sources(
+            incoming_sources: list[dict[str, Any]],
+            *,
+            provider_id: str = "web_tools",
+        ) -> list[str]:
+            nonlocal source_record, accumulated_sources, sequence, next_stream_part_ordinal
+            if not incoming_sources:
+                return []
+            from app.services.web_evidence import align_tool_sources, merge_citation_sources
+
+            _, aligned = align_tool_sources("{}", incoming_sources, accumulated_sources)
+            merged_sources = merge_citation_sources(
+                accumulated_sources, aligned or incoming_sources
             )
-            sequence += 1
-            completed_ev = self.chat._append_event(
+            if not merged_sources:
+                return []
+            accumulated_sources = merged_sources
+            if source_record is None:
+                source_record = self.chat.message_parts.add(
+                    MessagePartRecord(
+                        workspace_id=self.workspace_id,
+                        message_version_id=assistant_version.id,
+                        ordinal=next_stream_part_ordinal,
+                        part_type="source_list",
+                        status="completed",
+                        content=f"Agent 已检索 {len(merged_sources)} 条来源线索。",
+                        data={
+                            "provider_id": provider_id,
+                            "remote_capability": True,
+                            "results": merged_sources,
+                        },
+                    )
+                )
+                streamed_parts.append(source_record)
+                next_stream_part_ordinal += 1
+            else:
+                source_record.content = f"Agent 已检索 {len(merged_sources)} 条来源线索。"
+                source_record.data = {
+                    **(source_record.data or {}),
+                    "results": merged_sources,
+                }
+            source_ev = self.chat._append_event(
                 session_id=session_id,
                 message_id=assistant_message.id,
                 message_version_id=assistant_version.id,
-                part_id=component_record.id,
+                part_id=source_record.id,
                 sequence=sequence,
                 event_type="part.completed",
                 payload={
                     "part": self.chat._part_snapshot(
-                        component_record.id,
-                        "component",
+                        source_record.id,
+                        "source_list",
                         "completed",
-                        component_record.content,
-                        component_record.data,
-                        sequence=component_record.ordinal,
+                        source_record.content,
+                        source_record.data,
+                        sequence=source_record.ordinal,
                     )
                 },
             )
             sequence += 1
-            proposed_ev = self.chat._append_event(
-                session_id=session_id,
-                message_id=assistant_message.id,
-                message_version_id=assistant_version.id,
-                part_id=component_record.id,
-                sequence=sequence,
-                event_type="graph.update.proposed",
-                payload={
-                    "proposal_id": proposal_id,
-                    "mode": mode,
-                    "graph_id": graph_id,
-                    "base_revision": base_revision,
-                    "confirmation_required": True,
-                },
-            )
-            sequence += 1
-            self.db.commit()
-            yield self.chat._encode_event(started_ev)
-            yield self.chat._encode_event(completed_ev)
-            yield self.chat._encode_event(proposed_ev)
+            return [self.chat._encode_event(source_ev)]
+
+        def _emit_side_effect(effect: dict[str, Any]) -> Iterator[str]:
+            nonlocal sequence, next_stream_part_ordinal
+            ack = effect.get("_ack")
+            emitted_chunks: list[str] = []
+            try:
+                effect_type = effect.get("type")
+
+                if effect_type == "tool_live_output":
+                    chunk = effect.get("chunk")
+                    live_tool_name = str(effect.get("tool_name") or "")
+                    if isinstance(chunk, dict):
+                        output_text = str(chunk.get("output") or "")
+                        truncated = bool(chunk.get("truncated", False))
+                        latency_ms = int(chunk.get("latency_ms") or 0)
+                    else:
+                        output_text = str(chunk or "")
+                        truncated = False
+                        latency_ms = 0
+                    if output_text:
+                        target_rec = next(
+                            (
+                                r
+                                for r in reversed(list(tool_records.values()))
+                                if r.status == "streaming"
+                                and (
+                                    not live_tool_name
+                                    or (r.data or {}).get("tool_name") == live_tool_name
+                                )
+                            ),
+                            None,
+                        )
+                        if target_rec is None:
+                            target_rec = next(
+                                (
+                                    r
+                                    for r in reversed(list(tool_records.values()))
+                                    if r.status == "streaming"
+                                ),
+                                None,
+                            )
+                        if target_rec is None:
+                            target_rec = MessagePartRecord(
+                                id=f"live-{uuid4().hex[:12]}",
+                                workspace_id=self.workspace_id,
+                                message_version_id=assistant_version.id,
+                                ordinal=next_stream_part_ordinal,
+                                part_type="tool_call",
+                                status="streaming",
+                                content="",
+                                data={"tool_name": live_tool_name or "shell"},
+                            )
+                        emitted_chunks.append(
+                            self.chat._encode_ephemeral_tool_live_output(
+                                session_id=session_id,
+                                message_id=assistant_message.id,
+                                message_version_id=assistant_version.id,
+                                tool_record=target_rec,
+                                output=output_text,
+                                truncated=truncated,
+                                latency_ms=latency_ms,
+                            )
+                        )
+                    if isinstance(ack, threading.Event):
+                        ack.set()
+                    for item in emitted_chunks:
+                        yield item
+                    return
+
+                if effect_type == "runtime_tool_effects":
+                    raw_meta = effect.get("meta")
+                    result_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+                    # Defensively strip ephemeral model images so they never touch DB/SSE.
+                    result_meta.pop("model_image_parts", None)
+                    incoming_sources = [
+                        s
+                        for s in (effect.get("sources") or [])
+                        if isinstance(s, dict)
+                    ]
+
+                    self.db.commit()
+                    if result_meta.get("graph_change_set_id"):
+                        self.db.expire_all()
+
+                    side_events = self.chat._emit_sandbox_side_effect_parts(
+                        session_id=session_id,
+                        assistant_message_id=assistant_message.id,
+                        assistant_version_id=assistant_version.id,
+                        result_meta=result_meta,
+                        next_ordinal_start=next_stream_part_ordinal,
+                        sequence_start=sequence,
+                        streamed_parts=streamed_parts,
+                    )
+                    sequence += len(side_events)
+                    _sync_next_ordinal()
+                    emitted_chunks.extend(side_events)
+
+                    proposal_id = str(result_meta.get("graph_change_set_id") or "")
+                    if proposal_id and proposal_id not in emitted_graph_proposal_ids:
+                        emitted_graph_proposal_ids.add(proposal_id)
+                        change_set = self.db.get(GraphChangeSet, proposal_id)
+                        mode = change_set.mode if change_set is not None else "create"
+                        graph_id = change_set.graph_id if change_set is not None else None
+                        base_revision = (
+                            change_set.base_revision if change_set is not None else 0
+                        )
+                        bound_part_id = (
+                            streamed_parts[-1].id if streamed_parts else None
+                        )
+                        proposed_ev = self.chat._append_event(
+                            session_id=session_id,
+                            message_id=assistant_message.id,
+                            message_version_id=assistant_version.id,
+                            part_id=bound_part_id,
+                            sequence=sequence,
+                            event_type="graph.update.proposed",
+                            payload={
+                                "proposal_id": proposal_id,
+                                "mode": mode,
+                                "graph_id": graph_id,
+                                "base_revision": base_revision,
+                                "confirmation_required": True,
+                            },
+                        )
+                        sequence += 1
+                        emitted_chunks.append(self.chat._encode_event(proposed_ev))
+
+                    if incoming_sources:
+                        src_provider = str(
+                            result_meta.get("provider_id") or "web_tools"
+                        )
+                        emitted_chunks.extend(
+                            _merge_and_emit_sources(
+                                incoming_sources, provider_id=src_provider
+                            )
+                        )
+
+                    self.db.commit()
+                    if isinstance(ack, threading.Event):
+                        ack.set()
+                    for item in emitted_chunks:
+                        yield item
+                    return
+
+                if effect_type == "native_widget":
+                    widget = effect.get("native_widget")
+                    if isinstance(widget, dict):
+                        side_events = self.chat._emit_sandbox_side_effect_parts(
+                            session_id=session_id,
+                            assistant_message_id=assistant_message.id,
+                            assistant_version_id=assistant_version.id,
+                            result_meta={"native_widget": widget},
+                            next_ordinal_start=next_stream_part_ordinal,
+                            sequence_start=sequence,
+                            streamed_parts=streamed_parts,
+                        )
+                        sequence += len(side_events)
+                        _sync_next_ordinal()
+                        emitted_chunks.extend(side_events)
+                        self.db.commit()
+                    if isinstance(ack, threading.Event):
+                        ack.set()
+                    for item in emitted_chunks:
+                        yield item
+                    return
+
+                if effect_type != "graph_change_set":
+                    if isinstance(ack, threading.Event):
+                        ack.set()
+                    return
+
+                proposal_id = str(effect.get("graph_change_set_id") or "")
+                if not proposal_id or proposal_id in emitted_graph_proposal_ids:
+                    if isinstance(ack, threading.Event):
+                        ack.set()
+                    return
+                emitted_graph_proposal_ids.add(proposal_id)
+
+                artifact = (
+                    effect.get("artifact")
+                    if isinstance(effect.get("artifact"), dict)
+                    else {}
+                )
+                component_data = (
+                    artifact.get("data")
+                    if isinstance(artifact.get("data"), dict)
+                    else None
+                )
+                summary = str(effect.get("summary") or "知识图谱更新提案")
+                mode = str(effect.get("mode") or "create")
+                graph_id = effect.get("graph_id")
+                base_revision = int(effect.get("base_revision") or 0)
+
+                self.db.commit()
+                self.db.expire_all()
+                change_set = self.db.get(GraphChangeSet, proposal_id)
+                graph_change_service = GraphChangeSetService(
+                    self.db, self.workspace_id, self.actor_id
+                )
+                if change_set is not None:
+                    mode = change_set.mode
+                    graph_id = change_set.graph_id
+                    base_revision = change_set.base_revision
+                    if component_data is None:
+                        component_data = graph_change_service.component_data(change_set)
+                    if (
+                        isinstance(change_set.proposal, dict)
+                        and change_set.proposal.get("summary")
+                    ):
+                        summary = str(change_set.proposal["summary"])
+
+                component_record = self.chat.message_parts.add(
+                    MessagePartRecord(
+                        workspace_id=self.workspace_id,
+                        message_version_id=assistant_version.id,
+                        ordinal=next_stream_part_ordinal,
+                        part_type="component",
+                        status="completed",
+                        content=summary,
+                        data=component_data
+                        or {"proposal_id": proposal_id, "mode": mode},
+                    )
+                )
+                streamed_parts.append(component_record)
+                next_stream_part_ordinal += 1
+                if change_set is not None:
+                    graph_change_service.bind_component(change_set, component_record)
+
+                started_ev = self.chat._append_event(
+                    session_id=session_id,
+                    message_id=assistant_message.id,
+                    message_version_id=assistant_version.id,
+                    part_id=component_record.id,
+                    sequence=sequence,
+                    event_type="part.started",
+                    payload={
+                        "part": self.chat._part_snapshot(
+                            component_record.id,
+                            "component",
+                            "pending",
+                            component_record.content,
+                            component_record.data,
+                            sequence=component_record.ordinal,
+                        )
+                    },
+                )
+                sequence += 1
+                completed_ev = self.chat._append_event(
+                    session_id=session_id,
+                    message_id=assistant_message.id,
+                    message_version_id=assistant_version.id,
+                    part_id=component_record.id,
+                    sequence=sequence,
+                    event_type="part.completed",
+                    payload={
+                        "part": self.chat._part_snapshot(
+                            component_record.id,
+                            "component",
+                            "completed",
+                            component_record.content,
+                            component_record.data,
+                            sequence=component_record.ordinal,
+                        )
+                    },
+                )
+                sequence += 1
+                proposed_ev = self.chat._append_event(
+                    session_id=session_id,
+                    message_id=assistant_message.id,
+                    message_version_id=assistant_version.id,
+                    part_id=component_record.id,
+                    sequence=sequence,
+                    event_type="graph.update.proposed",
+                    payload={
+                        "proposal_id": proposal_id,
+                        "mode": mode,
+                        "graph_id": graph_id,
+                        "base_revision": base_revision,
+                        "confirmation_required": True,
+                    },
+                )
+                sequence += 1
+                self.db.commit()
+                if isinstance(ack, threading.Event):
+                    ack.set()
+                yield self.chat._encode_event(started_ev)
+                yield self.chat._encode_event(completed_ev)
+                yield self.chat._encode_event(proposed_ev)
+            finally:
+                if isinstance(ack, threading.Event):
+                    ack.set()
 
         def _raw_provider_stream() -> Iterator[Any]:
             if self._event_stream_override is not None:
@@ -1218,6 +2182,8 @@ class ACPChatStreamRunner:
                     if self._event_stream_override is None:
                         self._resolve_pool().cancel(session_id)
                     break
+
+                yield from _poll_media(finish=False)
 
                 if isinstance(event, UICommandEvent):
                     yield from _complete_reasoning_if_open()
@@ -1519,7 +2485,7 @@ class ACPChatStreamRunner:
                                 )
                         continue
 
-            # Drain any late side effects.
+            # Drain any late side effects & finish any pending rich-media image jobs.
             for effect in turn_context.drain_side_effects():
                 yield from _emit_side_effect(effect)
 
@@ -1563,6 +2529,8 @@ class ACPChatStreamRunner:
                     )
                     sequence += 1
                     yield self.chat._encode_event(ev)
+
+            yield from _poll_media(finish=True)
 
             for ui_ev in self.chat._complete_stream_ui_parts(
                 session_id=session_id,
@@ -1745,6 +2713,8 @@ class ACPChatStreamRunner:
             )
             self.db.commit()
             yield self.chat._encode_event(failed_ev)
+        finally:
+            turn_context.release_pending_acks()
 
     def _finalize_cancelled(
         self,

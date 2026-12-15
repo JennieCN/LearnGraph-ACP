@@ -173,6 +173,22 @@ def resume_egress_approval(
     from app.api.routers.chat import service as chat_service
 
     chat = chat_service(db, context, settings)
+    from app.acp import (
+        ACPChatStreamRunner,
+        get_acp_runtime,
+        install_acp_runtime,
+        is_acp_provider,
+    )
+
+    if is_acp_provider(chat.model_provider):
+        if get_acp_runtime() is None:
+            install_acp_runtime()
+        runner = ACPChatStreamRunner(
+            chat,
+            permissions=context.permissions,
+            auth_session_id=context.principal.session_id,
+        )
+        return runner.resume_egress_generation(request_id)
     return chat.resume_egress_generation(request_id)
 
 

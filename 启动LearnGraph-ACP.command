@@ -400,6 +400,9 @@ clean_env = {
     "NO_PROXY": "127.0.0.1,localhost",
     "no_proxy": "127.0.0.1,localhost",
     "PYTHONPATH": backend_dir,
+    "LEARNGRAPH_SSRF_FAKE_IP_RANGES": os.environ.get(
+        "LEARNGRAPH_SSRF_FAKE_IP_RANGES", "198.18.0.0/15"
+    ),
 }
 for key in ("__CF_USER_TEXT_ENCODING", "SSH_AUTH_SOCK"):
     val = os.environ.get(key)
@@ -523,6 +526,7 @@ start_foreground() {
     "NO_PROXY=127.0.0.1,localhost"
     "no_proxy=127.0.0.1,localhost"
     "PYTHONPATH=$BACKEND_DIR"
+    "LEARNGRAPH_SSRF_FAKE_IP_RANGES=${LEARNGRAPH_SSRF_FAKE_IP_RANGES:-198.18.0.0/15}"
   )
   [[ -n "${__CF_USER_TEXT_ENCODING:-}" ]] && env_args+=("__CF_USER_TEXT_ENCODING=$__CF_USER_TEXT_ENCODING")
   if [[ -n "${SSH_AUTH_SOCK:-}" && "$SSH_AUTH_SOCK" != *"codeg-acp"* ]]; then

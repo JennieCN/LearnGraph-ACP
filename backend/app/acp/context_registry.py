@@ -22,6 +22,14 @@ class TurnContext:
     user_message_id: str | None = None
     assistant_message_id: str | None = None
     assistant_version_id: str | None = None
+    # Real authenticated principal.session_id (unlocks desktop_shell.enabled(runtime)).
+    auth_session_id: str = ""
+    web_search_enabled: bool = False
+    search_route: str = "auto"
+    allowed_domains: list[str] = field(default_factory=list)
+    memory_enabled: bool = True
+    information_context: dict[str, Any] | None = None
+    location_resolver: Any = None
     side_effects_queue: queue.Queue[dict[str, Any]] = field(
         default_factory=queue.Queue
     )
@@ -40,18 +48,47 @@ class TurnContext:
         """Bridge synchronous side-effect pushes into an asyncio queue."""
         self._async_bridge = (loop, async_queue)
 
-    def emit_side_effect(self, event: dict[str, Any]) -> None:
-        """Enqueue a UI/domain side effect (e.g. graph_change_set review card)."""
-        payload = dict(event)
-        self.side_effects_queue.put(payload)
+    def detach_async_queue(self) -> None:
+        """Clear the asyncio wakeup bridge when the turn ends."""
+        self._async_bridge = None
+
+    def has_live_consumer(self) -> bool:
+        """Return True when a live stream event loop is attached to consume side effects."""
+        bridge = self._async_bridge
+        return bridge is not None and not bridge[0].is_closed()
+
+    def _notify_wakeup(self) -> None:
         bridge = self._async_bridge
         if bridge is not None:
             loop, async_queue = bridge
             if not loop.is_closed():
                 try:
-                    loop.call_soon_threadsafe(async_queue.put_nowait, payload)
+                    loop.call_soon_threadsafe(
+                        async_queue.put_nowait,
+                        {"type": "_side_effect_wakeup"},
+                    )
                 except RuntimeError:
                     pass
+
+    def emit_side_effect(self, event: dict[str, Any]) -> None:
+        """Enqueue a UI/domain side effect asynchronously (non-order-sensitive)."""
+        payload = dict(event)
+        self.side_effects_queue.put(payload)
+        self._notify_wakeup()
+
+    def emit_side_effect_sync(
+        self, event: dict[str, Any], timeout: float = 8.0
+    ) -> bool:
+        """Enqueue a side effect and block until the main stream thread persists & acks it.
+
+        Prevents SQLite races for sequential mutations such as ``ui_stream``
+        ``mount`` -> ``patch`` calls across isolated MCP worker sessions.
+        """
+        ack_event = threading.Event()
+        payload = {**event, "_ack": ack_event}
+        self.side_effects_queue.put(payload)
+        self._notify_wakeup()
+        return ack_event.wait(timeout=max(0.0, float(timeout)))
 
     def drain_side_effects(self) -> list[dict[str, Any]]:
         """Non-blockingly drain all queued side effects."""
@@ -62,6 +99,13 @@ class TurnContext:
             except queue.Empty:
                 break
         return drained
+
+    def release_pending_acks(self) -> None:
+        """Unblock any pending synchronous side-effect waiters on teardown/cancel."""
+        for item in self.drain_side_effects():
+            ack = item.get("_ack")
+            if isinstance(ack, threading.Event):
+                ack.set()
 
 
 class TurnContextRegistry:

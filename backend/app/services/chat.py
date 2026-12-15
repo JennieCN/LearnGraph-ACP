@@ -8153,6 +8153,10 @@ class ChatService:
 
         if not payload.web_search or self._uses_model_native_search(payload):
             return
+        from app.acp import is_acp_provider
+
+        if is_acp_provider(self.model_provider):
+            return
         if self.search_provider is None:
             raise AppError(
                 409,
@@ -16037,8 +16041,12 @@ class ChatService:
         # catalogue) resolve to the ``model_native`` route, where an external
         # SearchProvider is optional by design — rejecting those turns made Agent
         # mode unusable on every such Provider while 极速/思考 kept working.
+        from app.acp import is_acp_provider
+
         if payload.agent_mode and payload.web_search and (
             not self._uses_model_native_search(payload)
+        ) and (
+            not is_acp_provider(self.model_provider)
         ) and (
             self.search_provider is None
             or getattr(self.search_provider, "available", True) is False

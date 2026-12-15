@@ -692,6 +692,7 @@ class ACPSessionPool:
                     if not forward_task.done():
                         forward_task.cancel()
                     entry.client.bind_event_queue(None)
+                    turn_context.detach_async_queue()
                     self.registry.clear_turn(entry.channel_token)
         except Exception as exc:
             # Drop broken subprocess from pool so next turn starts fresh.
@@ -749,8 +750,11 @@ class ACPSessionPool:
             item_type = item.get("type")
             if item_type == "_done":
                 break
-            if item_type in {"graph_change_set", "native_widget"}:
-                # Arrived via async bridge; avoid duplicate if already drained.
+            if item_type == "_side_effect_wakeup":
+                # Unified wakeup envelope pushed by TurnContext; immediately
+                # drain any queued side effects of any type without leaking it.
+                for side_effect in turn_context.drain_side_effects():
+                    yield {"type": "side_effect", "side_effect": side_effect}
                 continue
             yield item
 

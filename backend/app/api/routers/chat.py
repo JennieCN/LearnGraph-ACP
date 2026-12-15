@@ -418,6 +418,7 @@ def _detached_message_stream(
                         runner = ACPChatStreamRunner(
                             worker_service,
                             permissions=worker_context.permissions,
+                            auth_session_id=worker_context.principal.session_id,
                         )
                         yield from runner.create_stream(
                             session_id,
@@ -490,6 +491,7 @@ def _detached_retry_stream(
                     runner = ACPChatStreamRunner(
                         worker_service,
                         permissions=worker_context.permissions,
+                        auth_session_id=worker_context.principal.session_id,
                     )
                     yield from runner.retry_message(
                         session_id,
@@ -1823,6 +1825,13 @@ def async_message(
         idempotency_key=idempotency_key,
         last_event_id=None,
     )
+    from app.acp import get_acp_runtime, install_acp_runtime, is_acp_provider
+
+    if payload.generation_mode != "image" and is_acp_provider(
+        getattr(stream_service, "model_provider", None)
+    ):
+        if get_acp_runtime(request.app) is None:
+            install_acp_runtime(request.app)
 
     # The background drain thread below starts the transport worker, which then
     # claims the slot. Building the transport before the thread exists also
@@ -2192,6 +2201,11 @@ def retry_message(
         message_id,
         retry_payload,
     )
+    from app.acp import get_acp_runtime, install_acp_runtime, is_acp_provider
+
+    if is_acp_provider(getattr(chat_service, "model_provider", None)):
+        if get_acp_runtime(request.app) is None:
+            install_acp_runtime(request.app)
 
     return StreamingResponse(
         _detached_retry_stream(

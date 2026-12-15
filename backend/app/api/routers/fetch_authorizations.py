@@ -368,4 +368,20 @@ def resume_fetch_authorization(
         thinking_mode=request_data.get("thinking_mode"),
         search_route=request_data.get("search_route"),
     )
+    from app.acp import (
+        ACPChatStreamRunner,
+        get_acp_runtime,
+        install_acp_runtime,
+        is_acp_provider,
+    )
+
+    if is_acp_provider(service.model_provider):
+        if get_acp_runtime() is None:
+            install_acp_runtime()
+        runner = ACPChatStreamRunner(
+            service,
+            permissions=context.permissions,
+            auth_session_id=context.principal.session_id,
+        )
+        return runner.resume_fetch_generation(request_id)
     return service.resume_fetch_generation(request_id)

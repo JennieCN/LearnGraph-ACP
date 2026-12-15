@@ -30,6 +30,30 @@ def is_cloud_metadata_address(address: ipaddress.IPv4Address | ipaddress.IPv6Add
     return ipv4_mapped is not None and str(ipv4_mapped) in CLOUD_METADATA_ADDRESSES
 
 
+def _is_configured_fake_ip_address(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Honor opt-in ``LEARNGRAPH_SSRF_FAKE_IP_RANGES`` (e.g. Clash TUN 198.18.0.0/15)."""
+    try:
+        from app.core.config import get_settings
+
+        raw = get_settings().ssrf_fake_ip_ranges
+    except Exception:
+        return False
+    if not raw:
+        return False
+    for item in raw.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        try:
+            if address in ipaddress.ip_network(candidate, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 class PinnedMCPBackend(httpcore.SyncBackend):
     def __init__(
         self,
@@ -63,6 +87,7 @@ class PinnedMCPBackend(httpcore.SyncBackend):
         private_allowed=self.host in self.allow_private_hosts
         if not addresses or any(
             not ip.is_global
+            and not _is_configured_fake_ip_address(ip)
             and not private_allowed
             and not self.allow_private_networks
             and not (self.allow_loopback and explicit_loopback and ip.is_loopback)
