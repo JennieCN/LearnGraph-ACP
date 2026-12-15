@@ -27,6 +27,7 @@ function renderLogin() {
   render(<MemoryRouter initialEntries={['/auth/login']}><Routes>
     <Route path="/auth/login" element={<LoginPage />} />
     <Route path="/auth/change-password" element={<PasswordDestination />} />
+    <Route path="/w/:workspaceId/chat/new" element={<div>workspace-home</div>} />
   </Routes></MemoryRouter>)
 }
 
@@ -69,4 +70,29 @@ it('opens normal registration on a fresh installation', async () => {
   expect(await screen.findByRole('heading', { name: '注册 LearnGraph' })).toBeInTheDocument()
   expect(screen.getByText('首个成功注册的账户将成为系统管理员。')).toBeInTheDocument()
   expect(screen.queryByLabelText('初始化口令')).not.toBeInTheDocument()
+})
+
+it('redirects already-authenticated users away from /auth/login (iOS PWA WebClip reopen)', () => {
+  vi.mocked(useAuth).mockReturnValue({
+    authenticated: true,
+    workspaceId: 'ws-persisted',
+    mustChangePassword: false,
+    demoLogin,
+  } as ReturnType<typeof useAuth>)
+  renderLogin()
+  expect(screen.getByText('workspace-home')).toBeInTheDocument()
+  expect(screen.queryByRole('heading', { name: '继续学习' })).not.toBeInTheDocument()
+  expect(fetchDeploymentProfile).not.toHaveBeenCalled()
+})
+
+it('redirects authenticated users with pending password change to /auth/change-password', () => {
+  vi.mocked(useAuth).mockReturnValue({
+    authenticated: true,
+    workspaceId: 'ws-persisted',
+    mustChangePassword: true,
+    demoLogin,
+  } as ReturnType<typeof useAuth>)
+  renderLogin()
+  expect(screen.getByRole('status')).toHaveTextContent('null')
+  expect(fetchDeploymentProfile).not.toHaveBeenCalled()
 })

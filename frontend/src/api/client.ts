@@ -197,9 +197,11 @@ export class ApiClient {
   ): Promise<Response> {
     const url = appendQuery(joinUrl(this.baseUrl, path), options.query)
     const headers = new Headers(options.headers)
-    if (options.auth !== false && !headers.has('Authorization')) {
-      const token = this.accessToken()
-      if (token) headers.set('Authorization', `Bearer ${token}`)
+    const hasExplicitAuthHeader = headers.has('Authorization')
+    let sentToken: string | null | undefined = undefined
+    if (options.auth !== false && !hasExplicitAuthHeader) {
+      sentToken = this.accessToken() ?? null
+      if (sentToken) headers.set('Authorization', `Bearer ${sentToken}`)
     }
     if (options.workspace !== false && !headers.has('X-Workspace-ID')) {
       const workspaceId = this.workspaceId()
@@ -273,6 +275,7 @@ export class ApiClient {
           method,
           headers,
           body: requestBody,
+          credentials: 'same-origin',
           signal: attemptController ? attemptController.signal : options.signal,
         })
         clearAttemptTimer()
@@ -295,7 +298,10 @@ export class ApiClient {
         const responseBody = await readResponseBody(response)
         const known = appError(responseBody)
         const issues = validationIssues(responseBody)
-        if (response.status === 401 && options.auth !== false) {
+        const currentToken = this.accessToken() ?? null
+        const staleTokenMismatch =
+          sentToken !== undefined && currentToken !== null && currentToken !== sentToken
+        if (response.status === 401 && options.auth !== false && !staleTokenMismatch) {
           // R-017: drop the failed account's private selection history (partitioned
           // by user+workspace) while the auth store still resolves the partition.
           clearSelectionExplanations()

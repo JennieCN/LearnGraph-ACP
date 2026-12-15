@@ -100,4 +100,28 @@ describe('ApiClient workspace scoping', () => {
       message: '桌面本地会话校验未通过，请刷新或重启桌面端后重试。',
     })
   })
+
+  it('does not wipe a newly logged-in session when a stale request returns 401', async () => {
+    let activeToken: string | null = 'stale-token'
+    let resolveFetch!: (response: Response) => void
+    const fetcher = vi.fn<typeof fetch>(
+      () => new Promise((resolve) => { resolveFetch = resolve }),
+    )
+    const client = new ApiClient({
+      fetch: fetcher,
+      accessToken: () => activeToken,
+      workspaceId: () => 'ws-1',
+    })
+    localStorage.setItem('learngraph.access_token', 'fresh-token')
+    localStorage.setItem('learngraph.workspace_id', 'ws-1')
+
+    const pending = client.get('/workspaces')
+    // User completes a fresh login while the stale request is still in flight.
+    activeToken = 'fresh-token'
+    resolveFetch(new Response(JSON.stringify({ error: { code: 'session_invalid', message: 'expired' } }), { status: 401 }))
+
+    await expect(pending).rejects.toMatchObject({ status: 401 })
+    expect(localStorage.getItem('learngraph.access_token')).toBe('fresh-token')
+    expect(localStorage.getItem('learngraph.workspace_id')).toBe('ws-1')
+  })
 })

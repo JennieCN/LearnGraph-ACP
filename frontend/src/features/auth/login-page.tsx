@@ -8,7 +8,7 @@ import {
   Sparkles,
   UserRound,
 } from "lucide-react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import { apiClient } from "@/api/client";
 import { fetchDeploymentProfile } from "@/api/deployment";
@@ -33,7 +33,14 @@ export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
-  const { demoLogin, login, register } = useAuth();
+  const {
+    authenticated,
+    workspaceId,
+    mustChangePassword,
+    demoLogin,
+    login,
+    register,
+  } = useAuth();
   const [demoLoginEnabled, setDemoLoginEnabled] = useState(false);
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -58,6 +65,7 @@ export function LoginPage() {
   }
 
   useEffect(() => {
+    if (authenticated && workspaceId) return;
     let cancelled = false;
     fetchDeploymentProfile()
       .then((profile) => {
@@ -79,7 +87,7 @@ export function LoginPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authenticated, workspaceId]);
 
   async function submitLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -148,6 +156,19 @@ export function LoginPage() {
     } finally {
       setBusy(false);
     }
+  }
+
+  if (!busy && authenticated && workspaceId) {
+    return (
+      <Navigate
+        replace
+        to={
+          mustChangePassword
+            ? "/auth/change-password"
+            : returnToAfterLogin(workspaceId)
+        }
+      />
+    );
   }
 
   return (

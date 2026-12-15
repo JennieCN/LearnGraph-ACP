@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from functools import lru_cache
 
-from fastapi import APIRouter, Query, Request, UploadFile, status
+from fastapi import APIRouter, Query, Request, Response, UploadFile, status
 
 from app.api.deps import AppSettings, CurrentPrincipal, CurrentWorkspace, DB
 from app.core.config import get_settings
@@ -47,6 +48,44 @@ from app.services.authorization import AuthorizationService, IdentityManagementS
 
 router = APIRouter(tags=["authentication-rbac"])
 
+AUTH_SESSION_COOKIE_NAME = "learngraph_session"
+AUTH_SESSION_COOKIE_PATH = "/api/v1/auth"
+
+
+def _is_https_request(request: Request) -> bool:
+    forwarded = request.headers.get("x-forwarded-proto", "")
+    first_proto = forwarded.split(",")[0].strip().lower() if forwarded else ""
+    return request.url.scheme == "https" or first_proto == "https"
+
+
+def _set_auth_session_cookie(
+    response: Response,
+    request: Request,
+    token: str,
+    expires_at: datetime,
+) -> None:
+    expires_utc = expires_at.replace(tzinfo=timezone.utc) if expires_at.tzinfo is None else expires_at
+    max_age = max(1, int((expires_utc - datetime.now(timezone.utc)).total_seconds()))
+    response.set_cookie(
+        key=AUTH_SESSION_COOKIE_NAME,
+        value=token,
+        max_age=max_age,
+        path=AUTH_SESSION_COOKIE_PATH,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="strict",
+    )
+
+
+def _clear_auth_session_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        key=AUTH_SESSION_COOKIE_NAME,
+        path=AUTH_SESSION_COOKIE_PATH,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="strict",
+    )
+
 
 @lru_cache(maxsize=1)
 def _auth_rate_limiter() -> SlidingWindowRateLimiter:
@@ -68,35 +107,52 @@ def _request_metadata(request: Request) -> tuple[str, str, str]:
 
 
 @router.post("/auth/login", response_model=LoginResponse)
-def login(payload: LoginRequest, request: Request, settings: AppSettings, db: DB) -> LoginResponse:
+def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    settings: AppSettings,
+    db: DB,
+) -> LoginResponse:
     """用户登录。输入用户名和密码，输出可撤销的 Bearer 会话、当前用户和可选工作区信息。"""
     _enforce_auth_rate_limit(request)
     user_agent, ip_address, device_id = _request_metadata(request)
-    return AuthService(db, settings).login(
+    result = AuthService(db, settings).login(
         payload,
         user_agent=user_agent,
         ip_address=ip_address,
         device_id=device_id,
     )
+    _set_auth_session_cookie(response, request, result.access_token, result.expires_at)
+    return result
 
 
 @router.post("/auth/register", response_model=LoginResponse, status_code=status.HTTP_201_CREATED)
-def register(payload: RegisterRequest, request: Request, settings: AppSettings, db: DB) -> LoginResponse:
+def register(
+    payload: RegisterRequest,
+    request: Request,
+    response: Response,
+    settings: AppSettings,
+    db: DB,
+) -> LoginResponse:
     """注册用户。输入注册资料，创建用户并返回初始认证会话。"""
     _enforce_auth_rate_limit(request)
     user_agent, ip_address, device_id = _request_metadata(request)
-    return AuthService(db, settings).register(
+    result = AuthService(db, settings).register(
         payload,
         user_agent=user_agent,
         ip_address=ip_address,
         device_id=device_id,
     )
+    _set_auth_session_cookie(response, request, result.access_token, result.expires_at)
+    return result
 
 
 @router.post("/auth/demo-login", response_model=DemoLoginResponse)
 def demo_login(
     payload: DemoLoginRequest,
     request: Request,
+    response: Response,
     settings: AppSettings,
     db: DB,
 ) -> DemoLoginResponse:
@@ -104,12 +160,34 @@ def demo_login(
 
     _enforce_auth_rate_limit(request)
     user_agent, ip_address, device_id = _request_metadata(request)
-    return AuthService(db, settings).demo_login(
+    result = AuthService(db, settings).demo_login(
         payload,
         user_agent=user_agent,
         ip_address=ip_address,
         device_id=device_id,
     )
+    _set_auth_session_cookie(response, request, result.access_token, result.expires_at)
+    return result
+
+
+@router.post("/auth/restore", response_model=LoginResponse | None)
+def restore_session(
+    request: Request,
+    response: Response,
+    settings: AppSettings,
+    db: DB,
+) -> LoginResponse | Response:
+    """使用持久化 HttpOnly 会话 Cookie 恢复已登录会话（抵御 iOS WebKit 7 天本地存储回收）。"""
+    cookie_token = request.cookies.get(AUTH_SESSION_COOKIE_NAME, "")
+    if not cookie_token:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    restored = AuthService(db, settings).restore_session(cookie_token)
+    if restored is None:
+        empty = Response(status_code=status.HTTP_204_NO_CONTENT)
+        _clear_auth_session_cookie(empty, request)
+        return empty
+    _set_auth_session_cookie(response, request, restored.access_token, restored.expires_at)
+    return restored
 
 
 @router.get("/auth/me", response_model=CurrentUserView)
@@ -152,9 +230,16 @@ def default_avatar(principal: CurrentPrincipal, db: DB) -> ProfileView:
 
 
 @router.post("/auth/logout", response_model=ActionResponse)
-def logout(principal: CurrentPrincipal, settings: AppSettings, db: DB) -> ActionResponse:
+def logout(
+    request: Request,
+    response: Response,
+    principal: CurrentPrincipal,
+    settings: AppSettings,
+    db: DB,
+) -> ActionResponse:
     """退出当前会话。无请求体，撤销当前 Bearer 会话并返回操作状态。"""
     AuthService(db, settings).logout(principal)
+    _clear_auth_session_cookie(response, request)
     return ActionResponse(status="revoked", message="Current authentication session was revoked")
 
 
@@ -168,11 +253,15 @@ def list_auth_sessions(
 @router.delete("/auth/sessions/{session_id}", response_model=ActionResponse)
 def revoke_auth_session(
     session_id: str,
+    request: Request,
+    response: Response,
     principal: CurrentPrincipal,
     settings: AppSettings,
     db: DB,
 ) -> ActionResponse:
     AuthService(db, settings).revoke_session(session_id, principal)
+    if session_id == principal.session_id:
+        _clear_auth_session_cookie(response, request)
     return ActionResponse(
         status="revoked",
         message="Authentication session was revoked",
@@ -207,11 +296,14 @@ def account_deletion_impact(
 @router.post("/auth/delete-account", response_model=ActionResponse)
 def delete_account(
     payload: DeleteAccountRequest,
+    request: Request,
+    response: Response,
     principal: CurrentPrincipal,
     settings: AppSettings,
     db: DB,
 ) -> ActionResponse:
     AuthService(db, settings).delete_account(payload, principal)
+    _clear_auth_session_cookie(response, request)
     return ActionResponse(
         status="deleted",
         message="Account identity was deleted and all authentication sessions were revoked",

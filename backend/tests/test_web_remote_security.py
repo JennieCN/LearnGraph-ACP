@@ -269,3 +269,92 @@ def test_web_host_build_environment_security_and_passthrough(tmp_path: Path) -> 
     assert env["LEARNGRAPH_MASTER_KEY_VERSION"] == "2"
     # Unrelated stale LEARNGRAPH_* vars stripped
     assert "LEARNGRAPH_UNRELATED_DEV_FLAG" not in env
+
+
+def test_login_sets_persistent_httponly_cookie_and_restore_survives_storage_loss(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "cookie_restore.db"
+    engine, SessionFactory = _make_isolated_db(db_path)
+
+    with SessionFactory() as db:
+        owner = ensure_desktop_owner(db, Settings(_env_file=None, deployment_profile="personal_desktop"))
+        owner.must_change_password = False
+        from app.core.security import hash_password
+
+        owner.password_hash = hash_password("CookiePersist2026A")
+        db.commit()
+
+    settings_180d = Settings(
+        _env_file=None,
+        deployment_profile="self_hosted_team",
+        registration_enabled=False,
+        enable_demo_login=False,
+        enable_demo_seed=False,
+        auth_session_hours=4320,
+    )
+    _override_app_for_db(SessionFactory, settings_180d)
+    try:
+        client = TestClient(app)
+
+        # Without cookie, /auth/restore returns 204 cleanly.
+        empty_restore = client.post("/api/v1/auth/restore")
+        assert empty_restore.status_code == 204
+
+        # Login behind HTTPS reverse proxy sets a 180-day HttpOnly Secure SameSite=Strict cookie.
+        login_resp = client.post(
+            "/api/v1/auth/login",
+            json={"username": "desktop-owner", "password": "CookiePersist2026A"},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert login_resp.status_code == 200, login_resp.text
+        login_body = login_resp.json()
+        set_cookie = login_resp.headers.get("set-cookie", "")
+        assert "learngraph_session=" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "Secure" in set_cookie
+        assert "SameSite=strict" in set_cookie
+        assert "Path=/api/v1/auth" in set_cookie
+        # 4320 hours = 15,552,000 seconds (allow small clock drift).
+        assert "Max-Age=" in set_cookie
+        max_age = int(set_cookie.split("Max-Age=", 1)[1].split(";", 1)[0])
+        assert 15_550_000 <= max_age <= 15_552_000
+
+        # Simulate localStorage/sessionStorage wipe while the HttpOnly cookie survives:
+        # /auth/restore returns the active session without requiring a password.
+        restore_resp = client.post(
+            "/api/v1/auth/restore",
+            cookies={"learngraph_session": login_body["access_token"]},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert restore_resp.status_code == 200, restore_resp.text
+        restored = restore_resp.json()
+        assert restored["access_token"] == login_body["access_token"]
+        assert restored["session_id"] == login_body["session_id"]
+        assert restored["default_workspace_id"] == login_body["default_workspace_id"]
+        assert restored["username"] == "desktop-owner"
+
+        # Logout revokes the DB session and deletes the cookie.
+        logout_resp = client.post(
+            "/api/v1/auth/logout",
+            headers={
+                "Authorization": f"Bearer {login_body['access_token']}",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert logout_resp.status_code == 200
+        logout_cookie = logout_resp.headers.get("set-cookie", "")
+        assert "learngraph_session=" in logout_cookie
+        assert "Max-Age=0" in logout_cookie
+
+        # Even if a stale cookie is replayed after logout, /auth/restore refuses and clears it.
+        replayed = client.post(
+            "/api/v1/auth/restore",
+            cookies={"learngraph_session": login_body["access_token"]},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert replayed.status_code == 204
+        assert "Max-Age=0" in replayed.headers.get("set-cookie", "")
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()

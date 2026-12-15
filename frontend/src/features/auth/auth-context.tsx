@@ -10,6 +10,7 @@ import {
   listWorkspaces,
   login as loginAccount,
   register as registerAccount,
+  restoreAuthSession as restorePersistedSession,
   logout as revokeCurrentSession,
   selectWorkspace,
 } from "@/api/auth";
@@ -35,6 +36,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [adminScope, setAdminScope] = useState<{ token: string; isAdmin: boolean } | null>(null);
   const workspaceSelectionRequestRef = useRef(0);
   const profileVersionRef = useRef(0);
+
+  useEffect(() => {
+    if (authStore.getSession() || typeof restorePersistedSession !== "function") return;
+    let cancelled = false;
+    void restorePersistedSession()
+      .then((restored) => {
+        if (cancelled || !restored || authStore.getSession()) return;
+        authStore.setLoginResponse(restored);
+        setSession(authStore.getSession());
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(
     () =>

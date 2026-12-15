@@ -47,6 +47,18 @@ export async function register(payload: RegisterRequest): Promise<LoginResponse>
   return response
 }
 
+export async function restoreAuthSession(): Promise<LoginResponse | null> {
+  const response = await apiClient.post<LoginResponse | undefined>(
+    '/auth/restore',
+    undefined,
+    { auth: false, workspace: false, noRetry: true },
+  )
+  if (!response?.access_token || !response.default_workspace_id) {
+    return null
+  }
+  return response
+}
+
 export function logout(): Promise<{ status: string }> {
   return apiClient.post('/auth/logout', undefined, { workspace: false })
 }

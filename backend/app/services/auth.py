@@ -5,10 +5,12 @@ import re
 from uuid import uuid4
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.admin_setup import admin_setup_complete, claim_admin_setup
 from app.core.config import Settings
+from app.core.database import sqlite_write_gate_busy
 from app.core.errors import AppError
 from app.core.security import (
     Principal,
@@ -298,6 +300,58 @@ class AuthService:
             demo_only=True,
         )
         return DemoLoginResponse.model_validate(response.model_dump())
+
+    def restore_session(self, token: str) -> LoginResponse | None:
+        if not token:
+            return None
+        token_hash = hash_session_token(token)
+        row = self.db.execute(
+            select(AuthSession, User)
+            .outerjoin(
+                User,
+                (User.id == AuthSession.user_id) & (User.tenant_id == AuthSession.tenant_id),
+            )
+            .where(AuthSession.token_hash == token_hash)
+        ).first()
+        auth_session = row[0] if row is not None else None
+        user = row[1] if row is not None else None
+        now = utc_now()
+        if (
+            auth_session is None
+            or auth_session.revoked_at is not None
+            or _utc(auth_session.expires_at) <= now
+            or user is None
+            or user.status != "active"
+        ):
+            return None
+        if (
+            _utc(auth_session.last_seen_at) + timedelta(minutes=5) < now
+            and not sqlite_write_gate_busy()
+        ):
+            auth_session.last_seen_at = now
+            try:
+                self.db.commit()
+            except OperationalError:
+                self.db.rollback()
+        default_workspace = self.db.scalar(
+            select(Workspace)
+            .where(
+                Workspace.tenant_id == user.tenant_id,
+                Workspace.owner_user_id == user.id,
+            )
+            .order_by(Workspace.created_at)
+        )
+        return LoginResponse(
+            access_token=token,
+            expires_at=auth_session.expires_at,
+            session_id=auth_session.id,
+            user_id=user.id,
+            username=user.username,
+            display_name=user.display_name or user.username,
+            avatar_url=user.avatar_url,
+            default_workspace_id=default_workspace.id if default_workspace is not None else None,
+            must_change_password=user.must_change_password,
+        )
 
     def logout(self, principal: Principal) -> None:
         auth_session = self.db.get(AuthSession, principal.session_id)
