@@ -76,4 +76,28 @@ describe('appearance restoration and contrast', () => {
     expect(document.documentElement.dataset.colorMode).toBe('violet')
     expect(document.documentElement).toHaveClass('dark')
   })
+
+  it('syncs theme-color meta tags when switching between light and dark themes', () => {
+    document.head.querySelectorAll('meta[name="theme-color"]').forEach(el => el.remove())
+    const lightMeta = document.createElement('meta')
+    lightMeta.name = 'theme-color'
+    lightMeta.media = '(prefers-color-scheme: light)'
+    lightMeta.content = '#f7f7f7'
+    const darkMeta = document.createElement('meta')
+    darkMeta.name = 'theme-color'
+    darkMeta.media = '(prefers-color-scheme: dark)'
+    darkMeta.content = '#0b0d10'
+    document.head.append(lightMeta, darkMeta)
+
+    applyAppearance({ theme: 'dark', colorTheme: 'mono' }, false)
+    expect(lightMeta.getAttribute('content')).toBe('#0b0d10')
+    expect(darkMeta.getAttribute('content')).toBe('#0b0d10')
+
+    applyAppearance({ theme: 'light', colorTheme: 'mono' }, false)
+    expect(lightMeta.getAttribute('content')).toBe('#f7f7f7')
+    expect(darkMeta.getAttribute('content')).toBe('#f7f7f7')
+
+    lightMeta.remove()
+    darkMeta.remove()
+  })
 })

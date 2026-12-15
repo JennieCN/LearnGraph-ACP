@@ -146,6 +146,22 @@ export function themeChartPalette(primary: string, dark: boolean): [string, stri
   ] as [string, string, string, string, string]
 }
 
+const THEME_COLOR_LIGHT = '#f7f7f7'
+const THEME_COLOR_DARK = '#0b0d10'
+
+function syncThemeColorMeta(dark: boolean): void {
+  const color = dark ? THEME_COLOR_DARK : THEME_COLOR_LIGHT
+  const metas = document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')
+  if (metas.length > 0) {
+    metas.forEach((meta) => { meta.setAttribute('content', color) })
+    return
+  }
+  const meta = document.createElement('meta')
+  meta.name = 'theme-color'
+  meta.content = color
+  document.head.appendChild(meta)
+}
+
 export function applyAppearance(value: unknown, persist = true): AppearancePreferences {
   const preferences = normalizeAppearance(value)
   const root = document.documentElement
@@ -153,6 +169,7 @@ export function applyAppearance(value: unknown, persist = true): AppearancePrefe
   root.classList.toggle('dark', dark)
   root.dataset.themeMode = preferences.theme
   root.dataset.colorMode = preferences.colorTheme
+  syncThemeColorMeta(dark)
   const color = preferences.colorTheme === 'custom' ? preferences.customColor
     : COLOR_THEMES.find(item => item.id === preferences.colorTheme)!.color
   const primary = accessibleThemeColor(color, dark)

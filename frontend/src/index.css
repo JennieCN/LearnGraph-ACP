@@ -5653,7 +5653,7 @@ html[data-color-mode='mono'] .topbar-model-status {
   .document-learning-chat-dock { right: 8px; bottom: 8px; left: 50%; width: calc(100% - 16px); height: min(72svh, 38rem); transform: translateX(-50%); }
   .document-learning-chat-dock--compact { width: calc(100% - 16px); }
   .document-chat-compact { padding-inline: 7px; }
-  .document-chat-compact__textarea { font-size: 13px; }
+  .document-chat-compact__textarea { font-size: 16px; }
   .audio-document-workspace { padding: 10px; }
   .audio-waveform { height: 92px; gap: 1px; }
   .audio-learning-player__heading { align-items: flex-start; flex-direction: column; gap: 6px; }
@@ -6711,6 +6711,7 @@ html.has-mobile-drawer body { overflow: hidden !important; }
   flex-direction: column;
   width: 286px;
   max-width: 86vw;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   background: var(--popover, #fff);
   border-right: 1px solid var(--border);
   box-shadow: 18px 0 44px rgba(0, 0, 0, 0.22);
@@ -8352,6 +8353,7 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
     border-radius: 20px !important;
     padding: 8px;
   }
+  .chat-canvas-page .chat-composer__textarea,
   .chat-composer__textarea {
     grid-area: body;
     width: 100%;
@@ -8361,6 +8363,19 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
     padding: 10px 8px 2px !important;
     font-size: 16px;
     line-height: 22px;
+  }
+  /* Prevent iOS Safari auto-zoom on secondary sidebar, document, and graph inputs. */
+  .sidebar-sessions__search input,
+  .sidebar-sessions__project-form input,
+  .sidebar-session-rename input,
+  .document-chat-compact__textarea,
+  .right-rail-conversation__search input,
+  .graph-rail-editor input,
+  .graph-rail-editor textarea,
+  .graph-workbench-search input,
+  .graph-workbench-form input,
+  .graph-workbench-form textarea {
+    font-size: 16px;
   }
   /* InputGroupAddon 自带 py-1.5；这里归零，让整条动作行就是 40px 命中区。 */
   .chat-composer__start { grid-area: start; padding: 0 !important; }

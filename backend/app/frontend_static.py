@@ -124,6 +124,15 @@ def install_frontend_static(app: FastAPI, dist: Path | None) -> None:
         if existing is not None:
             if existing == index:
                 return FileResponse(existing, headers=shell_headers)
+            normalized = full_path.lstrip("/")
+            if normalized == "manifest.webmanifest":
+                return FileResponse(existing, headers={"Cache-Control": "no-cache"})
+            if normalized == "learngraph-sw.js":
+                # Include no-store so CDN edges (e.g. Cloudflare default .js TTL) never rewrite
+                # Cache-Control into a long max-age for the Service Worker script.
+                return FileResponse(existing, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+            if normalized.startswith("icons/") or normalized == "favicon.ico":
+                return FileResponse(existing, headers={"Cache-Control": "public, max-age=86400"})
             return FileResponse(existing)
         return FileResponse(index, headers=shell_headers)
 

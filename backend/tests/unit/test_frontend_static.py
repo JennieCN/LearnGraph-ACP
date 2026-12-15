@@ -14,9 +14,14 @@ from app.frontend_static import install_frontend_static, web_client_fingerprint
 def _write_dist(root: Path) -> Path:
     dist = root / "dist"
     assets = dist / "assets"
+    icons = dist / "icons"
     assets.mkdir(parents=True)
+    icons.mkdir(parents=True)
     (dist / "index.html").write_text("<!doctype html><title>LearnGraph</title>", encoding="utf-8")
     (dist / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+    (dist / "manifest.webmanifest").write_text('{"name":"LearnGraph"}', encoding="utf-8")
+    (dist / "learngraph-sw.js").write_text("const SHELL_CACHE = 'learngraph-shell-v2'", encoding="utf-8")
+    (icons / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     (assets / "app-AbCd1234.js").write_text("console.log('ok')", encoding="utf-8")
     return dist
 
@@ -58,6 +63,19 @@ def test_spa_serves_index_assets_and_reserves_api(tmp_path: Path) -> None:
     icon = client.get("/favicon.svg")
     assert icon.status_code == 200
     assert "svg" in icon.headers.get("content-type", "")
+
+    manifest = client.get("/manifest.webmanifest")
+    assert manifest.status_code == 200
+    assert "application/manifest+json" in manifest.headers.get("content-type", "")
+    assert manifest.headers.get("cache-control") == "no-cache"
+
+    sw = client.get("/learngraph-sw.js")
+    assert sw.status_code == 200
+    assert sw.headers.get("cache-control") == "no-cache, no-store, must-revalidate"
+
+    apple_icon = client.get("/icons/apple-touch-icon.png")
+    assert apple_icon.status_code == 200
+    assert apple_icon.headers.get("cache-control") == "public, max-age=86400"
 
     asset = client.get("/assets/app-AbCd1234.js")
     assert asset.status_code == 200

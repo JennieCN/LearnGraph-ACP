@@ -95,13 +95,13 @@
   position: sticky;
   bottom: 0;
   z-index: 2;
-  height: 3.5rem;
+  min-height: calc(3.5rem + env(safe-area-inset-bottom, 0px));
   display: flex;
   align-items: center;
   gap: 0.5rem;
   overflow-x: auto;
   white-space: nowrap;
-  padding: 0 0.75rem;
+  padding: 0 0.75rem env(safe-area-inset-bottom, 0px);
   border: 1px solid var(--border);
   border-radius: 0.75rem;
   background: var(--card);

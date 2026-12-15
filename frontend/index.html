@@ -2,16 +2,28 @@
 <html lang="zh-CN" data-color-mode="mono">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=network-1" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png?v=icon-v2" />
+    <link rel="icon" href="/favicon.ico?v=icon-v2" sizes="any" />
+    <link rel="manifest" href="/manifest.webmanifest?v=icon-v2" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png?v=icon-v2" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="LearnGraph 目标驱动、证据可追溯的学习图谱工作区" />
-    <meta name="theme-color" content="#111111" />
+    <meta name="theme-color" content="#f7f7f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="LearnGraph" />
+    <script>
+      try {
+        var raw = localStorage.getItem('lg-appearance');
+        var theme = raw ? (JSON.parse(raw) || {}).theme : localStorage.getItem('lg-theme');
+        var dark = theme === 'dark' || (theme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', dark);
+        var color = dark ? '#0b0d10' : '#f7f7f7';
+        document.querySelectorAll('meta[name="theme-color"]').forEach(function (el) { el.setAttribute('content', color); });
+      } catch (e) {}
+    </script>
     <meta http-equiv="Content-Security-Policy" content="
       default-src 'self';
       script-src 'self' 'unsafe-inline' 'unsafe-eval';
