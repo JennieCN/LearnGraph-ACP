@@ -184,7 +184,7 @@ describe("composer preference restoration", () => {
     expect(vi.mocked(apiClient.get).mock.calls.map(([path]) => path)).not.toContain("/sandbox/agent/readiness");
   });
 
-  it("carries medium thinking from a new draft into both the first and next request", async () => {
+  it("carries default high thinking from a new draft into both the first and next request", async () => {
     const view = setup([session("created", staleSnapshot)], undefined, "new");
     await waitFor(() => expect(apiClient.get).toHaveBeenCalledWith("/providers/provider-1/models"));
     for (let round = 1; round <= 2; round++) {
@@ -193,21 +193,21 @@ describe("composer preference restoration", () => {
       fireEvent.submit(input.closest("form")!);
       await waitFor(() => expect(apiClient.postSse).toHaveBeenCalledTimes(round));
       expect(vi.mocked(apiClient.postSse).mock.calls[round - 1][1]).toMatchObject({
-        provider_id: "provider-1", model_id: "model-1", agent_mode: true, thinking_mode: "medium",
+        provider_id: "provider-1", model_id: "model-1", agent_mode: true, thinking_mode: "high",
       });
       await waitFor(() => expect(view.container.querySelector(".chat-canvas-page")).toHaveAttribute("data-session-id", "created"));
       await waitFor(() => expect(getSessionStream("created")).toBeUndefined());
     }
-    expect(getSessionComposerPrefs("created")).toMatchObject({ responseMode: "agentic", thinkingMode: "medium" });
+    expect(getSessionComposerPrefs("created")).toMatchObject({ responseMode: "agentic", thinkingMode: "high" });
     expect(vi.mocked(apiClient.post).mock.calls.filter(([path]) => path === "/sessions")).toHaveLength(1);
   });
 
-  it("keeps explicitly saved medium thinking even when it matches defaults and the snapshot is fast", async () => {
-    setSessionComposerPrefs("saved", { responseMode: "agentic", thinkingMode: "medium", providerId: "provider-1", modelId: "model-1" });
+  it("keeps explicitly saved high thinking even when it matches defaults and the snapshot is fast", async () => {
+    setSessionComposerPrefs("saved", { responseMode: "agentic", thinkingMode: "high", providerId: "provider-1", modelId: "model-1" });
     setup([session("saved", staleSnapshot)]);
     await waitFor(() => expect(apiClient.get).toHaveBeenCalledWith("/providers/provider-1/models"));
-    await waitFor(() => expect(modeTrigger()).toHaveTextContent("中"));
-    expect(getSessionComposerPrefs("saved")).toMatchObject({ responseMode: "agentic", thinkingMode: "medium" });
+    await waitFor(() => expect(modeTrigger()).toHaveTextContent("高"));
+    expect(getSessionComposerPrefs("saved")).toMatchObject({ responseMode: "agentic", thinkingMode: "high" });
   });
 
   it("keeps the selected mode across session refetches, two sends, switching away and reopening", async () => {

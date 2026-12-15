@@ -250,11 +250,13 @@ def _extract_json_from_cli_stdout(raw: str) -> tuple[dict[str, Any], ProviderUsa
                     raw_usage.get("cached_input_tokens")
                     or raw_usage.get("cachedReadTokens")
                     or raw_usage.get("cache_read_input_tokens")
+                    or raw_usage.get("cache_read_tokens")
                     or 0
                 ),
                 "reasoning_tokens": int(
                     raw_usage.get("reasoning_tokens")
                     or raw_usage.get("thoughtTokens")
+                    or raw_usage.get("thinking_tokens")
                     or 0
                 ),
             }
@@ -284,14 +286,40 @@ def _extract_json_from_cli_stdout(raw: str) -> tuple[dict[str, Any], ProviderUsa
 def _resolve_cli_model_and_effort(
     model_id: str,
     thinking_mode: str | None,
+    capabilities: dict[str, Any] | None = None,
 ) -> tuple[str, str | None]:
     """Map LearnGraph (model_id, thinking_mode) to ``agy -p`` flags."""
     base = (model_id or ACP_DEFAULT_MODEL).strip()
     effort = (thinking_mode or "").strip().casefold()
+    cap = (
+        capabilities
+        if isinstance(capabilities, dict)
+        else acp_model_capability_snapshot(base)
+    )
+    raw_efforts = cap.get("reasoning_efforts")
+    supported_efforts = (
+        [
+            str(item).strip().casefold()
+            for item in raw_efforts
+            if isinstance(item, str) and item.strip()
+        ]
+        if isinstance(raw_efforts, (list, tuple))
+        else []
+    )
     if effort in {"off", "none"}:
-        return base, "none"
+        if "none" in supported_efforts:
+            return base, "none"
+        if supported_efforts:
+            return base, "low" if "low" in supported_efforts else supported_efforts[0]
+        return base, None
     if effort in {"low", "medium", "high", "xhigh", "max"}:
-        return base, effort
+        if not supported_efforts:
+            return base, None
+        if effort in supported_efforts:
+            return base, effort
+        if effort == "max":
+            return base, supported_efforts[-1]
+        return base, supported_efforts[0]
     return base, None
 
 
@@ -372,6 +400,7 @@ class ACPModelProvider:
         cli_model, effort = _resolve_cli_model_and_effort(
             self.model_id,
             str(self.actual_reasoning_effort or self.thinking_mode or ""),
+            self.capabilities,
         )
         env = _build_sanitized_subprocess_env()
         with tempfile.TemporaryDirectory(prefix="lg-acp-json-") as tmpdir:
@@ -383,6 +412,7 @@ class ACPModelProvider:
             cmd = [
                 binary,
                 "-p",
+                prompt,
                 "--model",
                 cli_model,
                 "--output-format",
@@ -395,7 +425,7 @@ class ACPModelProvider:
                 cmd.extend(["--effort", effort])
             proc = subprocess.run(
                 cmd,
-                input=prompt,
+                stdin=subprocess.DEVNULL,
                 text=True,
                 capture_output=True,
                 cwd=tmpdir,
@@ -421,12 +451,14 @@ class ACPModelProvider:
         cli_model, effort = _resolve_cli_model_and_effort(
             self.model_id,
             str(self.actual_reasoning_effort or self.thinking_mode or ""),
+            self.capabilities,
         )
         env = _build_sanitized_subprocess_env()
         with tempfile.TemporaryDirectory(prefix="lg-acp-text-") as tmpdir:
             cmd = [
                 binary,
                 "-p",
+                prompt,
                 "--model",
                 cli_model,
                 "--output-format",
@@ -437,17 +469,15 @@ class ACPModelProvider:
                 cmd.extend(["--effort", effort])
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 cwd=tmpdir,
                 env=env,
             )
-            assert proc.stdin is not None and proc.stdout is not None
+            assert proc.stdout is not None
             try:
-                proc.stdin.write(prompt)
-                proc.stdin.close()
                 for line in proc.stdout:
                     if line:
                         yield line

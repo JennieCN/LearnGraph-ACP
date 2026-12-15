@@ -41,10 +41,10 @@ const STORAGE_KEY = "learngraph:session-composer-prefs";
 /** Product fallback when no workspace setting is available. */
 const PRODUCT_DEFAULT_RESPONSE_MODE: ResponseMode = "agentic";
 
-/** New-session defaults: 智能体 + 联网 + 中等思维度 (D-CHAT composer). */
+/** New-session defaults: 智能体 + 联网 + 高思维度 (D-CHAT composer). */
 const DEFAULT_PREFS: SessionComposerPrefs = {
   responseMode: PRODUCT_DEFAULT_RESPONSE_MODE,
-  thinkingMode: "medium",
+  thinkingMode: "high",
   searchRoute: "auto",
   generationMode: "text",
 };

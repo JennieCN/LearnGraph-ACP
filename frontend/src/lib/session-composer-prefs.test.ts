@@ -81,18 +81,18 @@ describe("session composer preferences", () => {
       modelId: "model-a",
     });
     setSessionComposerPrefs("session-a", { generationMode: "image" });
-    setSessionComposerPrefs("session-b", { thinkingMode: "high" });
+    setSessionComposerPrefs("session-b", { thinkingMode: "low" });
 
     expect(getSessionComposerPrefs("session-a")).toMatchObject({
       responseMode: "fast",
-      thinkingMode: "medium",
+      thinkingMode: "high",
       generationMode: "image",
       providerId: "provider-a",
       modelId: "model-a",
     });
     expect(getSessionComposerPrefs("session-b")).toEqual({
       responseMode: "agentic",
-      thinkingMode: "high",
+      thinkingMode: "low",
       searchRoute: "auto",
       generationMode: "text",
     });
@@ -183,7 +183,7 @@ describe("session composer preferences", () => {
     expect(fast).toMatchObject({ responseMode: "fast", thinkingMode: "off" });
     expect(defaultComposerPrefsForResponseMode("thinking")).toMatchObject({
       responseMode: "agentic",
-      thinkingMode: "medium",
+      thinkingMode: "high",
     });
 
     expect(

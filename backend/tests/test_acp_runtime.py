@@ -201,7 +201,10 @@ def _make_fake_agy(tmp_path: Path, *, version: str = "1.5.31-test") -> str:
         "  exit 0\n"
         "fi\n"
         'if [ "$1" = "-p" ]; then\n'
-        '  cat >/dev/null\n'
+        '  if [ -z "$2" ] || [ "$2" = "--model" ]; then\n'
+        '    echo "Error: -p missing prompt argument" >&2\n'
+        "    exit 2\n"
+        "  fi\n"
         '  for arg in "$@"; do\n'
         '    if [ "$arg" = "json" ]; then\n'
         '      echo \'{"result": "{\\"answer\\": \\"ok\\", \\"score\\": 95}", "usage": {"input_tokens": 12, "output_tokens": 8}}\'\n'
@@ -1167,11 +1170,21 @@ def test_acp_model_provider_supports_agent_tools_multimodal_and_effort_off(
     bridge = ProviderChatClient(provider)
     assert getattr(bridge.provider, "supports_agent_tools", False) is True
 
-    # 2. thinking_mode="off" maps to CLI "--effort none"
-    assert _resolve_cli_model_and_effort("gemini-4-neon", "off") == ("gemini-4-neon", "none")
-    assert _resolve_cli_model_and_effort("gemini-4-neon", "none") == ("gemini-4-neon", "none")
+    # 2. thinking_mode="off" maps to lowest supported effort ("low") for low..xhigh models,
+    #    retains "none" only when the model advertises "none", and omits --effort when unsupported.
+    assert _resolve_cli_model_and_effort("gemini-4-neon", "off") == ("gemini-4-neon", "low")
+    assert _resolve_cli_model_and_effort("gemini-4-neon", "none") == ("gemini-4-neon", "low")
     assert _resolve_cli_model_and_effort("gemini-4-neon", "high") == ("gemini-4-neon", "high")
     assert _resolve_cli_model_and_effort("gemini-4-neon", "") == ("gemini-4-neon", None)
+    assert _resolve_cli_model_and_effort(
+        "gemini-4-neon",
+        "off",
+        capabilities={"reasoning_efforts": ["none", "low", "medium"]},
+    ) == ("gemini-4-neon", "none")
+    assert _resolve_cli_model_and_effort("gemini-pro-orchestrator-neon", "off") == (
+        "gemini-pro-orchestrator-neon",
+        None,
+    )
 
     # 3. stream_chat preserves content_parts images as native ImageContentBlock via ACP
     buf = BytesIO()
