@@ -200,6 +200,16 @@ class AuthService:
         device_id: str = "",
         allow_initial_admin: bool = True,
     ) -> LoginResponse:
+        if not self.settings.registration_enabled:
+            self._record_security(
+                event_type="auth.register",
+                outcome="blocked",
+                ip_address=ip_address,
+                user_agent=user_agent,
+                details={"reason": "registration_disabled"},
+            )
+            self.db.commit()
+            raise AppError(403, "registration_disabled", "Public user registration is disabled")
         username = payload.username.strip()
         email = payload.email.strip() if payload.email else None
         username_normalized = normalize_identity(username)

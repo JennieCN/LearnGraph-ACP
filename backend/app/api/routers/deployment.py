@@ -20,7 +20,7 @@ def deployment_profile(settings: AppSettings, db: DB, response: Response) -> dic
     return {
         "deployment_profile": settings.deployment_profile,
         "single_user": False,
-        "registration_enabled": True,
+        "registration_enabled": settings.registration_enabled,
         "demo_login_enabled": settings.demo_login_enabled,
         "sandbox_enabled": settings.sandbox_enabled,
         "admin_setup_required": setup_required,

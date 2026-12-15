@@ -309,6 +309,11 @@ class Settings(BaseSettings):
     # Development mode alone must never enable a shared account.
     # demo_login_enabled() also rejects production-like environments.
     enable_demo_login: bool = False
+    # Public self-registration switch (env: LEARNGRAPH_REGISTRATION_ENABLED).
+    # Defaults to True to preserve existing self-hosted/dev behavior and test
+    # compatibility. Set to False on personal remote Web deployments to close
+    # /api/v1/auth/register and hide registration UI on the login page.
+    registration_enabled: bool = True
     auth_session_hours: int = 12
     auth_max_failed_logins: int = 5
     auth_lockout_minutes: int = 15

@@ -68,6 +68,9 @@ function isHashedAsset(pathname) {
 
 function isCacheableRequest(request) {
   const url = new URL(request.url)
+  const accept = request.headers.get('accept') || ''
+  if (accept.includes('text/event-stream')) return false
+  if (url.pathname === '/manifest.webmanifest' || url.pathname === '/learngraph-sw.js') return false
   return request.method === 'GET' && url.origin === self.location.origin &&
     !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/__lg_renderer_v1/')
 }
