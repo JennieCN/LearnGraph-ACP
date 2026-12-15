@@ -66,24 +66,56 @@ def _is_acp_managed_balance(provider: ProviderConfig) -> bool:
     return provider.provider_type == "antigravity_acp"
 
 
-def _acp_managed_balance_result() -> dict:
-    return {
-        "vendor": "antigravity_acp",
-        "vendor_label": "Antigravity ACP",
-        "is_available": True,
-        "balance_infos": [],
-        "notice": "本地 Antigravity ACP 账号托管，无需 HTTP 余额探测（可通过 agy usage 查看订阅额度）",
-        "queried_at": datetime.now(UTC).isoformat(),
-    }
+def _acp_binary_override(provider: ProviderConfig) -> str | None:
+    raw = str((provider.capabilities or {}).get("binary_path") or "").strip()
+    return raw or None
 
 
-def _acp_managed_balance_status(provider: ProviderConfig) -> dict:
+def _acp_managed_balance_result(
+    provider: ProviderConfig,
+    *,
+    fetch: bool = False,
+    force_refresh: bool = False,
+) -> dict:
+    from app.acp.usage import (
+        _fallback_usage_report,
+        get_acp_usage_report,
+        get_cached_acp_usage_report,
+    )
+
+    binary_override = _acp_binary_override(provider)
+    if fetch:
+        return get_acp_usage_report(
+            binary_override=binary_override,
+            provider_id=provider.id,
+            force_refresh=force_refresh,
+        )
+    cached = get_cached_acp_usage_report(
+        binary_override=binary_override,
+        provider_id=provider.id,
+    )
+    if cached is not None:
+        return cached
+    return _fallback_usage_report(provider_id=provider.id)
+
+
+def _acp_managed_balance_status(
+    provider: ProviderConfig,
+    *,
+    fetch: bool = False,
+    force_refresh: bool = False,
+) -> dict:
+    result = _acp_managed_balance_result(
+        provider,
+        fetch=fetch,
+        force_refresh=force_refresh,
+    )
     return {
         "provider_id": provider.id,
         "state": "ready",
         "method_id": "antigravity_acp:managed",
-        "last_result": _acp_managed_balance_result(),
-        "last_attempt_at": None,
+        "last_result": result,
+        "last_attempt_at": result.get("queried_at") if fetch else None,
         "next_query_at": None,
         "last_error": None,
         "auto_refresh_enabled": False,
@@ -231,7 +263,7 @@ def status_for(service, provider_id: str) -> dict:
 def request_discovery(service, provider_id: str) -> dict:
     provider = service.providers.require(provider_id, "provider")
     if _is_acp_managed_balance(provider):
-        return _acp_managed_balance_status(provider)
+        return _acp_managed_balance_status(provider, fetch=True, force_refresh=True)
     current = status_for(service, provider.id)
     row = service.db.get(ProviderBalanceState, provider.id)
     if row and row.state in {"pending", "running"}:
@@ -365,10 +397,25 @@ class BudgetTransport(httpx.BaseTransport):
             raise BalanceFailure("transient_error", "余额查询网络失败，已停止自动尝试") from exc
 
 
-def run_balance(service, provider_id: str, *, automatic=False, transport=None) -> dict | None:
+def run_balance(
+    service,
+    provider_id: str,
+    *,
+    automatic=False,
+    transport=None,
+    force_refresh: bool = False,
+) -> dict | None:
     provider = service.providers.require(provider_id, "provider")
     if _is_acp_managed_balance(provider):
-        return None if automatic else _acp_managed_balance_result()
+        return (
+            None
+            if automatic
+            else _acp_managed_balance_result(
+                provider,
+                fetch=True,
+                force_refresh=force_refresh,
+            )
+        )
     view = status_for(service, provider_id)
     row = service.db.get(ProviderBalanceState, provider_id)
     if not row or row.state not in {"pending", "ready"}:

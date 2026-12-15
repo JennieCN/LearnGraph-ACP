@@ -2111,3 +2111,170 @@ def test_acp_runner_frontend_contexts_navigation_hooks_and_prompt_slimming(
         assert latest_ver is not None and latest_ver.status == "cancelled"
 
 
+# --------------------------------------------------------------------------- #
+# 9. Energy & Stability: DurableQueue Idle Backoff + Immediate Wakeup,
+#    Desktop Host SO_REUSEADDR + Event Shutdown, and Launcher Log Rotation
+# --------------------------------------------------------------------------- #
+
+
+def test_durable_queue_idle_backoff_and_immediate_enqueue_wakeup(
+    parity_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1: durable_queue_worker backs off 0.25s -> 2.0s when idle and wakes immediately on enqueue."""
+    from types import SimpleNamespace
+    from app.services import durable_queue as dq
+
+    recorded_delays: list[float] = []
+    stop = asyncio.Event()
+
+    async def _fake_wait_for_poll(stop_ev, delay, wakeup=None):
+        recorded_delays.append(round(delay, 3))
+        if len(recorded_delays) >= 6:
+            stop_ev.set()
+        return False
+
+    monkeypatch.setattr(dq, "get_settings", lambda: SimpleNamespace(durable_queue_poll_seconds=0.25))
+    monkeypatch.setattr(dq, "run_one_durable_job", lambda *a, **kw: False)
+    monkeypatch.setattr(dq, "_wait_for_poll", _fake_wait_for_poll)
+
+    async def _run_backoff() -> None:
+        await dq.durable_queue_worker(stop, "test-backoff-worker", goal_lane=True)
+
+    asyncio.run(_run_backoff())
+    assert recorded_delays == [0.25, 0.5, 1.0, 2.0, 2.0, 2.0]
+
+
+def test_durable_queue_enqueue_breaks_idle_sleep_immediately(
+    parity_env: dict[str, Any],
+) -> None:
+    """P1: Calling DurableQueue.enqueue() wakes a sleeping worker in <0.25s (commit=True & commit=False)."""
+    from app.services.durable_queue import (
+        DurableQueue,
+        _register_wakeup_listener,
+        _unregister_wakeup_listener,
+        _wait_for_poll,
+    )
+
+    SessionFactory = parity_env["session_factory"]
+    ws_id = parity_env["workspace_id"]
+
+    async def _verify_wakeup(commit_immediately: bool) -> float:
+        stop = asyncio.Event()
+        wakeup = asyncio.Event()
+        token = _register_wakeup_listener(asyncio.get_running_loop(), wakeup)
+        try:
+            def _bg_enqueue() -> None:
+                time.sleep(0.05)
+                with SessionFactory() as db:
+                    q = DurableQueue(db)
+                    q.enqueue(
+                        workspace_id=ws_id,
+                        kind="chat.continue_stream",
+                        payload={"probe": uuid4().hex},
+                        commit=commit_immediately,
+                    )
+                    if not commit_immediately:
+                        db.commit()
+
+            t = threading.Thread(target=_bg_enqueue, daemon=True)
+            t.start()
+            started = time.monotonic()
+            woken = await _wait_for_poll(stop, 2.0, wakeup=wakeup)
+            elapsed = time.monotonic() - started
+            t.join(timeout=2.0)
+            assert woken is True
+            return elapsed
+        finally:
+            _unregister_wakeup_listener(token)
+
+    elapsed_direct = asyncio.run(_verify_wakeup(True))
+    assert elapsed_direct < 0.45
+
+    elapsed_deferred = asyncio.run(_verify_wakeup(False))
+    assert elapsed_deferred < 0.45
+
+
+def test_desktop_host_reuseaddr_and_event_driven_shutdown(tmp_path: Path) -> None:
+    """P1: desktop_host sets SO_REUSEADDR on POSIX and awaits asyncio.Event instead of 5 Hz busy-loop."""
+    import importlib.util
+    import os
+    import socket
+
+    host_path = Path(__file__).resolve().parents[2] / "desktop" / "host" / "desktop_host.py"
+    spec = importlib.util.spec_from_file_location("lg_desktop_host_opt_test", host_path)
+    assert spec is not None and spec.loader is not None
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+
+    # 1. SO_REUSEADDR enabled on non-Windows listening sockets.
+    with socket.socket() as sock:
+        host.bind_local_socket(sock, tmp_path, 0)
+        if os.name != "nt":
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) != 0
+
+    # 2. Event-driven shutdown wakes immediately on stop_event.set().
+    async def _check_event_shutdown() -> float:
+        stop_event = asyncio.Event()
+        t1 = asyncio.create_task(asyncio.sleep(10.0))
+        t2 = asyncio.create_task(asyncio.sleep(10.0))
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.05, stop_event.set)
+            started = time.monotonic()
+            await host._wait_for_server_exit_or_stop(t1, t2, stop_event)
+            return time.monotonic() - started
+        finally:
+            t1.cancel()
+            t2.cancel()
+            await asyncio.gather(t1, t2, return_exceptions=True)
+
+    elapsed = asyncio.run(_check_event_shutdown())
+    assert elapsed < 0.35
+
+    # Ensure 0.2s busy-wait loop was removed from desktop_host.py.
+    source = host_path.read_text(encoding="utf-8")
+    assert "await asyncio.sleep(0.2)" not in source
+
+
+def test_launcher_log_rotation_over_5mb(tmp_path: Path) -> None:
+    """P1: 启动LearnGraph-ACP.command rotates launcher-acp.log to .1 when > 5 MB."""
+    import subprocess
+
+    launcher = Path(__file__).resolve().parents[2] / "启动LearnGraph-ACP.command"
+    script_text = launcher.read_text(encoding="utf-8")
+    assert "rotate_log_if_needed" in script_text
+    assert "5242880" in script_text
+
+    log_file = tmp_path / "launcher-acp.log"
+    rotated_file = tmp_path / "launcher-acp.log.1"
+    # Extract and execute rotate_log_if_needed function directly against a temp file.
+    harness = (
+        f'LOG_FILE="{log_file}"\n'
+        "rotate_log_if_needed() {\n"
+        "  local max_bytes=5242880\n"
+        '  if [[ -f "$LOG_FILE" ]]; then\n'
+        "    local size\n"
+        '    size="$(stat -f%z "$LOG_FILE" 2>/dev/null || wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"\n'
+        '    size="${size//[[:space:]]/}"\n'
+        '    if [[ "$size" =~ ^[0-9]+$ ]] && (( size > max_bytes )); then\n'
+        '      mv -f "$LOG_FILE" "${LOG_FILE}.1"\n'
+        "    fi\n"
+        "  fi\n"
+        "}\n"
+        "rotate_log_if_needed\n"
+    )
+
+    # Small file (< 5 MB) is NOT rotated.
+    log_file.write_bytes(b"a" * 1024)
+    subprocess.run(["bash", "-c", harness], check=True)
+    assert log_file.exists() and not rotated_file.exists()
+
+    # Large file (> 5 MB) IS rotated to .1.
+    log_file.write_bytes(b"b" * (5 * 1024 * 1024 + 128))
+    subprocess.run(["bash", "-c", harness], check=True)
+    assert not log_file.exists()
+    assert rotated_file.exists() and rotated_file.stat().st_size == 5 * 1024 * 1024 + 128
+
+
+

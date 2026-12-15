@@ -290,6 +290,7 @@ PROVIDER_TYPE_SPECS: tuple[ProviderTypeSpec, ...] = (
             "探测会检查本机 agy 可执行文件及版本（agy --version），不会发起生成调用。"
         ),
         brand_id="antigravity",
+        supports_account_balance=True,
     ),
     ProviderTypeSpec(
         provider_type="codex_chatgpt",

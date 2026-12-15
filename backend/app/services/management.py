@@ -3191,14 +3191,20 @@ class ProviderService:
             "queried_at": utc_now(),
         }
 
-    def balance(self, provider_id: str) -> dict:
+    def balance(self, provider_id: str, *, force_refresh: bool = False) -> dict:
         from app.services.provider_balance_lifecycle import run_balance
-        result = run_balance(self, provider_id)
+        result = run_balance(self, provider_id, force_refresh=force_refresh)
         if result is None:
             raise AppError(409, 'balance_busy', '余额查询状态已变化，请稍后重试')
         return result
 
-    def _balance_unmanaged(self, provider_id: str, *, transport=None) -> dict:
+    def _balance_unmanaged(
+        self,
+        provider_id: str,
+        *,
+        transport=None,
+        force_refresh: bool = False,
+    ) -> dict:
         provider = self.providers.require(provider_id, "provider")
         capabilities = dict(provider.capabilities or {})
         extra_headers = self._sanitize_extra_headers(capabilities.get("extra_headers"))
@@ -3212,14 +3218,16 @@ class ProviderService:
             or is_deepseek_chat_configuration(provider.provider_type, provider.base_url)
         )
         if provider.provider_type == "antigravity_acp":
-            return {
-                "vendor": "antigravity_acp",
-                "vendor_label": "Antigravity ACP",
-                "is_available": True,
-                "balance_infos": [],
-                "notice": "本地 Antigravity ACP 账号托管，无需 HTTP 余额探测（可通过 agy usage 查看订阅额度）",
-                "queried_at": utc_now(),
-            }
+            from app.acp.usage import get_acp_usage_report
+
+            binary_override = (
+                str(capabilities.get("binary_path") or "").strip() or None
+            )
+            return get_acp_usage_report(
+                binary_override=binary_override,
+                provider_id=provider.id,
+                force_refresh=force_refresh,
+            )
         if provider.provider_type == "codex_chatgpt":
             return self._codex_usage(provider, transport=transport)
         if not provider.base_url:
@@ -4000,9 +4008,13 @@ class ProviderService:
     def _discover(self, provider: ProviderConfig) -> list[str]:
         # Static catalogues for endpoints without a public model list.
         if provider.provider_type == "antigravity_acp":
-            from app.acp.config import SUPPORTED_MODEL_IDS
+            from app.acp.config import discover_acp_model_ids
 
-            return list(SUPPORTED_MODEL_IDS)
+            binary_override = (
+                str((provider.capabilities or {}).get("binary_path") or "").strip()
+                or None
+            )
+            return discover_acp_model_ids(binary_override=binary_override)
         if provider.provider_type == "codex_chatgpt":
             return list(CODEX_KNOWN_MODELS)
         if not provider.base_url:

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import os
 import queue
 import shutil
+import signal
 import tempfile
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, AsyncIterator, Callable, Iterator, Sequence
 from uuid import uuid4
 
 import acp
@@ -41,13 +43,247 @@ from app.acp.config import (
     ACP_MCP_SERVER_NAME,
     ACP_TOKEN_HEADER,
     ACPSettings,
+    build_sanitized_subprocess_env,
 )
 from app.acp.context_registry import TurnContext, TurnContextRegistry
+from app.providers.remote.openai import ProviderTimeoutError
 
 logger = logging.getLogger(__name__)
 
 _VALID_THOUGHT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _OFF_THOUGHT_CANDIDATES: tuple[str, ...] = ("none", "off", "disabled", "minimal", "low")
+
+
+class ACPWorkerStartupError(RuntimeError):
+    """Raised when an ACP worker subprocess fails during launch or initialize handshake."""
+
+
+_build_sanitized_subprocess_env = build_sanitized_subprocess_env
+
+
+async def _terminate_async_process_group(
+    proc: Any,
+    *,
+    grace_seconds: float = 2.0,
+) -> None:
+    """Terminate an asyncio subprocess and its entire POSIX process group safely, closing pipes."""
+    if proc is None:
+        return
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
+        try:
+            stdin.close()
+            wait_closed = getattr(stdin, "wait_closed", None)
+            if callable(wait_closed):
+                await asyncio.wait_for(wait_closed(), timeout=0.5)
+        except Exception:
+            pass
+
+    pid = getattr(proc, "pid", None)
+    if os.name != "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            if getattr(proc, "returncode", None) is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        if getattr(proc, "returncode", None) is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=max(0.1, grace_seconds))
+            except Exception:
+                pass
+        # Check if parent or any child in the process group is still alive; escalate to SIGKILL.
+        pg_alive = getattr(proc, "returncode", None) is None
+        if not pg_alive:
+            try:
+                os.killpg(pid, 0)
+                pg_alive = True
+            except ProcessLookupError:
+                pg_alive = False
+            except (PermissionError, OSError):
+                pg_alive = False
+        if pg_alive:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                if getattr(proc, "returncode", None) is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if getattr(proc, "returncode", None) is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
+    elif getattr(proc, "returncode", None) is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=max(0.1, grace_seconds))
+        except Exception:
+            if getattr(proc, "returncode", None) is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
+
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def _spawn_isolated_agent_process(
+    client: Any,
+    command: str,
+    *args: str,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+    limit: int | None = None,
+    shutdown_timeout: float = 2.0,
+) -> AsyncIterator[tuple[Any, Any]]:
+    """Spawn an ACP agent subprocess in its own POSIX session with stderr draining & PG cleanup."""
+    exec_kwargs: dict[str, Any] = {
+        "stdin": asyncio.subprocess.PIPE,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": env if env is not None else build_sanitized_subprocess_env(),
+        "cwd": cwd,
+    }
+    if limit is not None:
+        exec_kwargs["limit"] = limit
+    if os.name != "nt":
+        exec_kwargs["start_new_session"] = True
+
+    proc = await asyncio.create_subprocess_exec(command, *args, **exec_kwargs)
+    if proc.stdout is None or proc.stdin is None:
+        await _terminate_async_process_group(proc, grace_seconds=shutdown_timeout)
+        raise RuntimeError("ACP subprocess requires stdin/stdout pipes")
+
+    stderr_tail: list[bytes] = []
+
+    async def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        total = 0
+        try:
+            while True:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_tail.append(chunk)
+                total += len(chunk)
+                while total > 8192 and len(stderr_tail) > 1:
+                    removed = stderr_tail.pop(0)
+                    total -= len(removed)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    stderr_task = asyncio.create_task(_drain_stderr())
+    conn = acp.connect_to_agent(client, proc.stdin, proc.stdout)
+    try:
+        yield conn, proc
+    finally:
+        try:
+            await asyncio.wait_for(conn.close(), timeout=1.0)
+        except Exception:
+            pass
+        await _terminate_async_process_group(proc, grace_seconds=shutdown_timeout)
+        if not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+
+def _extract_usage_payload(
+    response_usage: Any,
+    usage_update: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """Normalize ACP ``PromptResponse.usage`` and ``UsageUpdate`` into LearnGraph token counts."""
+    def _read_int(obj: Any, *names: str) -> int:
+        if obj is None:
+            return 0
+        for name in names:
+            val = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+            if val is not None:
+                try:
+                    return max(0, int(val))
+                except (TypeError, ValueError):
+                    continue
+        return 0
+
+    input_tokens = _read_int(response_usage, "input_tokens", "inputTokens")
+    output_tokens = _read_int(response_usage, "output_tokens", "outputTokens")
+    cached_input_tokens = _read_int(
+        response_usage,
+        "cached_read_tokens",
+        "cachedReadTokens",
+        "cached_input_tokens",
+        "cache_read_input_tokens",
+        "cache_read_tokens",
+    )
+    cache_creation_input_tokens = _read_int(
+        response_usage,
+        "cached_write_tokens",
+        "cachedWriteTokens",
+        "cache_creation_input_tokens",
+    )
+    reasoning_tokens = _read_int(
+        response_usage,
+        "thought_tokens",
+        "thoughtTokens",
+        "reasoning_tokens",
+        "thinking_tokens",
+    )
+    total_tokens = _read_int(response_usage, "total_tokens", "totalTokens")
+
+    if usage_update and isinstance(usage_update, dict):
+        used = _read_int(usage_update, "used")
+        if used > 0:
+            if total_tokens <= 0:
+                total_tokens = used
+            if input_tokens <= 0 and output_tokens <= 0:
+                input_tokens = used
+
+    if total_tokens <= 0 and (input_tokens > 0 or output_tokens > 0 or reasoning_tokens > 0):
+        total_tokens = input_tokens + output_tokens + reasoning_tokens
+
+    if (
+        input_tokens == 0
+        and output_tokens == 0
+        and cached_input_tokens == 0
+        and cache_creation_input_tokens == 0
+        and reasoning_tokens == 0
+        and total_tokens == 0
+    ):
+        return {}
+
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "cache_creation_input_tokens": cache_creation_input_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "total_tokens": total_tokens,
+    }
 
 
 def _extract_raw_input(tool_call: Any) -> Any:
@@ -126,34 +362,12 @@ def _extract_config_option_values(option: Any) -> list[str]:
     return values
 
 
-def _build_sanitized_subprocess_env() -> dict[str, str]:
-    """Create a clean env for ``agy acp`` with loopback proxy bypass and no codeg contamination."""
-    env: dict[str, str] = {}
-    for key, value in os.environ.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            continue
-        if "/tmp/codeg-acp-" in value or "codeg-acp" in key.lower():
-            continue
-        env[key] = value
-    no_proxy_hosts = ["127.0.0.1", "localhost"]
-    for key in ("NO_PROXY", "no_proxy"):
-        existing = [
-            item.strip()
-            for item in env.get(key, "").split(",")
-            if item.strip()
-        ]
-        for host in no_proxy_hosts:
-            if host not in existing:
-                existing.append(host)
-        env[key] = ",".join(existing)
-    return env
-
-
 class LearnGraphACPClient(acp.Client):
-    """Strict ACP client: allowlists only LearnGraph ``lg_*`` MCP tools and forwards updates."""
+    """Strict ACP client: allowlists only LearnGraph ``lg_*`` MCP tools (or denies all tools in worker mode)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, deny_all_tools: bool = False) -> None:
         self._event_queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._deny_all_tools = bool(deny_all_tools)
 
     def bind_event_queue(self, event_queue: asyncio.Queue[dict[str, Any]] | None) -> None:
         self._event_queue = event_queue
@@ -176,7 +390,7 @@ class LearnGraphACPClient(acp.Client):
             if getattr(opt, "option_id", None)
         ]
 
-        if _is_allowed_learngraph_mcp_call(tool_call):
+        if not self._deny_all_tools and _is_allowed_learngraph_mcp_call(tool_call):
             if "allow" in option_ids:
                 return RequestPermissionResponse(outcome=AllowedOutcome(option_id="allow"))
             for opt in options or []:
@@ -372,8 +586,25 @@ class _PooledACPSession:
         return self.proc is not None and self.proc.returncode is None
 
 
+@dataclass
+class _BackgroundACPWorker:
+    """Resident tool-free ``agy acp --stdio`` worker for lightweight one-shot turns."""
+
+    worker_id: str
+    cwd: str
+    client: LearnGraphACPClient
+    conn: Any
+    proc: Any
+    cm: Any
+    last_used_at: float = field(default_factory=time.monotonic)
+    in_use: bool = False
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+
 class ACPSessionPool:
-    """Manages reusable ``agy acp`` stdio sessions on a dedicated asyncio event loop."""
+    """Manages reusable ``agy acp`` stdio sessions and lightweight resident background workers."""
 
     def __init__(
         self,
@@ -391,6 +622,9 @@ class ACPSessionPool:
         self._loop_ready = threading.Event()
         self._sessions: OrderedDict[str, _PooledACPSession] = OrderedDict()
         self._pool_lock: asyncio.Lock | None = None
+        self._bg_workers: list[_BackgroundACPWorker] = []
+        self._bg_lock: asyncio.Lock | None = None
+        self._bg_semaphore: asyncio.Semaphore | None = None
         self._reaper_task: asyncio.Task[Any] | None = None
         self._reaper_interval_seconds = max(
             0.01,
@@ -414,6 +648,8 @@ class ACPSessionPool:
             asyncio.set_event_loop(loop)
             self._loop = loop
             self._pool_lock = asyncio.Lock()
+            self._bg_lock = asyncio.Lock()
+            self._bg_semaphore = asyncio.Semaphore(max(1, int(self.settings.bg_concurrency)))
             self._reaper_task = loop.create_task(self._idle_reaper_loop())
             self._loop_ready.set()
             try:
@@ -449,27 +685,57 @@ class ACPSessionPool:
         entry = self._sessions.get(chat_session_id)
         return bool(entry is not None and entry.is_alive())
 
+    async def _destroy_background_worker(self, worker: _BackgroundACPWorker) -> None:
+        try:
+            await worker.cm.__aexit__(None, None, None)
+        except Exception:
+            logger.debug(
+                "Error closing ACP background worker %s",
+                worker.worker_id,
+                exc_info=True,
+            )
+        await _terminate_async_process_group(worker.proc, grace_seconds=2.0)
+        try:
+            shutil.rmtree(worker.cwd, ignore_errors=True)
+        except Exception:
+            pass
+
     async def _evict_expired_idle_sessions(self) -> int:
-        if self._pool_lock is None:
-            return 0
-        async with self._pool_lock:
-            now = time.monotonic()
-            stale_keys = [
-                key
-                for key, entry in list(self._sessions.items())
-                if not entry.turn_lock.locked()
-                and (
-                    not entry.is_alive()
-                    or (now - entry.last_used_at) > self.settings.idle_ttl_seconds
-                )
-            ]
-            evicted = 0
-            for key in stale_keys:
-                entry = self._sessions.pop(key, None)
-                if entry is not None:
-                    await self._destroy_entry(entry)
-                    evicted += 1
-            return evicted
+        evicted = 0
+        now = time.monotonic()
+        if self._pool_lock is not None:
+            async with self._pool_lock:
+                stale_keys = [
+                    key
+                    for key, entry in list(self._sessions.items())
+                    if not entry.turn_lock.locked()
+                    and (
+                        not entry.is_alive()
+                        or (now - entry.last_used_at) > self.settings.idle_ttl_seconds
+                    )
+                ]
+                for key in stale_keys:
+                    entry = self._sessions.pop(key, None)
+                    if entry is not None:
+                        await self._destroy_entry(entry)
+                        evicted += 1
+        if self._bg_lock is not None:
+            stale_workers: list[_BackgroundACPWorker] = []
+            async with self._bg_lock:
+                remaining: list[_BackgroundACPWorker] = []
+                for worker in self._bg_workers:
+                    if not worker.in_use and (
+                        not worker.is_alive()
+                        or (now - worker.last_used_at) > self.settings.idle_ttl_seconds
+                    ):
+                        stale_workers.append(worker)
+                    else:
+                        remaining.append(worker)
+                self._bg_workers = remaining
+            for worker in stale_workers:
+                await self._destroy_background_worker(worker)
+                evicted += 1
+        return evicted
 
     async def _idle_reaper_loop(self) -> None:
         """Periodically reap expired idle ACP subprocesses."""
@@ -504,15 +770,7 @@ class ACPSessionPool:
                 entry.chat_session_id,
                 exc_info=True,
             )
-        if entry.proc is not None and entry.proc.returncode is None:
-            try:
-                entry.proc.terminate()
-                await asyncio.wait_for(entry.proc.wait(), timeout=2.0)
-            except Exception:
-                try:
-                    entry.proc.kill()
-                except Exception:
-                    pass
+        await _terminate_async_process_group(entry.proc, grace_seconds=2.0)
         try:
             shutil.rmtree(entry.cwd, ignore_errors=True)
         except Exception:
@@ -573,13 +831,13 @@ class ACPSessionPool:
             self.registry.allocate_channel(chat_session_id) if attach_mcp else None
         )
 
-        cm = acp.spawn_agent_process(
+        cm = _spawn_isolated_agent_process(
             client,
             binary,
             *args,
             env=env,
             cwd=cwd,
-            transport_kwargs={"limit": self.settings.subprocess_buffer_limit},
+            limit=self.settings.subprocess_buffer_limit,
         )
         try:
             conn, proc = await cm.__aenter__()
@@ -628,6 +886,120 @@ class ACPSessionPool:
                 pass
             shutil.rmtree(cwd, ignore_errors=True)
             raise
+
+    async def _spawn_background_worker(self, *, init_timeout: float = 30.0) -> _BackgroundACPWorker:
+        """Spawn a lightweight, tool-free resident ``agy acp --stdio`` worker."""
+        binary = self.settings.resolve_binary_path()
+        if not binary:
+            raise ACPWorkerStartupError(
+                "Antigravity ACP binary ('agy') was not found. "
+                "Install agy or set LEARNGRAPH_ACP_BINARY."
+            )
+
+        args = ["acp", "--stdio", "--include-default-customizations=false"]
+        cwd = tempfile.mkdtemp(prefix="lg-acp-bg-")
+        env = _build_sanitized_subprocess_env()
+        client = LearnGraphACPClient(deny_all_tools=True)
+        worker_id = f"bg-{uuid4().hex[:10]}"
+
+        cm = _spawn_isolated_agent_process(
+            client,
+            binary,
+            *args,
+            env=env,
+            cwd=cwd,
+            limit=self.settings.subprocess_buffer_limit,
+        )
+        try:
+            conn, proc = await asyncio.wait_for(
+                cm.__aenter__(),
+                timeout=max(1.0, init_timeout),
+            )
+            await asyncio.wait_for(
+                conn.initialize(
+                    protocol_version=acp.PROTOCOL_VERSION,
+                    client_capabilities=ClientCapabilities(),
+                    client_info=Implementation(
+                        name="learngraph",
+                        title="LearnGraph",
+                        version="0.8.3",
+                    ),
+                ),
+                timeout=max(1.0, init_timeout),
+            )
+            return _BackgroundACPWorker(
+                worker_id=worker_id,
+                cwd=cwd,
+                client=client,
+                conn=conn,
+                proc=proc,
+                cm=cm,
+                last_used_at=time.monotonic(),
+                in_use=True,
+            )
+        except TimeoutError as exc:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+            shutil.rmtree(cwd, ignore_errors=True)
+            raise ProviderTimeoutError(
+                f"Antigravity ACP background worker startup timed out after {init_timeout:.1f}s"
+            ) from exc
+        except Exception as exc:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+            shutil.rmtree(cwd, ignore_errors=True)
+            raise ACPWorkerStartupError(
+                f"Antigravity ACP background worker failed to initialize: {exc}"
+            ) from exc
+
+    async def _acquire_background_worker(self, *, init_timeout: float = 30.0) -> _BackgroundACPWorker:
+        if self._bg_lock is None:
+            self._bg_lock = asyncio.Lock()
+        dead_workers: list[_BackgroundACPWorker] = []
+        chosen: _BackgroundACPWorker | None = None
+        async with self._bg_lock:
+            alive_list: list[_BackgroundACPWorker] = []
+            for worker in self._bg_workers:
+                if not worker.is_alive() and not worker.in_use:
+                    dead_workers.append(worker)
+                    continue
+                alive_list.append(worker)
+                if chosen is None and not worker.in_use and worker.is_alive():
+                    worker.in_use = True
+                    worker.last_used_at = time.monotonic()
+                    chosen = worker
+            self._bg_workers = alive_list
+        for dead in dead_workers:
+            await self._destroy_background_worker(dead)
+        if chosen is not None:
+            return chosen
+        worker = await self._spawn_background_worker(init_timeout=init_timeout)
+        async with self._bg_lock:
+            self._bg_workers.append(worker)
+        return worker
+
+    async def _release_background_worker(
+        self,
+        worker: _BackgroundACPWorker,
+        *,
+        healthy: bool,
+    ) -> None:
+        if self._bg_lock is None:
+            self._bg_lock = asyncio.Lock()
+        destroy = (not healthy) or (not worker.is_alive()) or self._closed
+        async with self._bg_lock:
+            if destroy:
+                self._bg_workers = [w for w in self._bg_workers if w is not worker]
+                worker.in_use = False
+            else:
+                worker.in_use = False
+                worker.last_used_at = time.monotonic()
+        if destroy:
+            await self._destroy_background_worker(worker)
 
     async def _reset_session_async(self, chat_session_id: str) -> bool:
         if self._pool_lock is None:
@@ -716,51 +1088,67 @@ class ACPSessionPool:
             self._sessions[chat_session_id] = created
             return created, True
 
-    async def _apply_model_and_effort(
+    async def _apply_session_model_and_effort(
         self,
-        entry: _PooledACPSession,
+        conn: Any,
+        acp_session_id: str,
+        config_options: list[Any],
         *,
         model_id: str | None,
         thinking_mode: str | None,
-    ) -> None:
+        current_model: str | None = None,
+        current_thought_level: str | None = None,
+        log_label: str = "",
+        timeout_seconds: float | None = None,
+    ) -> tuple[list[Any], str | None, str | None]:
+        options = list(config_options or [])
         target_model = (model_id or self.settings.default_model).strip()
-        if target_model and target_model != entry.current_model:
+        if target_model and target_model != current_model:
             try:
-                resp = await entry.conn.set_config_option(
+                coro = conn.set_config_option(
                     "model",
-                    entry.acp_session_id,
+                    acp_session_id,
                     target_model,
                 )
-                entry.config_options = list(resp.config_options or [])
-                entry.current_model = target_model
-                entry.current_thought_level = None
+                resp = (
+                    await asyncio.wait_for(coro, timeout=max(0.5, timeout_seconds))
+                    if timeout_seconds is not None
+                    else await coro
+                )
+                options = list(getattr(resp, "config_options", None) or options)
+                current_model = target_model
+                current_thought_level = None
+            except TimeoutError as exc:
+                raise ProviderTimeoutError(
+                    f"Antigravity ACP set_config_option(model={target_model}) timed out"
+                ) from exc
             except Exception as exc:
                 logger.warning(
-                    "ACP set_config_option(model=%s) failed for session %s: %s",
+                    "ACP set_config_option(model=%s) failed for %s: %s",
                     target_model,
-                    entry.chat_session_id,
+                    log_label or acp_session_id,
                     exc,
                 )
 
         normalized_mode = (thinking_mode or "").strip().casefold()
         if not normalized_mode:
-            return
+            return options, current_model, current_thought_level
         thought_opt = next(
             (
                 opt
-                for opt in entry.config_options
+                for opt in options
                 if getattr(opt, "id", None) == "thought_level"
             ),
             None,
         )
         if thought_opt is None:
-            return
+            return options, current_model, current_thought_level
 
         allowed_values = _extract_config_option_values(thought_opt)
-        if entry.current_thought_level is None:
+        if current_thought_level is None:
             raw_current = getattr(thought_opt, "current_value", None)
             if isinstance(raw_current, str) and raw_current.strip():
-                entry.current_thought_level = raw_current.strip()
+                current_thought_level = raw_current.strip()
 
         chosen: str | None = None
         if normalized_mode in {"off", "none"}:
@@ -786,21 +1174,53 @@ class ACPSessionPool:
                 ]
                 chosen = lower[-1] if lower else allowed_values[0]
 
-        if chosen and chosen != entry.current_thought_level:
+        if chosen and chosen != current_thought_level:
             try:
-                resp = await entry.conn.set_config_option(
+                coro = conn.set_config_option(
                     "thought_level",
-                    entry.acp_session_id,
+                    acp_session_id,
                     chosen,
                 )
-                entry.config_options = list(resp.config_options or [])
-                entry.current_thought_level = chosen
+                resp = (
+                    await asyncio.wait_for(coro, timeout=max(0.5, timeout_seconds))
+                    if timeout_seconds is not None
+                    else await coro
+                )
+                options = list(getattr(resp, "config_options", None) or options)
+                current_thought_level = chosen
+            except TimeoutError as exc:
+                raise ProviderTimeoutError(
+                    f"Antigravity ACP set_config_option(thought_level={chosen}) timed out"
+                ) from exc
             except Exception as exc:
                 logger.warning(
                     "ACP set_config_option(thought_level=%s) failed: %s",
                     chosen,
                     exc,
                 )
+        return options, current_model, current_thought_level
+
+    async def _apply_model_and_effort(
+        self,
+        entry: _PooledACPSession,
+        *,
+        model_id: str | None,
+        thinking_mode: str | None,
+    ) -> None:
+        (
+            entry.config_options,
+            entry.current_model,
+            entry.current_thought_level,
+        ) = await self._apply_session_model_and_effort(
+            entry.conn,
+            entry.acp_session_id,
+            entry.config_options,
+            model_id=model_id,
+            thinking_mode=thinking_mode,
+            current_model=entry.current_model,
+            current_thought_level=entry.current_thought_level,
+            log_label=entry.chat_session_id,
+        )
 
     async def _run_turn_async(
         self,
@@ -838,11 +1258,15 @@ class ACPSessionPool:
                     self.registry.bind_turn(entry.channel_token, turn_context)
                 turn_context.attach_async_queue(asyncio.get_running_loop(), async_events)
 
+                last_usage_update: list[dict[str, Any] | None] = [None]
+
                 async def _forwarder() -> None:
                     while True:
                         item = await async_events.get()
                         if item.get("type") == "_sentinel":
                             break
+                        if item.get("type") == "usage_update":
+                            last_usage_update[0] = item
                         out_queue.put(item)
 
                 forward_task = asyncio.create_task(_forwarder())
@@ -859,16 +1283,10 @@ class ACPSessionPool:
                             entry.last_synced_version_id = next_synced_version_id
                     await async_events.put({"type": "_sentinel"})
                     await forward_task
-                    usage_payload: dict[str, Any] = {}
-                    if response.usage is not None:
-                        usage_payload = {
-                            "input_tokens": int(response.usage.input_tokens or 0),
-                            "output_tokens": int(response.usage.output_tokens or 0),
-                            "cached_input_tokens": int(response.usage.cached_read_tokens or 0),
-                            "cache_creation_input_tokens": int(response.usage.cached_write_tokens or 0),
-                            "reasoning_tokens": int(response.usage.thought_tokens or 0),
-                            "total_tokens": int(response.usage.total_tokens or 0),
-                        }
+                    usage_payload = _extract_usage_payload(
+                        getattr(response, "usage", None),
+                        last_usage_update[0],
+                    )
                     out_queue.put(
                         {
                             "type": "prompt_completed",
@@ -961,68 +1379,301 @@ class ACPSessionPool:
         for side_effect in turn_context.drain_side_effects():
             yield {"type": "side_effect", "side_effect": side_effect}
 
-    async def _run_ephemeral_prompt_async(
+    async def _run_oneshot_turn_async(
         self,
         *,
         prompt_blocks: Sequence[TextContentBlock | ImageContentBlock],
         model_id: str | None,
         thinking_mode: str | None,
         out_queue: queue.Queue[dict[str, Any]],
+        timeout_seconds: float | None = 180.0,
+        stream_read_timeout_seconds: float | None = None,
     ) -> None:
-        ephemeral_id = f"ephemeral-{uuid4().hex[:12]}"
-        entry: _PooledACPSession | None = None
+        if self._bg_semaphore is None:
+            self._bg_semaphore = asyncio.Semaphore(max(1, int(self.settings.bg_concurrency)))
+
+        total_timeout = (
+            max(0.2, float(timeout_seconds))
+            if timeout_seconds is not None
+            else None
+        )
+        read_timeout = (
+            max(0.1, float(stream_read_timeout_seconds))
+            if stream_read_timeout_seconds is not None
+            else (min(total_timeout, 90.0) if total_timeout is not None else None)
+        )
+        started_at = time.monotonic()
+        total_deadline = started_at + total_timeout if total_timeout is not None else None
+
+        def _remaining() -> float | None:
+            if total_deadline is None:
+                return None
+            rem = total_deadline - time.monotonic()
+            if rem <= 0:
+                raise ProviderTimeoutError(
+                    f"Antigravity ACP oneshot request timed out after {total_timeout:.1f}s"
+                )
+            return rem
+
+        semaphore_acquired = False
+        worker: _BackgroundACPWorker | None = None
+        worker_healthy = False
+        acp_session_id: str | None = None
+        pending_error: Exception | None = None
+
         try:
-            entry = await self._spawn_session(ephemeral_id, attach_mcp=False)
-            await self._apply_model_and_effort(
-                entry,
+            rem = _remaining()
+            try:
+                if rem is not None:
+                    await asyncio.wait_for(self._bg_semaphore.acquire(), timeout=rem)
+                else:
+                    await self._bg_semaphore.acquire()
+                semaphore_acquired = True
+            except TimeoutError as exc:
+                raise ProviderTimeoutError(
+                    f"Antigravity ACP background worker pool busy; timed out after {total_timeout:.1f}s"
+                ) from exc
+
+            rem = _remaining()
+            init_budget = min(30.0, rem) if rem is not None else 30.0
+            worker = await self._acquire_background_worker(init_timeout=init_budget)
+
+            rem = _remaining()
+            try:
+                new_coro = worker.conn.new_session(cwd=worker.cwd, mcp_servers=[])
+                new_resp = (
+                    await asyncio.wait_for(new_coro, timeout=rem)
+                    if rem is not None
+                    else await new_coro
+                )
+            except TimeoutError as exc:
+                raise ProviderTimeoutError(
+                    "Antigravity ACP new_session timed out"
+                ) from exc
+
+            acp_session_id = new_resp.session_id
+            rem = _remaining()
+            await self._apply_session_model_and_effort(
+                worker.conn,
+                acp_session_id,
+                list(getattr(new_resp, "config_options", None) or []),
                 model_id=model_id,
                 thinking_mode=thinking_mode,
+                log_label=worker.worker_id,
+                timeout_seconds=min(15.0, rem) if rem is not None else 15.0,
             )
+
             async_events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            entry.client.bind_event_queue(async_events)
+            last_activity = [time.monotonic()]
+            last_usage_update: list[dict[str, Any] | None] = [None]
+            worker.client.bind_event_queue(async_events)
 
             async def _forwarder() -> None:
                 while True:
                     item = await async_events.get()
                     if item.get("type") == "_sentinel":
                         break
+                    last_activity[0] = time.monotonic()
+                    if item.get("type") == "usage_update":
+                        last_usage_update[0] = item
                     out_queue.put(item)
 
             forward_task = asyncio.create_task(_forwarder())
-            try:
-                response = await entry.conn.prompt(
-                    session_id=entry.acp_session_id,
+            prompt_task = asyncio.create_task(
+                worker.conn.prompt(
+                    session_id=acp_session_id,
                     prompt=list(prompt_blocks),
                 )
+            )
+            try:
+                while not prompt_task.done():
+                    now = time.monotonic()
+                    wait_candidates: list[float] = [0.25]
+                    if total_deadline is not None:
+                        rem_total = total_deadline - now
+                        if rem_total <= 0:
+                            raise ProviderTimeoutError(
+                                f"Antigravity ACP oneshot request timed out after {total_timeout:.1f}s"
+                            )
+                        wait_candidates.append(rem_total)
+                    if read_timeout is not None:
+                        rem_idle = (last_activity[0] + read_timeout) - now
+                        if rem_idle <= 0:
+                            raise ProviderTimeoutError(
+                                f"Antigravity ACP stream read timed out after {read_timeout:.1f}s without output"
+                            )
+                        wait_candidates.append(rem_idle)
+                    await asyncio.wait(
+                        {prompt_task},
+                        timeout=max(0.01, min(wait_candidates)),
+                    )
+
+                response = prompt_task.result()
                 await async_events.put({"type": "_sentinel"})
                 await forward_task
-                usage_payload: dict[str, Any] = {}
-                if response.usage is not None:
-                    usage_payload = {
-                        "input_tokens": int(response.usage.input_tokens or 0),
-                        "output_tokens": int(response.usage.output_tokens or 0),
-                        "cached_input_tokens": int(response.usage.cached_read_tokens or 0),
-                        "cache_creation_input_tokens": int(response.usage.cached_write_tokens or 0),
-                        "reasoning_tokens": int(response.usage.thought_tokens or 0),
-                        "total_tokens": int(response.usage.total_tokens or 0),
-                    }
+                usage_payload = _extract_usage_payload(
+                    getattr(response, "usage", None),
+                    last_usage_update[0],
+                )
                 out_queue.put(
                     {
                         "type": "prompt_completed",
-                        "stop_reason": response.stop_reason,
+                        "stop_reason": getattr(response, "stop_reason", "end_turn"),
                         "usage": usage_payload,
                     }
                 )
+
+                # Close the per-request session if supported to prevent memory buildup.
+                close_fn = getattr(worker.conn, "close_session", None)
+                if callable(close_fn) and acp_session_id:
+                    try:
+                        await asyncio.wait_for(
+                            close_fn(session_id=acp_session_id),
+                            timeout=3.0,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "ACP close_session unsupported or failed for %s",
+                            acp_session_id,
+                            exc_info=True,
+                        )
+                worker_healthy = True
+            except (ProviderTimeoutError, asyncio.CancelledError, Exception):
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(prompt_task, return_exceptions=True),
+                            timeout=0.5,
+                        )
+                    except Exception:
+                        pass
+                if acp_session_id and worker is not None and worker.is_alive():
+                    try:
+                        await asyncio.wait_for(
+                            worker.conn.cancel(session_id=acp_session_id),
+                            timeout=1.0,
+                        )
+                    except Exception:
+                        pass
+                raise
             finally:
                 if not forward_task.done():
                     forward_task.cancel()
-                entry.client.bind_event_queue(None)
+                    try:
+                        await forward_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
+                worker.client.bind_event_queue(None)
+        except asyncio.CancelledError:
+            worker_healthy = False
         except Exception as exc:
-            out_queue.put({"type": "error", "error": exc})
+            worker_healthy = False
+            pending_error = exc
         finally:
-            if entry is not None:
-                await self._destroy_entry(entry)
+            if worker is not None:
+                await self._release_background_worker(worker, healthy=worker_healthy)
+            if semaphore_acquired:
+                self._bg_semaphore.release()
+            if pending_error is not None:
+                out_queue.put({"type": "error", "error": pending_error})
             out_queue.put({"type": "_done"})
+
+    def stream_oneshot_prompt(
+        self,
+        prompt_blocks: Sequence[TextContentBlock | ImageContentBlock],
+        *,
+        model_id: str | None = None,
+        thinking_mode: str | None = None,
+        timeout_seconds: float | None = 180.0,
+        stream_read_timeout_seconds: float | None = None,
+        poll_interval: float = 0.2,
+    ) -> Iterator[dict[str, Any]]:
+        """Run a lightweight tool-free one-shot ACP turn on a resident worker."""
+        loop = self._ensure_loop()
+        out_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        future = asyncio.run_coroutine_threadsafe(
+            self._run_oneshot_turn_async(
+                prompt_blocks=prompt_blocks,
+                model_id=model_id,
+                thinking_mode=thinking_mode,
+                out_queue=out_queue,
+                timeout_seconds=timeout_seconds,
+                stream_read_timeout_seconds=stream_read_timeout_seconds,
+            ),
+            loop,
+        )
+        total_deadline = (
+            time.monotonic() + max(0.2, float(timeout_seconds)) + 2.0
+            if timeout_seconds is not None
+            else None
+        )
+        completed = False
+        try:
+            while True:
+                if total_deadline is not None and time.monotonic() >= total_deadline:
+                    future.cancel()
+                    raise ProviderTimeoutError(
+                        f"Antigravity ACP oneshot stream timed out after {float(timeout_seconds):.1f}s"
+                    )
+                try:
+                    item = out_queue.get(timeout=poll_interval)
+                except queue.Empty:
+                    if future.done():
+                        completed = True
+                        break
+                    continue
+                if item.get("type") == "_done":
+                    completed = True
+                    break
+                yield item
+        finally:
+            if not completed and not future.done():
+                future.cancel()
+
+    def run_oneshot_turn(
+        self,
+        prompt_blocks: Sequence[TextContentBlock | ImageContentBlock],
+        *,
+        model_id: str | None = None,
+        thinking_mode: str | None = None,
+        timeout_seconds: float | None = 180.0,
+        stream_read_timeout_seconds: float | None = None,
+    ) -> tuple[str, dict[str, int], str]:
+        """Execute a one-shot ACP turn and return ``(text, usage_dict, stop_reason)``."""
+        chunks: list[str] = []
+        usage: dict[str, int] = {}
+        stop_reason = "stop"
+        for event in self.stream_oneshot_prompt(
+            prompt_blocks,
+            model_id=model_id,
+            thinking_mode=thinking_mode,
+            timeout_seconds=timeout_seconds,
+            stream_read_timeout_seconds=stream_read_timeout_seconds,
+        ):
+            ev_type = event.get("type")
+            if ev_type == "error":
+                exc = event.get("error")
+                if isinstance(exc, Exception):
+                    raise exc
+                raise RuntimeError(str(exc or "Antigravity ACP oneshot turn failed"))
+            if ev_type == "text_delta" and event.get("text"):
+                chunks.append(str(event["text"]))
+            elif ev_type == "usage_update":
+                if not usage:
+                    usage = _extract_usage_payload(None, event)
+            elif ev_type == "prompt_completed":
+                stop_reason = str(event.get("stop_reason") or "stop")
+                raw_usage = event.get("usage")
+                if isinstance(raw_usage, dict) and raw_usage:
+                    usage = {
+                        k: int(v)
+                        for k, v in raw_usage.items()
+                        if isinstance(v, (int, float))
+                    }
+        return "".join(chunks), usage, stop_reason
 
     def stream_ephemeral_prompt(
         self,
@@ -1030,30 +1681,19 @@ class ACPSessionPool:
         *,
         model_id: str | None = None,
         thinking_mode: str | None = None,
+        timeout_seconds: float | None = 180.0,
+        stream_read_timeout_seconds: float | None = None,
         poll_interval: float = 0.2,
     ) -> Iterator[dict[str, Any]]:
-        """Run a standalone one-shot ACP prompt (supports native ImageContentBlock)."""
-        loop = self._ensure_loop()
-        out_queue: queue.Queue[dict[str, Any]] = queue.Queue()
-        future = asyncio.run_coroutine_threadsafe(
-            self._run_ephemeral_prompt_async(
-                prompt_blocks=prompt_blocks,
-                model_id=model_id,
-                thinking_mode=thinking_mode,
-                out_queue=out_queue,
-            ),
-            loop,
+        """Run a standalone one-shot ACP prompt (reuses resident lightweight background workers)."""
+        yield from self.stream_oneshot_prompt(
+            prompt_blocks,
+            model_id=model_id,
+            thinking_mode=thinking_mode,
+            timeout_seconds=timeout_seconds,
+            stream_read_timeout_seconds=stream_read_timeout_seconds,
+            poll_interval=poll_interval,
         )
-        while True:
-            try:
-                item = out_queue.get(timeout=poll_interval)
-            except queue.Empty:
-                if future.done():
-                    break
-                continue
-            if item.get("type") == "_done":
-                break
-            yield item
 
     async def _cancel_async(self, chat_session_id: str) -> None:
         entry = self._sessions.get(chat_session_id)
@@ -1091,6 +1731,10 @@ class ACPSessionPool:
         self._sessions.clear()
         for entry in entries:
             await self._destroy_entry(entry)
+        workers = list(self._bg_workers)
+        self._bg_workers.clear()
+        for worker in workers:
+            await self._destroy_background_worker(worker)
 
     async def close_all(self) -> None:
         """Terminate all pooled ACP subprocesses and stop the background event loop."""
@@ -1109,3 +1753,5 @@ class ACPSessionPool:
         self._loop = None
         self._thread = None
         self._pool_lock = None
+        self._bg_lock = None
+        self._bg_semaphore = None

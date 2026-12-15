@@ -23,15 +23,23 @@ from PIL import Image, UnidentifiedImageError
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import sessionmaker
 
-from app.acp.client import ACPSessionPool, _build_sanitized_subprocess_env
+from app.acp.client import (
+    ACPSessionPool,
+    ACPWorkerStartupError,
+    _build_sanitized_subprocess_env,
+    _extract_usage_payload,
+)
 from app.acp.config import (
     ACP_DEFAULT_MODEL,
     ACP_PROVIDER_TYPE,
     ACPSettings,
     acp_model_capability_snapshot,
+    run_isolated_subprocess,
+    terminate_sync_process_group,
 )
 from app.acp.context_registry import TurnContext
 from app.core.errors import AppError
+from app.providers.remote.openai import ProviderTimeoutError
 from app.domain.models import (
     ChatSession,
     ContextSummary,
@@ -323,8 +331,79 @@ def _resolve_cli_model_and_effort(
     return base, None
 
 
+_CLI_FALLBACK_MAX_PROMPT_BYTES = 128 * 1024
+
+
+def _extract_json_object_from_text(raw: str) -> dict[str, Any]:
+    """Parse a JSON object from model text output (raw JSON, fenced block, or embedded object)."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Empty JSON output from Antigravity ACP")
+
+    candidates: list[str] = [text]
+    fence = _JSON_FENCE_RE.search(text)
+    if fence:
+        candidates.insert(0, fence.group(1).strip())
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    # Try locating the first JSON object inside surrounding prose.
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            obj, _end = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = text.find("{", idx + 1)
+
+    parsed_cli, _ = _extract_json_from_cli_stdout(text)
+    return parsed_cli
+
+
+def _build_structured_json_prompt(
+    prompt: str,
+    schema_name: str,
+    schema: dict[str, Any],
+) -> str:
+    schema_json = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    label = (schema_name or "response").strip() or "response"
+    return (
+        f"{prompt}\n\n"
+        f"Return ONLY a single valid JSON object matching schema `{label}` "
+        "(no markdown fences, no commentary, no extra text):\n"
+        f"{schema_json}"
+    )
+
+
+def _normalize_provider_usage(usage: dict[str, Any] | None) -> ProviderUsage:
+    if not isinstance(usage, dict) or not usage:
+        return {}
+    normalized: ProviderUsage = {
+        "input_tokens": int(usage.get("input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "cached_input_tokens": int(usage.get("cached_input_tokens") or 0),
+        "cache_creation_input_tokens": int(
+            usage.get("cache_creation_input_tokens") or 0
+        ),
+        "reasoning_tokens": int(usage.get("reasoning_tokens") or 0),
+    }
+    total = int(usage.get("total_tokens") or 0)
+    if total > 0:
+        normalized["total_tokens"] = total  # type: ignore[typeddict-unknown-key]
+    return normalized
+
+
 class ACPModelProvider:
-    """``ModelProviderPort`` implementation backed by local ``agy`` CLI / ACP."""
+    """``ModelProviderPort`` implementation backed by resident local ``agy acp`` workers."""
 
     supports_agent_tools: bool = True
 
@@ -341,16 +420,20 @@ class ACPModelProvider:
         call_options: ModelCallOptions | None = None,
         capabilities: dict[str, Any] | None = None,
         acp_settings: ACPSettings | None = None,
+        acp_pool: ACPSessionPool | None = None,
         binary_path: str | None = None,
         timeout_seconds: float = 180.0,
+        stream_read_timeout_seconds: float | None = None,
         **_: Any,
     ) -> None:
         self.provider_id = provider_id
         self.provider_type = provider_type
         self.model_id = (model_id or ACP_DEFAULT_MODEL).strip()
         self.acp_settings = acp_settings or ACPSettings.from_env(binary_override=binary_path)
+        self._acp_pool = acp_pool
         self._binary_override = binary_path
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = float(timeout_seconds)
+        self.stream_read_timeout_seconds = stream_read_timeout_seconds
 
         self.available = True
         self.remote_capability = True
@@ -389,13 +472,66 @@ class ACPModelProvider:
             )
         return binary
 
-    def generate_json(
+    def _stream_oneshot_acp_blocks(
+        self,
+        prompt_blocks: list[TextContentBlock | ImageContentBlock],
+    ) -> Iterable[dict[str, Any]]:
+        """Dispatch one-shot prompt blocks through the resident lightweight ACP worker pool."""
+        from app.acp import get_acp_runtime
+        from app.acp.context_registry import TurnContextRegistry
+
+        thinking_mode = str(self.actual_reasoning_effort or self.thinking_mode or "")
+        pool = self._acp_pool
+        if pool is None:
+            runtime = get_acp_runtime()
+            if runtime is not None:
+                runtime_bin = runtime.settings.resolve_binary_path()
+                if not self._binary_override or self._binary_override == runtime_bin:
+                    pool = runtime.session_pool
+
+        if pool is not None:
+            yield from pool.stream_oneshot_prompt(
+                prompt_blocks,
+                model_id=self.model_id,
+                thinking_mode=thinking_mode or None,
+                timeout_seconds=self.timeout_seconds,
+                stream_read_timeout_seconds=self.stream_read_timeout_seconds,
+            )
+            return
+
+        # Standalone fallback when no global ACPRuntime is installed in this process.
+        self._require_binary()
+        temp_pool = ACPSessionPool(
+            self.acp_settings,
+            TurnContextRegistry(),
+            mcp_url_provider=lambda: "",
+        )
+        try:
+            temp_pool.start()
+            yield from temp_pool.stream_oneshot_prompt(
+                prompt_blocks,
+                model_id=self.model_id,
+                thinking_mode=thinking_mode or None,
+                timeout_seconds=self.timeout_seconds,
+                stream_read_timeout_seconds=self.stream_read_timeout_seconds,
+            )
+        finally:
+            import asyncio
+
+            try:
+                asyncio.run(temp_pool.close_all())
+            except RuntimeError:
+                loop = temp_pool._loop
+                if loop is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(loop.stop)
+
+    def _generate_json_cli_fallback(
         self,
         prompt: str,
         schema_name: str,
         schema: dict[str, Any],
     ) -> dict[str, Any]:
-        """Run non-interactive structured JSON generation via ``agy -p --json-schema``."""
+        """Guarded CLI fallback for small prompts when ACP stdio startup is unavailable."""
         binary = self._require_binary()
         cli_model, effort = _resolve_cli_model_and_effort(
             self.model_id,
@@ -423,30 +559,92 @@ class ACPModelProvider:
             ]
             if effort:
                 cmd.extend(["--effort", effort])
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                capture_output=True,
-                cwd=tmpdir,
-                env=env,
-                timeout=self.timeout_seconds,
-                check=False,
-            )
-            if proc.returncode != 0:
-                stderr = (proc.stderr or proc.stdout or "").strip()[:800]
+            try:
+                returncode, stdout, stderr = run_isolated_subprocess(
+                    cmd,
+                    timeout_seconds=self.timeout_seconds,
+                    cwd=tmpdir,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ProviderTimeoutError(
+                    f"Antigravity ACP JSON generation timed out after {self.timeout_seconds:.1f}s"
+                ) from exc
+            if returncode != 0:
+                detail = (stderr or stdout or "").strip()[:800]
                 raise AppError(
                     502,
                     "acp_generate_json_failed",
-                    f"Antigravity ACP JSON generation failed (exit {proc.returncode}): {stderr}",
+                    f"Antigravity ACP JSON generation failed (exit {returncode}): {detail}",
                 )
-            data, usage = _extract_json_from_cli_stdout(proc.stdout)
+            data, usage = _extract_json_from_cli_stdout(stdout)
             self.last_usage = usage
             self.last_request_id = f"acp-json-{uuid4().hex[:12]}"
             return data
 
-    def stream_answer(self, prompt: str) -> Iterable[str]:
-        """Stream a plain text completion via ``agy -p --output-format text``."""
+    def generate_json(
+        self,
+        prompt: str,
+        schema_name: str,
+        schema: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run non-interactive structured JSON generation via resident ACP worker (no ARG_MAX)."""
+        structured_prompt = _build_structured_json_prompt(prompt, schema_name, schema)
+        prompt_blocks: list[TextContentBlock | ImageContentBlock] = [
+            TextContentBlock(text=structured_prompt)
+        ]
+        chunks: list[str] = []
+        last_usage_update: dict[str, Any] | None = None
+        completed_usage: dict[str, Any] = {}
+        try:
+            for event in self._stream_oneshot_acp_blocks(prompt_blocks):
+                ev_type = event.get("type")
+                if ev_type == "error":
+                    exc = event.get("error")
+                    if isinstance(exc, Exception):
+                        raise exc
+                    raise AppError(
+                        502,
+                        "acp_generate_json_failed",
+                        str(exc or "Antigravity ACP JSON generation failed"),
+                    )
+                if ev_type == "text_delta" and event.get("text"):
+                    chunks.append(str(event["text"]))
+                elif ev_type == "usage_update":
+                    last_usage_update = event
+                elif ev_type == "prompt_completed":
+                    raw_usage = event.get("usage")
+                    if isinstance(raw_usage, dict):
+                        completed_usage = raw_usage
+        except ACPWorkerStartupError as exc:
+            if len(prompt.encode("utf-8")) < _CLI_FALLBACK_MAX_PROMPT_BYTES:
+                logger.debug(
+                    "ACP worker startup failed; falling back to CLI -p for small generate_json prompt: %s",
+                    exc,
+                )
+                return self._generate_json_cli_fallback(prompt, schema_name, schema)
+            raise AppError(
+                502,
+                "acp_generate_json_failed",
+                f"Antigravity ACP worker unavailable for large prompt: {exc}",
+            ) from exc
+
+        merged_usage = completed_usage or _extract_usage_payload(None, last_usage_update)
+        self.last_usage = _normalize_provider_usage(merged_usage)
+        self.last_request_id = f"acp-json-{uuid4().hex[:12]}"
+        try:
+            return _extract_json_object_from_text("".join(chunks))
+        except Exception as exc:
+            raise AppError(
+                502,
+                "acp_generate_json_invalid",
+                f"Antigravity ACP returned invalid JSON: {exc}",
+            ) from exc
+
+    def _stream_answer_cli_fallback(self, prompt: str) -> Iterable[str]:
+        """Guarded CLI fallback for small prompts with process-group & timeout protection."""
+        import os
+
         binary = self._require_binary()
         cli_model, effort = _resolve_cli_model_and_effort(
             self.model_id,
@@ -467,21 +665,55 @@ class ACPModelProvider:
             ]
             if effort:
                 cmd.extend(["--effort", effort])
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=tmpdir,
-                env=env,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "cwd": tmpdir,
+                "env": env,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             assert proc.stdout is not None
+            deadline = time.monotonic() + max(0.2, self.timeout_seconds)
             try:
-                for line in proc.stdout:
-                    if line:
+                import selectors
+
+                sel = selectors.DefaultSelector()
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                try:
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise ProviderTimeoutError(
+                                f"Antigravity ACP stream_answer timed out after {self.timeout_seconds:.1f}s"
+                            )
+                        events = sel.select(timeout=min(0.25, remaining))
+                        if not events:
+                            if proc.poll() is not None:
+                                rest = proc.stdout.read()
+                                if rest:
+                                    yield rest
+                                break
+                            continue
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
                         yield line
-                ret = proc.wait(timeout=self.timeout_seconds)
+                finally:
+                    sel.close()
+
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    ret = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired as exc:
+                    raise ProviderTimeoutError(
+                        f"Antigravity ACP stream_answer timed out after {self.timeout_seconds:.1f}s"
+                    ) from exc
                 if ret != 0:
                     stderr = (proc.stderr.read() if proc.stderr else "").strip()[:800]
                     raise AppError(
@@ -491,8 +723,54 @@ class ACPModelProvider:
                     )
                 self.last_request_id = f"acp-text-{uuid4().hex[:12]}"
             finally:
-                if proc.poll() is None:
-                    proc.terminate()
+                terminate_sync_process_group(proc)
+
+    def stream_answer(self, prompt: str) -> Iterable[str]:
+        """Stream a plain text completion via resident ACP worker (zero ARG_MAX, records usage)."""
+        prompt_blocks: list[TextContentBlock | ImageContentBlock] = [
+            TextContentBlock(text=prompt)
+        ]
+        yielded_any = False
+        last_usage_update: dict[str, Any] | None = None
+        completed_usage: dict[str, Any] = {}
+        try:
+            for event in self._stream_oneshot_acp_blocks(prompt_blocks):
+                ev_type = event.get("type")
+                if ev_type == "error":
+                    exc = event.get("error")
+                    if isinstance(exc, Exception):
+                        raise exc
+                    raise AppError(
+                        502,
+                        "acp_stream_answer_failed",
+                        str(exc or "Antigravity ACP stream_answer failed"),
+                    )
+                if ev_type == "text_delta" and event.get("text"):
+                    yielded_any = True
+                    yield str(event["text"])
+                elif ev_type == "usage_update":
+                    last_usage_update = event
+                elif ev_type == "prompt_completed":
+                    raw_usage = event.get("usage")
+                    if isinstance(raw_usage, dict):
+                        completed_usage = raw_usage
+        except ACPWorkerStartupError as exc:
+            if not yielded_any and len(prompt.encode("utf-8")) < _CLI_FALLBACK_MAX_PROMPT_BYTES:
+                logger.debug(
+                    "ACP worker startup failed; falling back to CLI -p for small stream_answer prompt: %s",
+                    exc,
+                )
+                yield from self._stream_answer_cli_fallback(prompt)
+                return
+            raise AppError(
+                502,
+                "acp_stream_answer_failed",
+                f"Antigravity ACP worker unavailable: {exc}",
+            ) from exc
+
+        merged_usage = completed_usage or _extract_usage_payload(None, last_usage_update)
+        self.last_usage = _normalize_provider_usage(merged_usage)
+        self.last_request_id = f"acp-text-{uuid4().hex[:12]}"
 
     def _extract_image_blocks_from_messages(
         self, messages: list[ProviderChatMessage]
@@ -551,43 +829,8 @@ class ACPModelProvider:
         self,
         prompt_blocks: list[TextContentBlock | ImageContentBlock],
     ) -> Iterable[dict[str, Any]]:
-        """Send multimodal prompt blocks through native ACP (active pool or ephemeral pool)."""
-        from app.acp import get_acp_runtime
-        from app.acp.context_registry import TurnContextRegistry
-
-        thinking_mode = str(self.actual_reasoning_effort or self.thinking_mode or "")
-        runtime = get_acp_runtime()
-        if runtime is not None:
-            yield from runtime.session_pool.stream_ephemeral_prompt(
-                prompt_blocks,
-                model_id=self.model_id,
-                thinking_mode=thinking_mode or None,
-            )
-            return
-
-        # Standalone fallback when no global ACPRuntime is installed in this process.
-        self._require_binary()
-        temp_pool = ACPSessionPool(
-            self.acp_settings,
-            TurnContextRegistry(),
-            mcp_url_provider=lambda: "",
-        )
-        try:
-            temp_pool.start()
-            yield from temp_pool.stream_ephemeral_prompt(
-                prompt_blocks,
-                model_id=self.model_id,
-                thinking_mode=thinking_mode or None,
-            )
-        finally:
-            import asyncio
-
-            try:
-                asyncio.run(temp_pool.close_all())
-            except RuntimeError:
-                loop = temp_pool._loop
-                if loop is not None and not loop.is_closed():
-                    loop.call_soon_threadsafe(loop.stop)
+        """Send multimodal prompt blocks through native ACP resident workers."""
+        yield from self._stream_oneshot_acp_blocks(prompt_blocks)
 
     def stream_chat(
         self,
@@ -597,8 +840,8 @@ class ACPModelProvider:
     ) -> Iterable[ProviderStreamEvent]:
         """Structured chat implementation when invoked outside ACPChatStreamRunner.
 
-        Preserves multimodal ``content_parts`` images by dispatching native ACP
-        ``ImageContentBlock`` payloads instead of dropping images to plain text.
+        Routes both multimodal and plain-text turns through the resident lightweight
+        ACP worker pool so prompts avoid CLI ``ARG_MAX`` limits and report token usage.
         """
         rendered_turns: list[str] = []
         for msg in messages:
@@ -612,6 +855,8 @@ class ACPModelProvider:
                 *image_blocks,
             ]
             finish_reason = "stop"
+            last_usage_update: dict[str, Any] | None = None
+            completed_usage: dict[str, Any] = {}
             for event in self._stream_multimodal_acp_blocks(prompt_blocks):
                 ev_type = event.get("type")
                 if ev_type == "error":
@@ -631,30 +876,69 @@ class ACPModelProvider:
                     yield ProviderStreamEvent(
                         "text_delta", content=str(event["text"])
                     )
+                elif ev_type == "usage_update":
+                    last_usage_update = event
                 elif ev_type == "prompt_completed":
                     finish_reason = str(event.get("stop_reason") or "stop")
                     usage = event.get("usage")
                     if isinstance(usage, dict):
-                        self.last_usage = {
-                            "input_tokens": int(usage.get("input_tokens") or 0),
-                            "output_tokens": int(usage.get("output_tokens") or 0),
-                            "cached_input_tokens": int(
-                                usage.get("cached_input_tokens") or 0
-                            ),
-                            "cache_creation_input_tokens": int(
-                                usage.get("cache_creation_input_tokens") or 0
-                            ),
-                            "reasoning_tokens": int(
-                                usage.get("reasoning_tokens") or 0
-                            ),
-                        }
+                        completed_usage = usage
+            merged_usage = completed_usage or _extract_usage_payload(None, last_usage_update)
+            self.last_usage = _normalize_provider_usage(merged_usage)
             self.last_request_id = f"acp-chat-{uuid4().hex[:12]}"
             yield ProviderStreamEvent("completed", finish_reason=finish_reason)
             return
 
-        for chunk in self.stream_answer(prompt):
-            yield ProviderStreamEvent("text_delta", content=chunk)
-        yield ProviderStreamEvent("completed", finish_reason="stop")
+        # Plain-text stream_chat also goes through resident ACP worker (records reasoning & usage).
+        prompt_blocks_text: list[TextContentBlock | ImageContentBlock] = [
+            TextContentBlock(text=prompt)
+        ]
+        finish_reason = "stop"
+        yielded_any = False
+        last_usage_update = None
+        completed_usage = {}
+        try:
+            for event in self._stream_oneshot_acp_blocks(prompt_blocks_text):
+                ev_type = event.get("type")
+                if ev_type == "error":
+                    exc = event.get("error")
+                    if isinstance(exc, Exception):
+                        raise exc
+                    raise AppError(
+                        502,
+                        "acp_chat_failed",
+                        str(exc or "Antigravity ACP chat failed"),
+                    )
+                if ev_type == "thought_delta" and event.get("text"):
+                    yielded_any = True
+                    yield ProviderStreamEvent(
+                        "reasoning_delta", content=str(event["text"])
+                    )
+                elif ev_type == "text_delta" and event.get("text"):
+                    yielded_any = True
+                    yield ProviderStreamEvent(
+                        "text_delta", content=str(event["text"])
+                    )
+                elif ev_type == "usage_update":
+                    last_usage_update = event
+                elif ev_type == "prompt_completed":
+                    finish_reason = str(event.get("stop_reason") or "stop")
+                    usage = event.get("usage")
+                    if isinstance(usage, dict):
+                        completed_usage = usage
+        except ACPWorkerStartupError:
+            if not yielded_any and len(prompt.encode("utf-8")) < _CLI_FALLBACK_MAX_PROMPT_BYTES:
+                for chunk in self._stream_answer_cli_fallback(prompt):
+                    yield ProviderStreamEvent("text_delta", content=chunk)
+                self.last_request_id = f"acp-chat-{uuid4().hex[:12]}"
+                yield ProviderStreamEvent("completed", finish_reason="stop")
+                return
+            raise
+
+        merged_usage = completed_usage or _extract_usage_payload(None, last_usage_update)
+        self.last_usage = _normalize_provider_usage(merged_usage)
+        self.last_request_id = f"acp-chat-{uuid4().hex[:12]}"
+        yield ProviderStreamEvent("completed", finish_reason=finish_reason)
 
 
 @dataclass(frozen=True, slots=True)

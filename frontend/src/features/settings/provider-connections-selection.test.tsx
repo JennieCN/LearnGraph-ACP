@@ -467,5 +467,102 @@ describe('ProvidersPage unified single-layout selection', () => {
     expect(screen.getByRole('button', { name: '发现模型' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '能力探测' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '启用' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '查询用量' })).toBeEnabled()
+  })
+
+  it('renders Antigravity ACP subscription quota usage_windows card and refreshes on demand', async () => {
+    const user = userEvent.setup()
+    const acpCatalogItem: ProviderTypeCatalogItem = {
+      ...CATALOG[0],
+      provider_type: 'antigravity_acp',
+      label: 'Antigravity ACP (Neon)',
+      description: 'Local agy acp runtime',
+      requires_base_url: false,
+      requires_secret: false,
+      supports_model_discovery: true,
+      supports_probe: true,
+      supports_account_balance: true,
+      create_allowed: true,
+      default_base_url: null,
+      brand_id: 'antigravity',
+    }
+    const acpProvider = buildProvider({
+      id: 'p-acp-quota',
+      display_name: 'Antigravity ACP (Neon)',
+      provider_type: 'antigravity_acp',
+      base_url: null,
+      api_key_masked: null,
+      secret_status: 'missing',
+      enabled: true,
+      remote_capability: true,
+      capabilities: {
+        brand_id: 'antigravity',
+        default_model: 'gemini-4-neon',
+        discovered_model_ids: ['gemini-4-neon', 'gemini-pro-orchestrator-argon'],
+      },
+    })
+    const quotaPayload = {
+      provider_id: 'p-acp-quota',
+      vendor: 'antigravity_acp',
+      vendor_label: 'Antigravity ACP',
+      is_available: true,
+      balance_infos: [],
+      usage_windows: [
+        {
+          label: 'Gemini · 5 小时限额',
+          used_percent: 4.3,
+          window_minutes: 300,
+          resets_at: '2026-12-16T01:27:12+00:00',
+        },
+        {
+          label: 'Gemini · 每周限额',
+          used_percent: 31.8,
+          window_minutes: 10080,
+          resets_at: '2026-12-19T22:17:02+00:00',
+        },
+        {
+          label: 'Claude · 5 小时限额',
+          used_percent: 0,
+          window_minutes: 300,
+          resets_at: null,
+        },
+        {
+          label: 'Claude · 每周限额',
+          used_percent: 7,
+          window_minutes: 10080,
+          resets_at: '2026-12-17T13:45:18+00:00',
+        },
+      ],
+      notice: '本地 Antigravity ACP 订阅配额（默认缓存 1 小时）。',
+      queried_at: '2026-12-15T21:10:05+00:00',
+    }
+    const requestedPaths: string[] = []
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      requestedPaths.push(path)
+      if (path === '/providers') return [acpProvider]
+      if (path === '/providers/catalog') return [...CATALOG, acpCatalogItem]
+      if (path === '/providers/secret-store/status') return { available: false }
+      if (path === '/providers/p-acp-quota/balance' || path === '/providers/p-acp-quota/balance?refresh=true') {
+        return quotaPayload
+      }
+      return []
+    })
+
+    renderProvidersPage()
+    await user.click(await screen.findByRole('button', { name: '展开 Antigravity ACP (Neon) 连接详情' }))
+    await user.click(screen.getByRole('button', { name: '查询用量' }))
+
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('Antigravity ACP 订阅配额')).toBeInTheDocument()
+    expect(within(dialog).getByText('Gemini · 5 小时限额')).toBeInTheDocument()
+    expect(within(dialog).getByText('Gemini · 每周限额')).toBeInTheDocument()
+    expect(within(dialog).getByText('Claude · 5 小时限额')).toBeInTheDocument()
+    expect(within(dialog).getByText('Claude · 每周限额')).toBeInTheDocument()
+    expect(requestedPaths).toContain('/providers/p-acp-quota/balance')
+
+    await user.click(within(dialog).getByRole('button', { name: '刷新配额' }))
+    await waitFor(() =>
+      expect(requestedPaths).toContain('/providers/p-acp-quota/balance?refresh=true'),
+    )
   })
 })

@@ -30,8 +30,40 @@ PORT = 18762
 COOKIE = "learngraph_desktop_launch"
 
 
+def _configure_listening_socket(sock: socket.socket) -> None:
+    """Apply platform-safe socket reuse options so --restart keeps the saved port across TIME_WAIT."""
+    if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    elif os.name != "nt" and hasattr(socket, "SO_REUSEADDR"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
+async def _wait_for_server_exit_or_stop(
+    task: asyncio.Task,
+    preview_task: asyncio.Task,
+    stop_event: asyncio.Event,
+) -> None:
+    """Sleep with zero polling wakeups until either server finishes or ``stop_event`` is set."""
+    if task.done() or preview_task.done() or stop_event.is_set():
+        return
+    stop_wait = asyncio.create_task(stop_event.wait())
+    try:
+        await asyncio.wait(
+            {task, preview_task, stop_wait},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        if not stop_wait.done():
+            stop_wait.cancel()
+            try:
+                await stop_wait
+            except asyncio.CancelledError:
+                pass
+
+
 def bind_local_socket(sock, root: Path, port: int) -> None:
     """Keep the WebView origin stable per profile, yielding on real conflicts."""
+    _configure_listening_socket(sock)
     if port:
         sock.bind(('127.0.0.1', port))
         return
@@ -278,13 +310,19 @@ def run(root: Path, dist: Path, *, port: int = PORT, portable: bool = False) -> 
             preview_app, lifespan="off", access_log=False, proxy_headers=False,
             timeout_graceful_shutdown=5,
         ))
+        loop = asyncio.get_running_loop()
         stopped = threading.Event()
+        stop_event = asyncio.Event()
 
         def parent_guard():
             try:
                 sys.stdin.buffer.read()
             finally:
                 stopped.set()
+                try:
+                    loop.call_soon_threadsafe(stop_event.set)
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=parent_guard, daemon=True).start()
         task = asyncio.create_task(server.serve(sockets=[sock]))
@@ -301,8 +339,7 @@ def run(root: Path, dist: Path, *, port: int = PORT, portable: bool = False) -> 
         if server.started and not stopped.is_set():
             stage('listening')
             print(json.dumps({"url": f"http://{authority}/__desktop/start/{ticket}"}), flush=True)
-        while not task.done() and not preview_task.done() and not stopped.is_set():
-            await asyncio.sleep(0.2)
+        await _wait_for_server_exit_or_stop(task, preview_task, stop_event)
         server.should_exit = True
         preview_server.should_exit = True
         await task
@@ -315,14 +352,11 @@ def run(root: Path, dist: Path, *, port: int = PORT, portable: bool = False) -> 
     with lock_profile(root), socket.socket() as sock, socket.socket() as preview_sock:
         if portable:
             os.environ['LEARNGRAPH_KEYRING_SERVICE_NAME'] = portable_keyring_service(root)
-        # SO_EXCLUSIVEADDRUSE is Windows-only; macOS keeps the profile lock as its guard.
-        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        _configure_listening_socket(sock)
         bind_local_socket(sock, root, port)
         authority = f"127.0.0.1:{sock.getsockname()[1]}"
         sock.listen()
-        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-            preview_sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        _configure_listening_socket(preview_sock)
         preview_sock.bind(("127.0.0.1", 0))
         preview_sock.listen()
         os.environ["LEARNGRAPH_SUBAPP_PREVIEW_ORIGIN"] = f"http://127.0.0.1:{preview_sock.getsockname()[1]}"

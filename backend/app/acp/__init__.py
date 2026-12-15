@@ -17,9 +17,20 @@ from app.acp.config import (
     ACPSettings,
     acp_model_capability_snapshot,
     detect_acp_binary,
+    discover_acp_model_ids,
+    discover_acp_models,
+    run_isolated_subprocess,
 )
 from app.acp.context_registry import TurnContext, TurnContextRegistry
 from app.acp.mcp_server import EmbeddedMCPServer
+from app.acp.usage import (
+    ACPUsageError,
+    DEFAULT_USAGE_CACHE_TTL_SECONDS,
+    clear_acp_usage_cache,
+    get_acp_usage_report,
+    get_cached_acp_usage_report,
+    parse_agy_usage_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,22 +171,20 @@ def probe_acp_binary(binary_override: str | None = None) -> dict[str, Any]:
             "Antigravity ACP binary ('agy') was not found. "
             "Install agy or set LEARNGRAPH_ACP_BINARY."
         )
-    proc = subprocess.run(
+    rc, stdout, stderr = run_isolated_subprocess(
         [binary, "--version"],
-        capture_output=True,
-        text=True,
-        timeout=8.0,
-        check=False,
+        timeout_seconds=8.0,
     )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"agy --version exited with {proc.returncode}: {detail}")
-    version = (proc.stdout or proc.stderr or "").strip().splitlines()[0] if (proc.stdout or proc.stderr) else "unknown"
+    if rc != 0:
+        detail = (stderr or stdout or "").strip()
+        raise RuntimeError(f"agy --version exited with {rc}: {detail}")
+    raw_out = (stdout or stderr or "").strip()
+    version = raw_out.splitlines()[0] if raw_out else "unknown"
     return {
         "binary_path": binary,
         "version": version,
         "default_model": ACP_DEFAULT_MODEL,
-        "models": list(SUPPORTED_MODEL_IDS),
+        "models": discover_acp_model_ids(binary_override=binary),
     }
 
 
@@ -185,8 +194,10 @@ __all__ = [
     "ACPRuntime",
     "ACPSessionPool",
     "ACPSettings",
+    "ACPUsageError",
     "ACP_DEFAULT_MODEL",
     "ACP_PROVIDER_TYPE",
+    "DEFAULT_USAGE_CACHE_TTL_SECONDS",
     "EmbeddedMCPServer",
     "LearnGraphACPClient",
     "SUPPORTED_MODELS",
@@ -194,11 +205,17 @@ __all__ = [
     "TurnContext",
     "TurnContextRegistry",
     "acp_model_capability_snapshot",
+    "clear_acp_usage_cache",
     "close_acp_runtime",
     "detect_acp_binary",
+    "discover_acp_model_ids",
+    "discover_acp_models",
     "get_acp_runtime",
+    "get_acp_usage_report",
+    "get_cached_acp_usage_report",
     "install_acp_runtime",
     "is_acp_provider",
+    "parse_agy_usage_json",
     "probe_acp_binary",
     "reset_acp_session",
 ]

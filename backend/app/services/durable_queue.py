@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, event as sa_event, func, or_, select, update
 from sqlalchemy.exc import DisconnectionError, IntegrityError, OperationalError, TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,57 @@ from app.domain.task_reliability_models import DurableJobAttempt
 
 logger = logging.getLogger(__name__)
 _database_faults = (DisconnectionError, OperationalError, PoolTimeout)
+
+IDLE_POLL_MAX_SECONDS = 2.0
+_WAKEUP_LOCK = threading.Lock()
+_WAKEUP_LISTENERS: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+
+def _register_wakeup_listener(
+    loop: asyncio.AbstractEventLoop,
+    wakeup: asyncio.Event,
+) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+    token = (loop, wakeup)
+    with _WAKEUP_LOCK:
+        _WAKEUP_LISTENERS.add(token)
+    return token
+
+
+def _unregister_wakeup_listener(
+    token: tuple[asyncio.AbstractEventLoop, asyncio.Event],
+) -> None:
+    with _WAKEUP_LOCK:
+        _WAKEUP_LISTENERS.discard(token)
+
+
+def notify_durable_queue_enqueued() -> None:
+    """Wake all in-process ``durable_queue_worker`` loops immediately when work is enqueued."""
+    with _WAKEUP_LOCK:
+        listeners = list(_WAKEUP_LISTENERS)
+    for loop, wakeup in listeners:
+        if loop.is_closed():
+            continue
+        try:
+            loop.call_soon_threadsafe(wakeup.set)
+        except RuntimeError:
+            pass
+
+
+def _notify_after_session_commit(db: Session) -> None:
+    """Schedule a one-shot wakeup once a deferred-commit SQLAlchemy session commits."""
+    if db.info.get("_lg_durable_wakeup_hooked"):
+        return
+    db.info["_lg_durable_wakeup_hooked"] = True
+
+    def _on_after_commit(session: Session) -> None:
+        session.info.pop("_lg_durable_wakeup_hooked", None)
+        notify_durable_queue_enqueued()
+
+    def _on_after_rollback(session: Session) -> None:
+        session.info.pop("_lg_durable_wakeup_hooked", None)
+
+    sa_event.listen(db, "after_commit", _on_after_commit, once=True)
+    sa_event.listen(db, "after_rollback", _on_after_rollback, once=True)
 
 
 def utc_now() -> datetime:
@@ -92,6 +143,7 @@ class DurableQueue:
         self.db.add(job)
         if not commit:
             self.db.flush()
+            _notify_after_session_commit(self.db)
             return job
         try:
             self.db.commit()
@@ -109,6 +161,7 @@ class DurableQueue:
                 raise
             return existing
         self.db.refresh(job)
+        notify_durable_queue_enqueued()
         return job
 
     def claim_next(
@@ -529,11 +582,44 @@ def _execute_claimed_job(queue, job, settings, on_heartbeat):
             queue.fail(job, code, error_code=code, retryable=retryable)
 
 
-async def _wait_for_poll(stop: asyncio.Event, delay: float) -> None:
+async def _wait_for_poll(
+    stop: asyncio.Event,
+    delay: float,
+    wakeup: asyncio.Event | None = None,
+) -> bool:
+    """Wait up to ``delay`` seconds for ``stop`` or ``wakeup``; returns True if woken early."""
+    if stop.is_set():
+        return False
+    if wakeup is None:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+        except TimeoutError:
+            pass
+        return False
+    if wakeup.is_set():
+        wakeup.clear()
+        return True
+    stop_task = asyncio.create_task(stop.wait())
+    wake_task = asyncio.create_task(wakeup.wait())
     try:
-        await asyncio.wait_for(stop.wait(), timeout=delay)
-    except TimeoutError:
-        pass
+        done, pending = await asyncio.wait(
+            {stop_task, wake_task},
+            timeout=delay,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if wake_task in done and not stop.is_set():
+            wakeup.clear()
+            return True
+        return False
+    except asyncio.CancelledError:
+        stop_task.cancel()
+        wake_task.cancel()
+        await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+        raise
 
 
 def _backoff(failures: int, base: float) -> float:
@@ -552,55 +638,70 @@ def _prune_attempt_history() -> None:
 
 
 async def durable_queue_worker(stop: asyncio.Event, worker_id: str, *, goal_lane: bool | None = None) -> None:
-    """Poll one lane and tolerate transient database outages."""
+    """Poll one lane with idle exponential backoff (up to 2.0s) and immediate enqueue wakeup."""
     from app.services.task_reliability import worker_update
 
     settings = get_settings()
     lane = "goal" if goal_lane is True else "general"
+    base_poll = max(0.01, float(settings.durable_queue_poll_seconds))
+    max_idle_poll = max(base_poll, IDLE_POLL_MAX_SECONDS)
+    idle_delay = base_poll
     next_sticker_sweep = next_document_sweep = next_history_sweep = 0.0
     failures = 0
     fairness: dict[str, str | None] = {}
     filters = ({"kind": CHAT_GOAL_JOB_KIND} if goal_lane is True else
                {"exclude_kind": CHAT_GOAL_JOB_KIND} if goal_lane is False else {})
-    while not stop.is_set():
-        if goal_lane is not True and time.monotonic() >= next_sticker_sweep:
+    wakeup = asyncio.Event()
+    listener_token = _register_wakeup_listener(asyncio.get_running_loop(), wakeup)
+    try:
+        while not stop.is_set():
+            if goal_lane is not True and time.monotonic() >= next_sticker_sweep:
+                try:
+                    from app.services.stickers import reconcile_sticker_indexes
+                    await asyncio.to_thread(reconcile_sticker_indexes)
+                except Exception:
+                    logger.exception("Sticker index reconciliation failed")
+                next_sticker_sweep = time.monotonic() + 15
+            if goal_lane is not True and time.monotonic() >= next_document_sweep:
+                try:
+                    from app.services.document_learning import reconcile_document_dispatches
+                    await asyncio.to_thread(reconcile_document_dispatches)
+                except Exception:
+                    logger.exception("Document dispatch reconciliation failed")
+                next_document_sweep = time.monotonic() + 30
+            if goal_lane is not True and time.monotonic() >= next_history_sweep:
+                try:
+                    await asyncio.to_thread(_prune_attempt_history)
+                except Exception:
+                    logger.exception("Durable attempt history cleanup failed")
+                next_history_sweep = time.monotonic() + 3600
             try:
-                from app.services.stickers import reconcile_sticker_indexes
-                await asyncio.to_thread(reconcile_sticker_indexes)
-            except Exception:
-                logger.exception("Sticker index reconciliation failed")
-            next_sticker_sweep = time.monotonic() + 15
-        if goal_lane is not True and time.monotonic() >= next_document_sweep:
-            try:
-                from app.services.document_learning import reconcile_document_dispatches
-                await asyncio.to_thread(reconcile_document_dispatches)
-            except Exception:
-                logger.exception("Document dispatch reconciliation failed")
-            next_document_sweep = time.monotonic() + 30
-        if goal_lane is not True and time.monotonic() >= next_history_sweep:
-            try:
-                await asyncio.to_thread(_prune_attempt_history)
-            except Exception:
-                logger.exception("Durable attempt history cleanup failed")
-            next_history_sweep = time.monotonic() + 3600
-        try:
-            claimed = await asyncio.to_thread(
-                run_one_durable_job, worker_id, **filters, fairness=fairness,
-                on_poll=lambda: worker_update(lane, polled=True, status="running"),
-                on_heartbeat=lambda: worker_update(lane, status="running"),
-            )
-        except _database_faults as error:
-            failures += 1
-            worker_update(lane, status="database_error")
-            if failures == 1 or failures % 10 == 0:
-                logger.warning("Durable queue lane %s poll failed (%s)", lane, type(error).__name__)
-            await _wait_for_poll(stop, _backoff(failures, settings.durable_queue_poll_seconds))
-            continue
-        if failures:
-            logger.info("Durable queue lane %s recovered after %s failed polls", lane, failures)
-        failures = 0
-        if not claimed:
-            await _wait_for_poll(stop, settings.durable_queue_poll_seconds)
+                claimed = await asyncio.to_thread(
+                    run_one_durable_job, worker_id, **filters, fairness=fairness,
+                    on_poll=lambda: worker_update(lane, polled=True, status="running"),
+                    on_heartbeat=lambda: worker_update(lane, status="running"),
+                )
+            except _database_faults as error:
+                failures += 1
+                idle_delay = base_poll
+                worker_update(lane, status="database_error")
+                if failures == 1 or failures % 10 == 0:
+                    logger.warning("Durable queue lane %s poll failed (%s)", lane, type(error).__name__)
+                await _wait_for_poll(stop, _backoff(failures, base_poll))
+                continue
+            if failures:
+                logger.info("Durable queue lane %s recovered after %s failed polls", lane, failures)
+            failures = 0
+            if claimed:
+                idle_delay = base_poll
+            else:
+                woken = await _wait_for_poll(stop, idle_delay, wakeup=wakeup)
+                if woken:
+                    idle_delay = base_poll
+                else:
+                    idle_delay = min(max_idle_poll, idle_delay * 2.0)
+    finally:
+        _unregister_wakeup_listener(listener_token)
 
 
 async def supervise_durable_queue(stop: asyncio.Event, *, goal_lane: bool) -> None:

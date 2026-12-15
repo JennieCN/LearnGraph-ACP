@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import signal
+import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from glob import glob
 from pathlib import Path
@@ -15,6 +20,176 @@ ACP_TOKEN_HEADER = "X-LG-ACP-Token"
 ACP_MCP_SERVER_NAME = "learngraph"
 
 _FULL_REASONING_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORT_SUFFIXES: tuple[str, ...] = ("-xhigh", "-high", "-medium", "-low", "-max")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_EFFORT_LABEL_SUFFIX_RE = re.compile(
+    r"\s*\((?:low|medium|high|xhigh|max)\)\s*$",
+    re.IGNORECASE,
+)
+_MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._:/-]{2,})(?:\t+|\s{2,})(.+?)\s*$")
+
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE: dict[str, tuple[float, list["ACPModelSpec"]]] = {}
+_DISCOVERED_MODELS_BY_ID: dict[str, "ACPModelSpec"] = {}
+DEFAULT_MODELS_CACHE_TTL_SECONDS = 1800.0
+
+
+def build_sanitized_subprocess_env() -> dict[str, str]:
+    """Create a clean env for ``agy`` subprocesses with loopback proxy bypass and no codeg contamination."""
+    env: dict[str, str] = {}
+    has_codeg_mitm_cert = False
+    for key, value in os.environ.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        if "/tmp/codeg-acp-" in value or "codeg-acp" in key.lower():
+            if key in {
+                "SSL_CERT_FILE",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+                "NODE_EXTRA_CA_CERTS",
+                "AWS_CA_BUNDLE",
+                "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            }:
+                has_codeg_mitm_cert = True
+            continue
+        env[key] = value
+    if has_codeg_mitm_cert:
+        # When stripping Codeg's MITM CA cert, also drop its ephemeral loopback
+        # MITM proxy vars so subprocesses don't hit TLS unknown-authority errors.
+        for proxy_key in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            proxy_val = env.get(proxy_key, "")
+            if "127.0.0.1:" in proxy_val or "localhost:" in proxy_val:
+                env.pop(proxy_key, None)
+    no_proxy_hosts = ["127.0.0.1", "localhost"]
+    for key in ("NO_PROXY", "no_proxy"):
+        existing = [
+            item.strip()
+            for item in env.get(key, "").split(",")
+            if item.strip()
+        ]
+        for host in no_proxy_hosts:
+            if host not in existing:
+                existing.append(host)
+        env[key] = ",".join(existing)
+    return env
+
+
+def terminate_sync_process_group(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_seconds: float = 2.0,
+) -> None:
+    """Terminate a subprocess and its entire POSIX process group safely, closing all pipes."""
+    try:
+        pid = getattr(proc, "pid", None)
+        if os.name != "nt" and isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=max(0.1, grace_seconds))
+                except subprocess.TimeoutExpired:
+                    pass
+            # Escalate to SIGKILL if parent or any child in the process group survived.
+            pg_alive = proc.poll() is None
+            if not pg_alive:
+                try:
+                    os.killpg(pid, 0)
+                    pg_alive = True
+                except ProcessLookupError:
+                    pg_alive = False
+                except (PermissionError, OSError):
+                    pg_alive = False
+            if pg_alive:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+        elif proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=max(0.1, grace_seconds))
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+
+def run_isolated_subprocess(
+    cmd: list[str],
+    *,
+    timeout_seconds: float,
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    """Run a CLI command in an isolated process group with strict timeout & PG cleanup."""
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": str(cwd) if cwd is not None else None,
+        "env": env if env is not None else build_sanitized_subprocess_env(),
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=max(0.1, float(timeout_seconds)))
+        return int(proc.returncode or 0), stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        terminate_sync_process_group(proc)
+        raise
+    except Exception:
+        terminate_sync_process_group(proc)
+        raise
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,16 +319,190 @@ SUPPORTED_MODEL_IDS: tuple[str, ...] = tuple(spec.model_id for spec in SUPPORTED
 
 
 def acp_model_spec(model_id: str) -> ACPModelSpec | None:
-    """Look up an ACP model spec by exact ID or effort-suffixed alias."""
+    """Look up an ACP model spec by exact ID or effort-suffixed alias (static + discovered)."""
     normalized = (model_id or "").strip().casefold()
+    with _MODELS_CACHE_LOCK:
+        discovered = _DISCOVERED_MODELS_BY_ID.get(normalized)
+    if discovered is not None:
+        return discovered
     if normalized in SUPPORTED_MODELS_BY_ID:
         return SUPPORTED_MODELS_BY_ID[normalized]
-    for suffix in ("-xhigh", "-high", "-medium", "-low", "-max"):
+    for suffix in _EFFORT_SUFFIXES:
         if normalized.endswith(suffix):
             base = normalized[: -len(suffix)]
+            with _MODELS_CACHE_LOCK:
+                discovered_base = _DISCOVERED_MODELS_BY_ID.get(base)
+            if discovered_base is not None:
+                return discovered_base
             if base in SUPPORTED_MODELS_BY_ID:
                 return SUPPORTED_MODELS_BY_ID[base]
     return None
+
+
+def _strip_effort_suffix(raw_id: str) -> tuple[str, str | None]:
+    lowered = raw_id.strip().casefold()
+    for suffix in _EFFORT_SUFFIXES:
+        if lowered.endswith(suffix) and len(lowered) > len(suffix):
+            return lowered[: -len(suffix)], suffix.lstrip("-")
+    return lowered, None
+
+
+def parse_agy_models_output(raw: str) -> list[ACPModelSpec]:
+    """Parse ``agy models`` CLI output and merge with static ``SUPPORTED_MODELS`` metadata."""
+    if not raw or not raw.strip():
+        return []
+
+    grouped_order: list[str] = []
+    grouped_labels: dict[str, str] = {}
+    grouped_efforts: dict[str, set[str]] = {}
+
+    for raw_line in raw.splitlines():
+        cleaned = _ANSI_ESCAPE_RE.sub("", raw_line)
+        # Spinner frames use carriage returns before the actual model line.
+        if "\r" in cleaned:
+            cleaned = cleaned.split("\r")[-1]
+        line = cleaned.strip()
+        if not line or line.startswith(("Error:", "Fetching ", "Usage:")):
+            continue
+        match = _MODEL_LINE_RE.match(line)
+        if not match:
+            continue
+        raw_id = match.group(1).strip()
+        raw_label = match.group(2).strip()
+        if not raw_id or "-" not in raw_id:
+            continue
+        base_id, effort = _strip_effort_suffix(raw_id)
+        if base_id not in grouped_efforts:
+            grouped_order.append(base_id)
+            grouped_efforts[base_id] = set()
+        if effort:
+            grouped_efforts[base_id].add(effort)
+            cleaned_label = _EFFORT_LABEL_SUFFIX_RE.sub("", raw_label).strip() or raw_label
+        else:
+            cleaned_label = raw_label
+        if base_id not in grouped_labels or (effort and len(cleaned_label) < len(grouped_labels[base_id])):
+            grouped_labels[base_id] = cleaned_label
+
+    specs: list[ACPModelSpec] = []
+    for base_id in grouped_order:
+        observed = grouped_efforts[base_id]
+        ordered_efforts = tuple(
+            e for e in _EFFORT_ORDER if e in observed
+        )
+        static = SUPPORTED_MODELS_BY_ID.get(base_id)
+        if static is not None:
+            efforts = ordered_efforts if ordered_efforts else static.reasoning_efforts
+            default_mode = static.default_thinking_mode
+            if not efforts:
+                default_mode = "off"
+            elif default_mode != "off" and default_mode not in efforts:
+                default_mode = "medium" if "medium" in efforts else efforts[0]
+            specs.append(
+                ACPModelSpec(
+                    model_id=static.model_id,
+                    label=static.label or grouped_labels.get(base_id, base_id),
+                    reasoning_efforts=efforts,
+                    default_thinking_mode=default_mode,
+                    context_window=static.context_window,
+                    max_output_tokens=static.max_output_tokens,
+                    supports_vision=static.supports_vision,
+                    supports_agent_tools=static.supports_agent_tools,
+                    supports_structured_output=static.supports_structured_output,
+                )
+            )
+        else:
+            default_mode = (
+                "medium"
+                if "medium" in ordered_efforts
+                else (ordered_efforts[0] if ordered_efforts else "off")
+            )
+            specs.append(
+                ACPModelSpec(
+                    model_id=base_id,
+                    label=grouped_labels.get(base_id, base_id),
+                    reasoning_efforts=ordered_efforts,
+                    default_thinking_mode=default_mode,
+                    context_window=1_048_576,
+                    max_output_tokens=65_536,
+                    supports_vision=True,
+                    supports_agent_tools=True,
+                    supports_structured_output=True,
+                )
+            )
+    return specs
+
+
+def clear_discovered_acp_models_cache() -> None:
+    """Clear the cached dynamic ``agy models`` results (useful for tests)."""
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE.clear()
+        _DISCOVERED_MODELS_BY_ID.clear()
+
+
+def discover_acp_models(
+    binary_override: str | None = None,
+    *,
+    force_refresh: bool = False,
+    cache_ttl_seconds: float | None = None,
+    timeout_seconds: float = 15.0,
+) -> list[ACPModelSpec]:
+    """Discover available ACP models via ``agy models`` with TTL cache and static fallback."""
+    binary = detect_acp_binary(binary_override)
+    if not binary:
+        return list(SUPPORTED_MODELS)
+
+    if cache_ttl_seconds is None:
+        raw_ttl = os.environ.get("LEARNGRAPH_ACP_MODELS_CACHE_TTL_SECONDS", "").strip()
+        try:
+            ttl = float(raw_ttl) if raw_ttl else DEFAULT_MODELS_CACHE_TTL_SECONDS
+        except ValueError:
+            ttl = DEFAULT_MODELS_CACHE_TTL_SECONDS
+    else:
+        ttl = max(0.0, float(cache_ttl_seconds))
+
+    now = time.monotonic()
+    if not force_refresh and ttl > 0:
+        with _MODELS_CACHE_LOCK:
+            cached = _MODELS_CACHE.get(binary)
+            if cached is not None and (now - cached[0]) < ttl:
+                return list(cached[1])
+
+    try:
+        rc, stdout, _stderr = run_isolated_subprocess(
+            [binary, "models"],
+            timeout_seconds=timeout_seconds,
+        )
+        if rc == 0:
+            parsed = parse_agy_models_output(stdout)
+            if parsed:
+                with _MODELS_CACHE_LOCK:
+                    _MODELS_CACHE[binary] = (time.monotonic(), list(parsed))
+                    for spec in parsed:
+                        _DISCOVERED_MODELS_BY_ID[spec.model_id.casefold()] = spec
+                return parsed
+    except Exception:
+        pass
+
+    return list(SUPPORTED_MODELS)
+
+
+def discover_acp_model_ids(
+    binary_override: str | None = None,
+    *,
+    force_refresh: bool = False,
+    cache_ttl_seconds: float | None = None,
+    timeout_seconds: float = 15.0,
+) -> list[str]:
+    """Return discovered ACP model IDs (falling back smoothly to static ``SUPPORTED_MODEL_IDS``)."""
+    return [
+        spec.model_id
+        for spec in discover_acp_models(
+            binary_override=binary_override,
+            force_refresh=force_refresh,
+            cache_ttl_seconds=cache_ttl_seconds,
+            timeout_seconds=timeout_seconds,
+        )
+    ]
 
 
 def acp_model_capability_snapshot(model_id: str) -> dict[str, Any]:
@@ -196,7 +545,7 @@ def detect_acp_binary(explicit: str | None = None) -> str | None:
             return found
 
     fixed_candidates = (
-        "/Users/cityu/.local/bin/agy",
+        str(Path.home() / ".local" / "bin" / "agy"),
         shutil.which("agy"),
     )
     for candidate in fixed_candidates:
@@ -233,9 +582,10 @@ class ACPSettings:
     default_model: str = ACP_DEFAULT_MODEL
     include_default_customizations: bool = False
     subprocess_buffer_limit: int = 16 * 1024 * 1024
-    idle_ttl_seconds: int = 1800
+    idle_ttl_seconds: int = 600
     idle_reaper_interval_seconds: float = 60.0
-    max_sessions: int = 8
+    max_sessions: int = 4
+    bg_concurrency: int = 2
 
     @classmethod
     def from_env(cls, *, binary_override: str | None = None) -> ACPSettings:
@@ -250,7 +600,7 @@ class ACPSettings:
                 os.environ.get("LEARNGRAPH_ACP_BUFFER_LIMIT", str(16 * 1024 * 1024))
             ),
             idle_ttl_seconds=int(
-                os.environ.get("LEARNGRAPH_ACP_IDLE_TTL_SECONDS", "1800")
+                os.environ.get("LEARNGRAPH_ACP_IDLE_TTL_SECONDS", "600")
             ),
             idle_reaper_interval_seconds=max(
                 0.05,
@@ -259,7 +609,11 @@ class ACPSettings:
                 ),
             ),
             max_sessions=int(
-                os.environ.get("LEARNGRAPH_ACP_MAX_SESSIONS", "8")
+                os.environ.get("LEARNGRAPH_ACP_MAX_SESSIONS", "4")
+            ),
+            bg_concurrency=max(
+                1,
+                int(os.environ.get("LEARNGRAPH_ACP_BG_CONCURRENCY", "2")),
             ),
         )
 

@@ -363,7 +363,20 @@ extract_port_from_url() {
   echo "$url" | sed -E 's#^http://127\.0\.0\.1:([0-9]+)/.*#\1#'
 }
 
+rotate_log_if_needed() {
+  local max_bytes=5242880
+  if [[ -f "$LOG_FILE" ]]; then
+    local size
+    size="$(stat -f%z "$LOG_FILE" 2>/dev/null || wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+    size="${size//[[:space:]]/}"
+    if [[ "$size" =~ ^[0-9]+$ ]] && (( size > max_bytes )); then
+      mv -f "$LOG_FILE" "${LOG_FILE}.1"
+    fi
+  fi
+}
+
 start_background() {
+  rotate_log_if_needed
   local clean_path
   clean_path="$(build_clean_path)"
   rm -f "$FIFO_FILE" "$STDOUT_FILE" "$PID_FILE" "$PORT_FILE" "$STATE_FILE"
@@ -479,6 +492,7 @@ PY
 }
 
 start_foreground() {
+  rotate_log_if_needed
   local clean_path
   clean_path="$(build_clean_path)"
   rm -f "$FIFO_FILE" "$STDOUT_FILE" "$PID_FILE" "$PORT_FILE" "$STATE_FILE"

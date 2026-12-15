@@ -345,6 +345,7 @@ def get_provider_balance(
     db: DB,
     context: CurrentWorkspace,
     settings: AppSettings,
+    refresh: bool = False,
 ) -> ProviderBalanceView:
     if "workspace.manage" not in context.permissions:
         raise AppError(
@@ -353,7 +354,7 @@ def get_provider_balance(
             "Permission 'workspace.manage' is required to query an account balance",
         )
     return ProviderBalanceView.model_validate(
-        service(db, context, settings).balance(provider_id)
+        service(db, context, settings).balance(provider_id, force_refresh=refresh)
     )
 
 

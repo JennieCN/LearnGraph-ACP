@@ -80,7 +80,7 @@ import {
   updateProviderModelStates,
   updateProvider,
 } from "@/api";
-import { ApiError } from "@/api";
+import { ApiError, apiClient } from "@/api";
 import {
   ErrorState,
   LoadingState,
@@ -475,7 +475,18 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
     onError: (error) => toast.error(error.message),
   });
   const balance = useMutation({
-    mutationFn: getProviderBalance,
+    mutationFn: ({
+      providerId,
+      forceRefresh = false,
+    }: {
+      providerId: string;
+      forceRefresh?: boolean;
+    }) =>
+      forceRefresh
+        ? apiClient.get<ProviderBalance>(
+            `/providers/${encodeURIComponent(providerId)}/balance?refresh=true`,
+          )
+        : getProviderBalance(providerId),
     onError: (error) => toast.error(error.message),
   });
   const customBalance = useMutation({
@@ -1075,8 +1086,11 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
                   providerSpec?.supports_model_discovery === true;
                 const supportsProbe = providerSpec?.supports_probe === true;
                 // Balance covers DeepSeek plus every origin with a verified
-                // key-based balance endpoint and one-api style relay stations.
-                const supportsBalance = providerSupportsBalance(provider);
+                // key-based balance endpoint, one-api style relay stations, and
+                // subscription quota providers (Codex / Antigravity ACP).
+                const supportsBalance =
+                  providerSupportsBalance(provider) ||
+                  provider.provider_type === "antigravity_acp";
                 const customBalanceEnabled =
                   providerBalanceQueryConfig(provider)?.enabled ?? false;
                 const customBalanceLast = customBalanceEnabled
@@ -1633,7 +1647,7 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
                               }
                               balance.reset();
                               setBalanceTarget(provider);
-                              balance.mutate(provider.id);
+                              balance.mutate({ providerId: provider.id });
                             }}
                             size="xs"
                             title={
@@ -1647,7 +1661,8 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
                           >
                             <WalletCards className="size-3" />
                             {!customBalanceEnabled &&
-                            provider.provider_type === "codex_chatgpt"
+                            (provider.provider_type === "codex_chatgpt" ||
+                              provider.provider_type === "antigravity_acp")
                               ? translateUi("查询用量", "Query usage")
                               : translateUi("查询余额", "Query balance")}
                           </Button>
@@ -2053,7 +2068,10 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
         onRetry={() => {
           if (!balanceTarget) return;
           balance.reset();
-          balance.mutate(balanceTarget.id);
+          balance.mutate({
+            providerId: balanceTarget.id,
+            forceRefresh: balanceTarget.provider_type === "antigravity_acp",
+          });
         }}
         result={balance.data}
         target={balanceTarget}
@@ -2336,6 +2354,10 @@ function ProviderBalanceDialog({
   useUiLocale();
   const visibleResult = result?.provider_id === target?.id ? result : undefined;
   const loading = isPending || (!error && !visibleResult);
+  const isQuotaProvider =
+    target?.provider_type === "codex_chatgpt" ||
+    target?.provider_type === "antigravity_acp" ||
+    Boolean(visibleResult?.usage_windows?.length);
 
   return (
     <Dialog onOpenChange={(open) => !open && onClose()} open={Boolean(target)}>
@@ -2343,18 +2365,30 @@ function ProviderBalanceDialog({
         <DialogHeader>
           <DialogTitle>
             {visibleResult?.vendor_label
-              ? `${visibleResult.vendor_label} 账户余额`
-              : translateUi("账户余额", "Account balance")}
+              ? isQuotaProvider
+                ? `${visibleResult.vendor_label} 订阅配额`
+                : `${visibleResult.vendor_label} 账户余额`
+              : isQuotaProvider
+                ? translateUi("订阅配额", "Subscription quota")
+                : translateUi("账户余额", "Account balance")}
           </DialogTitle>
           <DialogDescription>
             {target?.display_name ?? "Provider"}
-            {translateUi("。余额仅在你主动查询时从已配置的账户读取。", ". Balance is read from the configured account only when you request it.")}
+            {isQuotaProvider
+              ? translateUi("。配额仅在你主动查询或手动刷新时按需读取。", ". Quota is read on demand when you check or refresh it.")
+              : translateUi("。余额仅在你主动查询时从已配置的账户读取。", ". Balance is read from the configured account only when you request it.")}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-1">
           {loading ? (
             <div className="py-3">
-              <LoadingState label={translateUi("正在读取账户余额…", "Loading account balance…")} />
+              <LoadingState
+                label={
+                  isQuotaProvider
+                    ? translateUi("正在读取订阅配额…", "Loading subscription quota…")
+                    : translateUi("正在读取账户余额…", "Loading account balance…")
+                }
+              />
             </div>
           ) : error ? (
             <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-4" role="alert">
@@ -2367,7 +2401,15 @@ function ProviderBalanceDialog({
             <>
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/20 px-4 py-3">
                 <StatePill
-                  label={visibleResult.is_available ? translateUi("账户余额可用", "Balance available") : translateUi("账户余额不足", "Insufficient balance")}
+                  label={
+                    isQuotaProvider
+                      ? visibleResult.is_available
+                        ? translateUi("订阅配额可用", "Quota available")
+                        : translateUi("配额已耗尽", "Quota exhausted")
+                      : visibleResult.is_available
+                        ? translateUi("账户余额可用", "Balance available")
+                        : translateUi("账户余额不足", "Insufficient balance")
+                  }
                   status={visibleResult.is_available ? "healthy" : "failed"}
                 />
                 <p className="text-xs text-muted-foreground">
@@ -2478,7 +2520,11 @@ function ProviderBalanceDialog({
           {!loading ? (
             <Button onClick={onRetry} type="button">
               <RefreshCcw className="size-4" />
-              {error ? translateUi("重试查询", "Retry query") : translateUi("刷新余额", "Refresh balance")}
+              {error
+                ? translateUi("重试查询", "Retry query")
+                : isQuotaProvider
+                  ? translateUi("刷新配额", "Refresh quota")
+                  : translateUi("刷新余额", "Refresh balance")}
             </Button>
           ) : null}
         </DialogFooter>

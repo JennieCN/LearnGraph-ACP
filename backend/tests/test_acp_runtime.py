@@ -1467,3 +1467,610 @@ def test_acp_brand_id_and_balance_probe_skip(isolated_env: dict[str, Any]) -> No
         direct = svc.balance(created.id)
         assert direct["vendor"] == "antigravity_acp"
 
+
+# --------------------------------------------------------------------------- #
+# 8. Resident Lightweight ACP Worker, Semaphore(2), >1.2MB ARG_MAX, Usage & Timeouts
+# --------------------------------------------------------------------------- #
+
+
+def _make_fake_acp_stdio_server(tmp_path: Path, event_log: Path) -> str:
+    """Create a real Python ACP JSON-RPC stdio server executable for end-to-end pool tests."""
+    import sys
+
+    script = tmp_path / "fake_agy_acp.py"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys, time\n"
+        f"LOG_PATH = {str(event_log)!r}\n"
+        "def log(entry):\n"
+        "    entry['pid'] = os.getpid()\n"
+        "    entry['ts'] = time.monotonic()\n"
+        "    with open(LOG_PATH, 'a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps(entry) + '\\n')\n"
+        "def send(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "if len(sys.argv) < 2 or sys.argv[1] != 'acp':\n"
+        "    if len(sys.argv) >= 2 and sys.argv[1] == '-p':\n"
+        "        if 'CLI_TIMEOUT' in ' '.join(sys.argv):\n"
+        "            time.sleep(5)\n"
+        "        sys.stdout.write('{\"result\": \"{\\\\\"ok\\\\\": true}\"}\\n')\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(2)\n"
+        "log({'event': 'spawn', 'argv': sys.argv[1:]})\n"
+        "session_counter = 0\n"
+        "session_config = {}\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    req_id = msg.get('id')\n"
+        "    method = msg.get('method')\n"
+        "    params = msg.get('params') or {}\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc': '2.0', 'id': req_id, 'result': {\n"
+        "            'protocolVersion': params.get('protocolVersion', 1),\n"
+        "            'agentCapabilities': {},\n"
+        "            'agentInfo': {'name': 'fake-agy', 'version': '1.0'},\n"
+        "        }})\n"
+        "    elif method == 'session/new':\n"
+        "        session_counter += 1\n"
+        "        sid = f'acp-sess-{os.getpid()}-{session_counter}'\n"
+        "        session_config[sid] = {'model': 'gemini-4-neon', 'thought_level': 'high'}\n"
+        "        log({'event': 'new_session', 'session_id': sid, 'mcp_servers': params.get('mcpServers', [])})\n"
+        "        send({'jsonrpc': '2.0', 'id': req_id, 'result': {\n"
+        "            'sessionId': sid,\n"
+        "            'configOptions': [\n"
+        "                {'id': 'model', 'name': 'Model', 'type': 'select', 'currentValue': 'gemini-4-neon',\n"
+        "                 'options': [{'value': 'gemini-4-neon', 'name': 'Gemini 4 Neon'}, {'value': 'gemini-4-carbon', 'name': 'Gemini 4 Carbon'}]},\n"
+        "                {'id': 'thought_level', 'name': 'Thought Level', 'type': 'select', 'currentValue': 'high',\n"
+        "                 'options': [{'value': 'low', 'name': 'Low'}, {'value': 'medium', 'name': 'Medium'}, {'value': 'high', 'name': 'High'}]},\n"
+        "            ],\n"
+        "        }})\n"
+        "    elif method == 'session/set_config_option':\n"
+        "        sid = params.get('sessionId')\n"
+        "        cid = params.get('configId')\n"
+        "        val = params.get('value')\n"
+        "        session_config.setdefault(sid, {})[cid] = val\n"
+        "        log({'event': 'set_config', 'session_id': sid, 'config_id': cid, 'value': val})\n"
+        "        cur = session_config[sid]\n"
+        "        send({'jsonrpc': '2.0', 'id': req_id, 'result': {\n"
+        "            'configOptions': [\n"
+        "                {'id': 'model', 'name': 'Model', 'type': 'select', 'currentValue': cur.get('model', 'gemini-4-neon'),\n"
+        "                 'options': [{'value': 'gemini-4-neon', 'name': 'Gemini 4 Neon'}, {'value': 'gemini-4-carbon', 'name': 'Gemini 4 Carbon'}]},\n"
+        "                {'id': 'thought_level', 'name': 'Thought Level', 'type': 'select', 'currentValue': cur.get('thought_level', 'high'),\n"
+        "                 'options': [{'value': 'low', 'name': 'Low'}, {'value': 'medium', 'name': 'Medium'}, {'value': 'high', 'name': 'High'}]},\n"
+        "            ],\n"
+        "        }})\n"
+        "    elif method == 'session/prompt':\n"
+        "        sid = params.get('sessionId')\n"
+        "        blocks = params.get('prompt') or []\n"
+        "        text = ''.join(b.get('text', '') for b in blocks if isinstance(b, dict))\n"
+        "        log({'event': 'prompt_start', 'session_id': sid, 'bytes': len(text.encode('utf-8'))})\n"
+        "        if 'SLEEP:' in text:\n"
+        "            sec = float(text.split('SLEEP:', 1)[1].split()[0])\n"
+        "            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "            log({'event': 'child_spawned', 'child_pid': child.pid})\n"
+        "            time.sleep(sec)\n"
+        "        if 'SLOW:' in text:\n"
+        "            sec = float(text.split('SLOW:', 1)[1].split()[0])\n"
+        "            time.sleep(sec)\n"
+        "        if 'USAGE_UPDATE_ONLY' in text:\n"
+        "            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "                'sessionId': sid,\n"
+        "                'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'usage-only-reply'}},\n"
+        "            }})\n"
+        "            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "                'sessionId': sid,\n"
+        "                'update': {'sessionUpdate': 'usage_update', 'used': 321, 'size': 1048576},\n"
+        "            }})\n"
+        "            send({'jsonrpc': '2.0', 'id': req_id, 'result': {'stopReason': 'end_turn'}})\n"
+        "        elif 'Return ONLY a single valid JSON object' in text:\n"
+        "            reply = json.dumps({'ok': True, 'received_bytes': len(text.encode('utf-8')), 'worker_pid': os.getpid()})\n"
+        "            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "                'sessionId': sid,\n"
+        "                'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply}},\n"
+        "            }})\n"
+        "            send({'jsonrpc': '2.0', 'id': req_id, 'result': {\n"
+        "                'stopReason': 'end_turn',\n"
+        "                'usage': {'inputTokens': 410, 'outputTokens': 35, 'thoughtTokens': 12, 'cachedReadTokens': 100, 'totalTokens': 457},\n"
+        "            }})\n"
+        "        else:\n"
+        "            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {\n"
+        "                'sessionId': sid,\n"
+        "                'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f'echo-bytes={len(text.encode(\"utf-8\"))} pid={os.getpid()}'}},\n"
+        "            }})\n"
+        "            send({'jsonrpc': '2.0', 'id': req_id, 'result': {\n"
+        "                'stopReason': 'end_turn',\n"
+        "                'usage': {'inputTokens': 88, 'outputTokens': 24, 'totalTokens': 112},\n"
+        "            }})\n"
+        "        log({'event': 'prompt_end', 'session_id': sid})\n"
+        "    elif method == 'session/close':\n"
+        "        sid = params.get('sessionId')\n"
+        "        log({'event': 'close_session', 'session_id': sid})\n"
+        "        send({'jsonrpc': '2.0', 'id': req_id, 'result': {}})\n"
+        "    elif method == 'session/cancel':\n"
+        "        log({'event': 'cancel', 'session_id': params.get('sessionId')})\n"
+        "        if req_id is not None:\n"
+        "            send({'jsonrpc': '2.0', 'id': req_id, 'result': {}})\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(script)
+
+
+def test_resident_background_worker_reuse_semaphore_arg_max_usage_and_timeout(
+    tmp_path: Path,
+) -> None:
+    """P0: Resident tool-free worker reuse, Semaphore(2), >1.2MB prompt, usage, timeout & killpg."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    from app.acp.client import ACPSessionPool
+    from app.providers.ports.model import ProviderChatMessage
+    from app.providers.remote.openai import ProviderTimeoutError
+
+    # 1. deny_all_tools=True unconditionally rejects even LearnGraph lg_* calls.
+    strict_worker_client = LearnGraphACPClient(deny_all_tools=True)
+    perm_resp = asyncio.run(
+        strict_worker_client.request_permission(
+            options=[
+                PermissionOption(option_id="allow", name="Allow", kind="allow_once"),
+                PermissionOption(option_id="deny", name="Deny", kind="reject_once"),
+            ],
+            session_id="bg-worker-test",
+            tool_call=ToolCallUpdate(
+                tool_call_id="tc-bg-1",
+                name="call_mcp_tool",
+                raw_input={"ServerName": "learngraph", "ToolName": "lg_graph_read"},
+            ),
+        )
+    )
+    assert getattr(perm_resp.outcome, "option_id", None) == "deny"
+
+    event_log = tmp_path / "acp_worker_events.jsonl"
+    fake_server = _make_fake_acp_stdio_server(tmp_path, event_log)
+    settings = ACPSettings(
+        binary_path=fake_server,
+        max_sessions=4,
+        idle_ttl_seconds=600,
+        bg_concurrency=2,
+    )
+    pool = ACPSessionPool(settings, TurnContextRegistry(), mcp_url_provider=lambda: "")
+    pool.start()
+    try:
+        provider = ACPModelProvider(
+            provider_id="prov-acp-worker",
+            model_id="gemini-4-neon",
+            acp_settings=settings,
+            acp_pool=pool,
+            binary_path=fake_server,
+            timeout_seconds=10.0,
+        )
+
+        # 2. Sequential generate_json + stream_answer + plain-text stream_chat reuse the same worker PID.
+        res1 = provider.generate_json("hello", "demo", {"type": "object"})
+        assert res1["ok"] is True
+        pid1 = res1["worker_pid"]
+        assert provider.last_usage["input_tokens"] == 410
+        assert provider.last_usage["output_tokens"] == 35
+        assert provider.last_usage["reasoning_tokens"] == 12
+        assert provider.last_usage["cached_input_tokens"] == 100
+
+        text_out = "".join(provider.stream_answer("recommend follow-up questions"))
+        assert f"pid={pid1}" in text_out
+        assert provider.last_usage["input_tokens"] == 88
+        assert provider.last_usage["output_tokens"] == 24
+
+        chat_events = list(
+            provider.stream_chat([ProviderChatMessage(role="user", content="USAGE_UPDATE_ONLY")])
+        )
+        assert any(ev.type == "text_delta" and "usage-only-reply" in (ev.content or "") for ev in chat_events)
+        assert provider.last_usage.get("total_tokens") == 321 or provider.last_usage.get("input_tokens") == 321
+
+        # 3. > 1.2 MB prompt succeeds via ACP JSON-RPC with ZERO ARG_MAX crash!
+        huge_prompt = "X" * 1_250_000
+        huge_json = provider.generate_json(huge_prompt, "huge_schema", {"type": "object"})
+        assert huge_json["ok"] is True
+        assert huge_json["received_bytes"] > 1_250_000
+        assert huge_json["worker_pid"] == pid1
+
+        huge_stream = "".join(provider.stream_answer(huge_prompt))
+        assert "echo-bytes=1250000" in huge_stream
+        assert f"pid={pid1}" in huge_stream
+
+        # 4. Concurrency limit Semaphore(2): 4 parallel slow requests never exceed 2 concurrent workers.
+        def _slow_call(idx: int) -> str:
+            p = ACPModelProvider(
+                provider_id=f"prov-conc-{idx}",
+                model_id="gemini-4-neon",
+                acp_settings=settings,
+                acp_pool=pool,
+                binary_path=fake_server,
+                timeout_seconds=10.0,
+            )
+            return "".join(p.stream_answer(f"SLOW:0.25 task-{idx}"))
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            outs = list(executor.map(_slow_call, range(4)))
+        assert len(outs) == 4
+
+        events = [
+            json.loads(line)
+            for line in event_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        spawn_events = [e for e in events if e["event"] == "spawn"]
+        assert 1 <= len(spawn_events) <= 2
+        for sp in spawn_events:
+            assert "--include-default-customizations=false" in sp["argv"]
+        new_sessions = [e for e in events if e["event"] == "new_session"]
+        closed_sessions = [e for e in events if e["event"] == "close_session"]
+        assert len(new_sessions) >= 9
+        assert len(closed_sessions) == len(new_sessions)
+        assert all(e["mcp_servers"] == [] for e in new_sessions)
+        # thought_level on Neon switched down to "low" when thinking_mode="off"
+        thought_sets = [
+            e for e in events if e["event"] == "set_config" and e["config_id"] == "thought_level"
+        ]
+        assert any(e["value"] == "low" for e in thought_sets)
+
+        # Verify max concurrent in-flight prompts <= 2.
+        in_flight = 0
+        max_in_flight = 0
+        for e in events:
+            if e["event"] == "prompt_start":
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            elif e["event"] == "prompt_end":
+                in_flight -= 1
+        assert max_in_flight <= 2
+
+        # 5. Timeout raises ProviderTimeoutError and kills entire process group (including child PID).
+        short_provider = ACPModelProvider(
+            provider_id="prov-timeout",
+            model_id="gemini-4-neon",
+            acp_settings=settings,
+            acp_pool=pool,
+            binary_path=fake_server,
+            timeout_seconds=0.45,
+        )
+        with pytest.raises(ProviderTimeoutError):
+            short_provider.generate_json("SLEEP:10", "timeout_schema", {"type": "object"})
+
+        # Give OS a brief moment to reap the killed process group and verify child is gone.
+        events_after = [
+            json.loads(line)
+            for line in event_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        child_events = [e for e in events_after if e["event"] == "child_spawned"]
+        assert child_events, "Expected timeout test server to spawn a child in its process group"
+        child_pid = int(child_events[-1]["child_pid"])
+        deadline = time.monotonic() + 2.0
+        child_alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                child_alive = False
+                break
+            except PermissionError:
+                break
+            time.sleep(0.05)
+        assert child_alive is False, f"Child process {child_pid} leaked after timeout killpg"
+
+        # 6. CLI fallback timeout converts subprocess.TimeoutExpired into ProviderTimeoutError.
+        cli_only_provider = ACPModelProvider(
+            provider_id="prov-cli-timeout",
+            model_id="gemini-4-neon",
+            acp_settings=settings,
+            binary_path=fake_server,
+            timeout_seconds=0.3,
+        )
+        with pytest.raises(ProviderTimeoutError):
+            cli_only_provider._generate_json_cli_fallback(
+                "CLI_TIMEOUT", "timeout", {"type": "object"}
+            )
+    finally:
+        asyncio.run(pool.close_all())
+
+
+# --------------------------------------------------------------------------- #
+# 9. Native agy usage --json Quota Parsing, 1h Cache & Degradation
+# --------------------------------------------------------------------------- #
+
+
+def test_agy_usage_json_parsing_caching_and_degradation(
+    isolated_env: dict[str, Any],
+) -> None:
+    """P0: Parse agy usage --json into native usage_windows with >=3600s cache and safe fallback."""
+    from app.acp.usage import (
+        DEFAULT_USAGE_CACHE_TTL_SECONDS,
+        clear_acp_usage_cache,
+        get_acp_usage_report,
+        parse_agy_usage_json,
+    )
+    from app.domain.schemas.management import ProviderBalanceView
+    from app.services.provider_balance_lifecycle import (
+        run_balance,
+        status_for,
+        statuses_for,
+    )
+
+    assert DEFAULT_USAGE_CACHE_TTL_SECONDS >= 3600.0
+    clear_acp_usage_cache()
+
+    sample_json = json.dumps(
+        {
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.685,
+                                    "reset_time": "2026-12-19T22:17:02Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.964,
+                                    "reset_time": "2026-12-16T01:27:12Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.93,
+                                    "reset_time": "2026-12-17T13:45:18Z",
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                },
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+    )
+
+    parsed = parse_agy_usage_json(sample_json, provider_id="prov-acp-1")
+    validated = ProviderBalanceView.model_validate(parsed)
+    assert validated.vendor == "antigravity_acp"
+    assert validated.is_available is True
+    assert validated.usage_windows is not None and len(validated.usage_windows) == 4
+    labels = [w.label for w in validated.usage_windows]
+    assert labels == [
+        "Gemini · 5 小时限额",
+        "Gemini · 每周限额",
+        "Claude · 5 小时限额",
+        "Claude · 每周限额",
+    ]
+    assert validated.usage_windows[0].used_percent == pytest.approx(3.6, abs=0.1)
+    assert validated.usage_windows[0].window_minutes == 300
+    assert validated.usage_windows[1].used_percent == pytest.approx(31.5, abs=0.1)
+    assert validated.usage_windows[1].window_minutes == 10080
+    assert validated.usage_windows[2].used_percent == 0.0
+    assert validated.usage_windows[2].resets_at is None
+    assert validated.usage_windows[3].used_percent == pytest.approx(7.0, abs=0.1)
+
+    # Create a fake agy script that counts invocations and supports toggling failures.
+    tmp_path = isolated_env["tmp_path"]
+    count_file = tmp_path / "usage_count.txt"
+    fail_flag = tmp_path / "usage_fail.flag"
+    fake_agy = tmp_path / "fake_agy_usage.sh"
+    fake_agy.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then\n'
+        f'  echo 1 >> "{count_file}"\n'
+        f'  if [ -f "{fail_flag}" ]; then\n'
+        '    echo "quota upstream error" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        f"  cat <<'EOF'\n{sample_json}\nEOF\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = "--version" ]; then echo "1.6.0-test"; exit 0; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    SessionFactory = isolated_env["session_factory"]
+    settings = isolated_env["settings"]
+    ws_id = isolated_env["workspace_id"]
+    user_id = isolated_env["user_id"]
+
+    with SessionFactory() as db:
+        svc = ProviderService(db, ws_id, user_id, settings)
+        created = svc.create(
+            ProviderCreateRequest(
+                display_name="ACP Quota Test",
+                provider_type=ACP_PROVIDER_TYPE,
+                capabilities={"binary_path": str(fake_agy)},
+            ),
+            auto_probe=False,
+        )
+
+        # Passive status_for / statuses_for and automatic worker ticks MUST NOT cold-start agy!
+        st_cold = status_for(svc, created.id)
+        assert st_cold["state"] == "ready"
+        assert statuses_for(svc, [created])[0]["state"] == "ready"
+        assert run_balance(svc, created.id, automatic=True) is None
+        assert not count_file.exists()
+
+        # First manual balance read fetches once and caches for 3600s.
+        first = svc.balance(created.id)
+        assert len(first["usage_windows"]) == 4
+        assert len(count_file.read_text().splitlines()) == 1
+
+        # Second read hits 1-hour cache (0 extra subprocess spawns).
+        second = svc.balance(created.id)
+        assert len(second["usage_windows"]) == 4
+        assert len(count_file.read_text().splitlines()) == 1
+
+        # Passive status_for now reflects cached usage_windows without spawning.
+        st_warm = status_for(svc, created.id)
+        assert len(st_warm["last_result"]["usage_windows"]) == 4
+        assert len(count_file.read_text().splitlines()) == 1
+
+        # Explicit force_refresh invokes agy usage --json once more.
+        refreshed = svc.balance(created.id, force_refresh=True)
+        assert len(refreshed["usage_windows"]) == 4
+        assert len(count_file.read_text().splitlines()) == 2
+
+        # On upstream failure, degrades gracefully to stale cached windows + warning notice.
+        fail_flag.write_text("1")
+        degraded = svc.balance(created.id, force_refresh=True)
+        assert len(degraded["usage_windows"]) == 4
+        assert "缓存" in degraded["notice"]
+
+        # On cold failure (no cache), degrades cleanly without crashing.
+        clear_acp_usage_cache()
+        cold_fail = get_acp_usage_report(binary_override=str(fake_agy), provider_id=created.id)
+        assert cold_fail["vendor"] == "antigravity_acp"
+        assert cold_fail["usage_windows"] == []
+        assert "暂不可用" in cold_fail["notice"]
+
+
+# --------------------------------------------------------------------------- #
+# 10. Dynamic agy models Discovery, Metadata Merge & Tightened Defaults
+# --------------------------------------------------------------------------- #
+
+
+def test_agy_models_dynamic_discovery_merge_and_fallback(tmp_path: Path) -> None:
+    """P1: Discover gemini-pro-orchestrator-argon via agy models, merge metadata, and fallback cleanly."""
+    from app.acp.config import (
+        SUPPORTED_MODEL_IDS,
+        acp_model_capability_snapshot,
+        clear_discovered_acp_models_cache,
+        discover_acp_model_ids,
+        discover_acp_models,
+        parse_agy_models_output,
+    )
+
+    clear_discovered_acp_models_cache()
+
+    # Verify both TTY (spinner + 2+ spaces) and piped (\t) outputs parse cleanly.
+    tty_sample = (
+        "\r⠋ Fetching available models...\r"
+        "gemini-4-neon-high             Gemini 4 Neon (High)\n"
+        "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\n"
+        "gemini-4-neon-medium           Gemini 4 Neon (Medium)\n"
+        "gemini-4-neon-low              Gemini 4 Neon (Low)\n"
+        "gemini-pro-orchestrator-argon  Orchestrator (Argon)\n"
+        "claude-opus-5-5-low            Claude Opus 5.5 (Low)\n"
+        "claude-opus-5-5-medium         Claude Opus 5.5 (Medium)\n"
+        "claude-opus-5-5-high           Claude Opus 5.5 (High)\n"
+    )
+    parsed_tty = parse_agy_models_output(tty_sample)
+    by_id = {m.model_id: m for m in parsed_tty}
+    assert "gemini-pro-orchestrator-argon" in by_id
+    argon = by_id["gemini-pro-orchestrator-argon"]
+    assert argon.label == "Orchestrator (Argon)"
+    assert argon.reasoning_efforts == ()
+    assert argon.default_thinking_mode == "off"
+    assert argon.context_window == 1_048_576
+    assert by_id["gemini-4-neon"].reasoning_efforts == ("low", "medium", "high", "xhigh")
+    assert by_id["claude-opus-5-5"].reasoning_efforts == ("low", "medium", "high")
+
+    # End-to-end subprocess discovery with piped tab-delimited output + cache + fallback.
+    count_file = tmp_path / "models_count.txt"
+    fail_flag = tmp_path / "models_fail.flag"
+    fake_agy = tmp_path / "fake_agy_models.sh"
+    fake_agy.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "models" ]; then\n'
+        f'  echo 1 >> "{count_file}"\n'
+        f'  if [ -f "{fail_flag}" ]; then exit 1; fi\n'
+        '  printf "gemini-4-neon-high\\tGemini 4 Neon (High)\\n"\n'
+        '  printf "gemini-4-neon-low\\tGemini 4 Neon (Low)\\n"\n'
+        '  printf "gemini-pro-orchestrator-argon\\tOrchestrator (Argon)\\n"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    discovered_ids = discover_acp_model_ids(binary_override=str(fake_agy))
+    assert discovered_ids == ["gemini-4-neon", "gemini-pro-orchestrator-argon"]
+    assert len(count_file.read_text().splitlines()) == 1
+
+    # Second call served from cache.
+    assert discover_acp_model_ids(binary_override=str(fake_agy)) == discovered_ids
+    assert len(count_file.read_text().splitlines()) == 1
+
+    # Dynamically discovered model is now resolved by acp_model_capability_snapshot.
+    argon_snap = acp_model_capability_snapshot("gemini-pro-orchestrator-argon")
+    assert argon_snap["label"] == "Orchestrator (Argon)"
+    assert argon_snap["context_window_tokens"] == 1_048_576
+    assert argon_snap["reasoning_efforts"] == []
+
+    # Failure smoothly falls back to static SUPPORTED_MODELS.
+    fail_flag.write_text("1")
+    fallback_specs = discover_acp_models(binary_override=str(fake_agy), force_refresh=True)
+    assert [m.model_id for m in fallback_specs] == list(SUPPORTED_MODEL_IDS)
+    clear_discovered_acp_models_cache()
+
+
+def test_acp_settings_tightened_defaults_and_home_binary_detection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0/P1: max_sessions=4, idle_ttl_seconds=600, bg_concurrency=2, and Path.home() binary lookup."""
+    from app.acp import config as acp_config
+
+    for env_key in (
+        "LEARNGRAPH_ACP_MAX_SESSIONS",
+        "LEARNGRAPH_ACP_IDLE_TTL_SECONDS",
+        "LEARNGRAPH_ACP_BG_CONCURRENCY",
+        "LEARNGRAPH_ACP_BINARY",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    defaults = ACPSettings.from_env()
+    assert defaults.max_sessions == 4
+    assert defaults.idle_ttl_seconds == 600
+    assert defaults.bg_concurrency == 2
+
+    monkeypatch.setenv("LEARNGRAPH_ACP_MAX_SESSIONS", "6")
+    monkeypatch.setenv("LEARNGRAPH_ACP_IDLE_TTL_SECONDS", "900")
+    monkeypatch.setenv("LEARNGRAPH_ACP_BG_CONCURRENCY", "3")
+    overridden = ACPSettings.from_env()
+    assert overridden.max_sessions == 6
+    assert overridden.idle_ttl_seconds == 900
+    assert overridden.bg_concurrency == 3
+
+    # Verify Path.home()/.local/bin/agy is checked dynamically with no hardcoded username.
+    fake_home = tmp_path / "custom_home"
+    fake_bin = fake_home / ".local" / "bin" / "agy"
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    assert acp_config.detect_acp_binary() == str(fake_bin)
+
+    config_src = Path(acp_config.__file__).read_text(encoding="utf-8")
+    assert "/Users/cityu/" not in config_src
+
+
