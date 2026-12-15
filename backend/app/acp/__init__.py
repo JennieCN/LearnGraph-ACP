@@ -1,0 +1,179 @@
+"""Embedded Antigravity ACP runtime lifecycle and public helpers."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from dataclasses import dataclass
+from typing import Any
+
+from app.acp.adapter import ACPChatStreamRunner, ACPModelProvider
+from app.acp.client import ACPSessionPool, LearnGraphACPClient
+from app.acp.config import (
+    ACP_DEFAULT_MODEL,
+    ACP_PROVIDER_TYPE,
+    SUPPORTED_MODEL_IDS,
+    SUPPORTED_MODELS,
+    ACPSettings,
+    acp_model_capability_snapshot,
+    detect_acp_binary,
+)
+from app.acp.context_registry import TurnContext, TurnContextRegistry
+from app.acp.mcp_server import EmbeddedMCPServer
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_RUNTIME: ACPRuntime | None = None
+
+
+@dataclass
+class ACPRuntime:
+    """Process-scoped Antigravity ACP runtime (MCP server + session pool)."""
+
+    settings: ACPSettings
+    registry: TurnContextRegistry
+    mcp_server: EmbeddedMCPServer
+    session_pool: ACPSessionPool
+
+    @property
+    def mcp_url(self) -> str:
+        return self.mcp_server.url
+
+    def ensure_started(self) -> None:
+        if not self.mcp_server.is_running:
+            self.mcp_server.start()
+        self.session_pool.start()
+
+
+def install_acp_runtime(
+    app: Any = None,
+    *,
+    acp_settings: ACPSettings | None = None,
+    start_immediately: bool = True,
+) -> ACPRuntime:
+    """Create, start, and attach the embedded ACP runtime to ``app.state``."""
+    global _ACTIVE_RUNTIME
+
+    existing = getattr(getattr(app, "state", None), "learn_graph_acp_runtime", None)
+    if isinstance(existing, ACPRuntime):
+        if start_immediately:
+            existing.ensure_started()
+        _ACTIVE_RUNTIME = existing
+        return existing
+
+    resolved_settings = acp_settings or ACPSettings.from_env()
+    registry = TurnContextRegistry()
+    mcp_server = EmbeddedMCPServer(registry)
+    session_pool = ACPSessionPool(
+        resolved_settings,
+        registry,
+        mcp_url_provider=lambda: mcp_server.url,
+    )
+    runtime = ACPRuntime(
+        settings=resolved_settings,
+        registry=registry,
+        mcp_server=mcp_server,
+        session_pool=session_pool,
+    )
+    if start_immediately:
+        try:
+            runtime.ensure_started()
+        except Exception:
+            logger.exception("Failed to start embedded ACP runtime during startup")
+
+    if app is not None and hasattr(app, "state"):
+        app.state.learn_graph_acp_runtime = runtime
+    _ACTIVE_RUNTIME = runtime
+    return runtime
+
+
+async def close_acp_runtime(app: Any = None) -> None:
+    """Gracefully terminate all ACP subprocesses and shut down the embedded MCP server."""
+    global _ACTIVE_RUNTIME
+
+    runtime = getattr(getattr(app, "state", None), "learn_graph_acp_runtime", None)
+    if runtime is None:
+        runtime = _ACTIVE_RUNTIME
+    if runtime is None:
+        return
+
+    try:
+        await runtime.session_pool.close_all()
+    except Exception:
+        logger.debug("ACP session pool shutdown error", exc_info=True)
+    try:
+        runtime.mcp_server.stop()
+    except Exception:
+        logger.debug("Embedded ACP MCP server shutdown error", exc_info=True)
+
+    if app is not None and hasattr(app, "state"):
+        app.state.learn_graph_acp_runtime = None
+    if _ACTIVE_RUNTIME is runtime:
+        _ACTIVE_RUNTIME = None
+
+
+def get_acp_runtime(app: Any = None) -> ACPRuntime | None:
+    """Return the active embedded ACP runtime if installed."""
+    if app is not None and hasattr(app, "state"):
+        runtime = getattr(app.state, "learn_graph_acp_runtime", None)
+        if isinstance(runtime, ACPRuntime):
+            return runtime
+    return _ACTIVE_RUNTIME
+
+
+def is_acp_provider(provider: Any) -> bool:
+    """Return True if ``provider`` represents an Antigravity ACP provider instance or row."""
+    if provider is None:
+        return False
+    return getattr(provider, "provider_type", None) == ACP_PROVIDER_TYPE
+
+
+def probe_acp_binary(binary_override: str | None = None) -> dict[str, Any]:
+    """Probe local ``agy`` availability and version without starting a chat turn."""
+    binary = detect_acp_binary(binary_override)
+    if not binary:
+        raise FileNotFoundError(
+            "Antigravity ACP binary ('agy') was not found. "
+            "Install agy or set LEARNGRAPH_ACP_BINARY."
+        )
+    proc = subprocess.run(
+        [binary, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=8.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"agy --version exited with {proc.returncode}: {detail}")
+    version = (proc.stdout or proc.stderr or "").strip().splitlines()[0] if (proc.stdout or proc.stderr) else "unknown"
+    return {
+        "binary_path": binary,
+        "version": version,
+        "default_model": ACP_DEFAULT_MODEL,
+        "models": list(SUPPORTED_MODEL_IDS),
+    }
+
+
+__all__ = [
+    "ACPChatStreamRunner",
+    "ACPModelProvider",
+    "ACPRuntime",
+    "ACPSessionPool",
+    "ACPSettings",
+    "ACP_DEFAULT_MODEL",
+    "ACP_PROVIDER_TYPE",
+    "EmbeddedMCPServer",
+    "LearnGraphACPClient",
+    "SUPPORTED_MODELS",
+    "SUPPORTED_MODEL_IDS",
+    "TurnContext",
+    "TurnContextRegistry",
+    "acp_model_capability_snapshot",
+    "close_acp_runtime",
+    "detect_acp_binary",
+    "get_acp_runtime",
+    "install_acp_runtime",
+    "is_acp_provider",
+    "probe_acp_binary",
+]

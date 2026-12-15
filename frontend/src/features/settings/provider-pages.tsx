@@ -1147,7 +1147,9 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
                     ? "OpenAI-compatible Chat"
                     : isAnthropic
                       ? "Anthropic Messages"
-                      : providerSpec?.label ?? provider.provider_type;
+                      : provider.provider_type === "antigravity_acp"
+                        ? providerSpec?.label ?? "Antigravity ACP"
+                        : providerSpec?.label ?? provider.provider_type;
                 return (
                   <div
                     className={`provider-settings-list-row px-5 py-4 transition-colors ${
@@ -1249,6 +1251,10 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
                                 <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                                   Anthropic
                                 </span>
+                              ) : provider.provider_type === "antigravity_acp" ? (
+                                <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                  ACP
+                                </span>
                               ) : null}
                             </span>
                             <span className="mt-0.5 block text-xs text-muted-foreground">
@@ -1348,9 +1354,18 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
                       >
                         <div>
                           <p className="mb-1 text-xs text-muted-foreground">
-                            API Key
+                            {provider.provider_type === "antigravity_acp"
+                              ? translateUi("认证方式", "Authentication")
+                              : "API Key"}
                           </p>
-                          <p>{provider.api_key_masked ?? translateUi("未保存", "Unsaved")}</p>
+                          <p>
+                            {provider.provider_type === "antigravity_acp"
+                              ? translateUi(
+                                  "复用本机官方 agy acp 登录态（无需 API Key）",
+                                  "Reuses local official agy acp sign-in (no API key)",
+                                )
+                              : provider.api_key_masked ?? translateUi("未保存", "Unsaved")}
+                          </p>
                         </div>
                         <div>{isTranscriptionProvider ? (
                         <>
@@ -2562,6 +2577,7 @@ const QUICK_PROVIDERS: QuickProvider[] = [
   { id: "deepseek", name: "DeepSeek", get description() { return translateUi("OpenAI 兼容接口", "OpenAI-compatible API") }, baseUrl: "https://api.deepseek.com", brandId: "deepseek", iconUrl: deepseekBrandMark, protocol: "openai", keyUrl: "https://platform.deepseek.com/api_keys" },
   { id: "qwen", get name() { return translateUi("通义千问", "Qwen") }, get description() { return translateUi("阿里云 Model Studio", "Alibaba Cloud Model Studio") }, baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", brandId: "qwen", iconUrl: qwenMark, protocol: "openai", keyUrl: "https://bailian.console.aliyun.com/?tab=model#/api-key" },
   { id: "gemini", name: "Google Gemini", get description() { return translateUi("OpenAI 兼容接口", "OpenAI-compatible API") }, baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/", brandId: "gemini", iconUrl: googleGeminiMark, protocol: "openai", keyUrl: "https://aistudio.google.com/apikey" },
+  { id: "antigravity_acp", name: "Antigravity ACP (Neon)", get description() { return translateUi("复用本机 agy acp 登录态（无需 Key）", "Local agy acp sign-in (no key)") }, baseUrl: "", brandId: "antigravity", iconUrl: googleGeminiMark, protocol: "openai" },
   { id: "mimo", name: "Xiaomi MiMo", get description() { return translateUi("OpenAI / Anthropic 兼容", "OpenAI / Anthropic compatible") }, baseUrl: "https://api.xiaomimimo.com/v1", brandId: "mimo", iconUrl: xiaomiMark, protocol: "openai", keyUrl: "https://platform.xiaomimimo.com/#/console/api-keys", defaultModel: "mimo-v2.5-pro", endpoints: { openai: "https://api.xiaomimimo.com/v1", anthropic: "https://api.xiaomimimo.com/anthropic" }, models: { openai: "mimo-v2.5-pro", anthropic: "mimo-v2.5-pro" } },
   { id: "anthropic", name: "Anthropic", description: "Claude Messages API", baseUrl: "https://api.anthropic.com", brandId: "anthropic", iconUrl: anthropicMark, protocol: "anthropic", keyUrl: "https://platform.claude.com/settings/keys" },
   { id: "github_copilot", name: "GitHub Copilot", get description() { return translateUi("GitHub 账号设备授权", "GitHub device authorization") }, baseUrl: "https://api.githubcopilot.com", brandId: "github", iconUrl: githubMark, protocol: "openai", defaultModel: "claude-sonnet-5", models: { openai: "claude-sonnet-5" } },
@@ -2605,6 +2621,7 @@ function roleQuickProviders(
   const qwenChat = findType("qwen");
   const ollamaChat = findType("ollama");
   const copilotChat = findType("github_copilot");
+  const antigravityAcp = findType("antigravity_acp");
   const openAi = findType("openai_responses");
   const openAiVision = findType("openai_responses_vision");
   const compatibleVision = findType("openai_compatible_vision");
@@ -2624,9 +2641,11 @@ function roleQuickProviders(
               ? ollamaChat?.provider_type
               : preset.id === "github_copilot"
                 ? copilotChat?.provider_type
-                : preset.protocol === "anthropic"
-                ? findType("anthropic_messages")?.provider_type
-                : compatibleChat?.provider_type;
+                : preset.id === "antigravity_acp"
+                  ? antigravityAcp?.provider_type
+                  : preset.protocol === "anthropic"
+                  ? findType("anthropic_messages")?.provider_type
+                  : compatibleChat?.provider_type;
       return providerType ? [{ ...preset, providerType }] : [];
     });
   }
@@ -2637,6 +2656,7 @@ function roleQuickProviders(
       if (
         preset.id === "deepseek" ||
         preset.id === "github_copilot" ||
+        preset.id === "antigravity_acp" ||
         preset.protocol === "anthropic"
       )
         return [];
@@ -3095,10 +3115,13 @@ function providerQuickBrand(provider: Provider): QuickProvider | undefined {
     const baseUrl = normalizedQuickEndpoint(provider.base_url ?? "");
     const name = provider.display_name.toLowerCase();
     return (
-      item.brandId === brandId ||
-      Object.values(item.endpoints ?? { [item.protocol]: item.baseUrl }).some(
-        (endpoint) => normalizedQuickEndpoint(endpoint ?? "") === baseUrl,
-      ) ||
+      item.id === provider.provider_type ||
+      (Boolean(brandId) && item.brandId === brandId) ||
+      (Boolean(baseUrl) &&
+        Object.values(item.endpoints ?? { [item.protocol]: item.baseUrl }).some(
+          (endpoint) =>
+            Boolean(endpoint) && normalizedQuickEndpoint(endpoint ?? "") === baseUrl,
+        )) ||
       name.includes(item.id) ||
       name.includes(item.name.toLowerCase())
     );
@@ -3300,11 +3323,27 @@ function ProviderDialog({
     const next = catalog.find((item) => item.provider_type === nextType);
     if (!next) return;
     if (role === "model" && next.role === "model") {
+      if (next.provider_type === "antigravity_acp") {
+        setType(next.provider_type);
+        setDeepSeekPresetActive(false);
+        setQuickPreset("antigravity_acp");
+        setBaseUrl("");
+        setKey("");
+        if (
+          !name.trim() ||
+          name === "DeepSeek" ||
+          quickProviders.some((item) => item.name === name)
+        ) {
+          setName("Antigravity ACP (Neon)");
+        }
+        return;
+      }
       const nextProtocol: QuickProtocol =
         next.provider_type === "anthropic_messages" ? "anthropic" : "openai";
       if (
         activeQuickProvider &&
         activeQuickProvider.id !== "github_copilot" &&
+        activeQuickProvider.id !== "antigravity_acp" &&
         isKnownQuickEndpoint(activeQuickProvider, baseUrl)
       ) {
         const nextEndpoint = activeQuickProvider.endpoints?.[nextProtocol];
@@ -3343,6 +3382,7 @@ function ProviderDialog({
     setRole(next.role);
     setDeepSeekPresetActive(false);
     setBaseUrl(preset.baseUrl);
+    if (preset.id === "antigravity_acp") setKey("");
     setName(preset.name);
     setQuickPreset(preset.id);
   }
@@ -3366,6 +3406,7 @@ function ProviderDialog({
   const apiKeyUrl = quickKeyUrl ?? specKeyUrl;
   const isCodex = type === "codex_chatgpt";
   const isCopilot = type === "github_copilot";
+  const isAntigravityAcp = type === "antigravity_acp";
   const activeProtocol: QuickProtocol =
     type === "anthropic_messages" ? "anthropic" : "openai";
 
@@ -3382,21 +3423,23 @@ function ProviderDialog({
     }
     // Intercept unusable endpoints before the request reaches the backend
     // probe: a URL without an http(s) protocol can never be issued.
-    if (selected.requires_base_url && !trimmedBaseUrl) {
+    if (!isAntigravityAcp && selected.requires_base_url && !trimmedBaseUrl) {
       toast.error(translateUi("该 Provider 需要填写 Base URL 才能创建", "This provider requires a base URL"));
       return;
     }
-    if (trimmedBaseUrl && !baseUrlValid) {
+    if (!isAntigravityAcp && trimmedBaseUrl && !baseUrlValid) {
       toast.error(invalidBaseUrlMessage(trimmedBaseUrl));
       return;
     }
     let extraHeaders: Record<string, string> = {};
-    try {
-      extraHeaders = parseExtraHeadersInput(headersText);
-    } catch (error) {
-      setShowAdvanced(true);
-      toast.error(error instanceof Error ? error.message : translateUi("请求头格式不正确", "Invalid header format"));
-      return;
+    if (!isAntigravityAcp) {
+      try {
+        extraHeaders = parseExtraHeadersInput(headersText);
+      } catch (error) {
+        setShowAdvanced(true);
+        toast.error(error instanceof Error ? error.message : translateUi("请求头格式不正确", "Invalid header format"));
+        return;
+      }
     }
     const capabilities: Record<string, unknown> = {};
     if (Object.keys(extraHeaders).length) {
@@ -3431,8 +3474,8 @@ function ProviderDialog({
     void completeCreate({
       display_name: name.trim(),
       provider_type: selected.provider_type,
-      base_url: trimmedBaseUrl || undefined,
-      api_key: key || undefined,
+      base_url: isAntigravityAcp ? undefined : (trimmedBaseUrl || undefined),
+      api_key: isAntigravityAcp ? undefined : (key || undefined),
       capabilities: Object.keys(capabilities).length ? capabilities : undefined,
     });
   }
@@ -3651,6 +3694,26 @@ function ProviderDialog({
                 </Select>
               </div>
             </div>
+            {isAntigravityAcp ? (
+              <div className="space-y-1.5 rounded-xl border border-primary/20 bg-primary/[0.04] px-3.5 py-3 text-xs leading-5">
+                <p className="font-medium text-foreground">
+                  {translateUi("无需填写 Base URL 与 API Key", "No Base URL or API key required")}
+                </p>
+                <p className="text-muted-foreground">
+                  {translateUi(
+                    "复用本机官方 agy acp 登录态，通过进程内反向 MCP 驱动图谱/笔记/记忆工具，支持 Gemini 4 Neon 与思考档位。",
+                    "Reuses your local official agy acp sign-in and drives graph, notes, and memory tools via in-process reverse MCP, with Gemini 4 Neon and thinking effort support.",
+                  )}
+                </p>
+                {selected?.probe_notice ? (
+                  <p className="text-muted-foreground">
+                    {translateUi("探测说明：", "Probe notes: ")}
+                    {selected.probe_notice}
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <>
             <div className="space-y-2">
               <Label htmlFor="provider-url">
                 Base URL{selected?.requires_base_url ? translateUi("（启用必填）", "(Required to enable)") : translateUi("（可选）", "(Optional)")}
@@ -3783,7 +3846,9 @@ function ProviderDialog({
                 ) : null}
               </CollapsibleContent>
             </Collapsible>
-            {!secretStoreAvailable ? (
+              </>
+            )}
+            {!secretStoreAvailable && !isAntigravityAcp ? (
               <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/25 dark:text-amber-200">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                 {translateUi("当前系统安全凭据库不可用。可先不填 API Key 保存配置，恢复安全凭据库后再录入。", "The system credential store is unavailable. Save without an API key and add it when the store is restored.")}
@@ -3797,7 +3862,7 @@ function ProviderDialog({
             </Button>
             <Button
               disabled={
-                busy || catalogPending || Boolean(catalogError) || !selected || !baseUrlValid ||
+                busy || catalogPending || Boolean(catalogError) || !selected || (!isAntigravityAcp && !baseUrlValid) ||
                 (isSpeechRole ? !speechDraft.name.trim() || !selectedSpeechModel : !name.trim())
               }
               type="submit"
@@ -4110,8 +4175,8 @@ export function ModelCapabilitiesDialog({
     mutationFn: (draft: typeof savedConnection) =>
       updateProvider(provider.id, {
         provider_type: draft.protocolType === savedConnection.protocolType ? undefined : draft.protocolType,
-        base_url: draft.baseUrl.trim() || null,
-        extra_headers: parseExtraHeadersInput(draft.headers),
+        base_url: draft.protocolType === "antigravity_acp" ? null : (draft.baseUrl.trim() || null),
+        extra_headers: draft.protocolType === "antigravity_acp" ? {} : parseExtraHeadersInput(draft.headers),
       }, { headers: { 'X-Workspace-ID': providerWorkspaceId } }),
     onSuccess: (updatedProvider, draft) => {
       setSavedConnection(draft);
@@ -4156,10 +4221,13 @@ export function ModelCapabilitiesDialog({
     onError: (error) => toast.error(error.message),
   });
 
+  const isAntigravityAcpProtocol = protocolType === "antigravity_acp";
   const connectionDraft = { baseUrl, protocolType, headers };
-  const connectionDirty = baseUrl.trim() !== savedConnection.baseUrl.trim() || protocolType !== savedConnection.protocolType || headers.trim() !== savedConnection.headers.trim();
+  const connectionDirty = isAntigravityAcpProtocol
+    ? protocolType !== savedConnection.protocolType
+    : baseUrl.trim() !== savedConnection.baseUrl.trim() || protocolType !== savedConnection.protocolType || headers.trim() !== savedConnection.headers.trim();
   const modelsDirty = modelsList.models.some((model) => modelStates[model.id] !== (model.enabled !== false));
-  const secretDirty = Boolean(secret.trim());
+  const secretDirty = !isAntigravityAcpProtocol && Boolean(secret.trim());
   const hasSaveableChanges = modelsDirty || connectionDirty || secretDirty;
   const unsavedSections = [
     modelsDirty && translateUi("模型开关", "Model availability"),
@@ -4179,7 +4247,7 @@ export function ModelCapabilitiesDialog({
 
   async function saveAll() {
     if (saving || !hasSaveableChanges) return;
-    if (connectionDirty) {
+    if (connectionDirty && !isAntigravityAcpProtocol) {
       if (urlError) {
         toast.error(urlError);
         return;
@@ -4536,6 +4604,15 @@ export function ModelCapabilitiesDialog({
                     </SelectContent>
                   </Select>
                 </div>
+                {isAntigravityAcpProtocol ? (
+                  <p className="rounded-lg border border-primary/20 bg-primary/[0.04] px-3 py-2 text-xs leading-5 text-muted-foreground">
+                    {translateUi(
+                      "复用本机官方 agy acp 登录态，通过进程内反向 MCP 驱动图谱/笔记/记忆工具，支持 Gemini 4 Neon 与思考档位，无需配置 Base URL 或 API Key。",
+                      "Reuses your local official agy acp sign-in and drives graph, notes, and memory tools via in-process reverse MCP, with Gemini 4 Neon and thinking effort support. No Base URL or API key required.",
+                    )}
+                  </p>
+                ) : (
+                  <>
                 <div className="provider-config-field">
                   <Label className="whitespace-nowrap" htmlFor="provider-config-url">Base URL</Label>
                   <div className="min-w-0">
@@ -4562,6 +4639,8 @@ export function ModelCapabilitiesDialog({
                     </div>
                   </CollapsibleContent>
                 </Collapsible>
+                  </>
+                )}
               </section>
               <section className="space-y-2.5 border-t pt-5" aria-labelledby="provider-balance-title">
                 <ProviderBalanceStatus providerId={provider.id} />

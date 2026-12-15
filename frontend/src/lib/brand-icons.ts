@@ -43,6 +43,7 @@ import xiaomiMark from "@/assets/brands/si-xiaomi.svg";
 const BRAND_ICONS: Record<string, string> = {
   alibaba: alibabaMark,
   anthropic: anthropicMark,
+  antigravity: googleGeminiMark,
   anysearch: anysearchMark,
   baidu: baiduMark,
   brave: braveMark,

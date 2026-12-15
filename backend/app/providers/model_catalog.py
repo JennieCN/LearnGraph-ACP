@@ -169,6 +169,10 @@ def unified_model_defaults(
 
     normalized_provider = (provider_type or "").strip().casefold()
     normalized_model = model_id.strip().casefold()
+    if normalized_provider == "antigravity_acp":
+        from app.acp.config import acp_model_capability_snapshot
+
+        return acp_model_capability_snapshot(model_id)
     if normalized_provider == "qwen" or normalized_model.startswith(
         (
             "qwen",

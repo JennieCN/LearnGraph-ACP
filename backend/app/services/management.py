@@ -505,6 +505,25 @@ class ProviderService:
                 "hosted_web_search": False,
                 "default_search_route": "external",
             }
+        acp_defaults: dict[str, object] = {}
+        if payload.provider_type == "antigravity_acp":
+            from app.acp.config import ACP_DEFAULT_MODEL, SUPPORTED_MODEL_IDS
+
+            acp_defaults = {
+                "brand_id": "googlegemini",
+                "model_family": "antigravity_acp",
+                "provider_family": "antigravity_acp",
+                "capability_source": "official_catalog",
+                "supports_agent_tools": True,
+                "supports_vision": True,
+                "supports_image_input": True,
+                "discovered_model_ids": list(SUPPORTED_MODEL_IDS),
+                "discovered_model_count": len(SUPPORTED_MODEL_IDS),
+                "model_states": {
+                    model_id: True for model_id in SUPPORTED_MODEL_IDS
+                },
+                "default_model": ACP_DEFAULT_MODEL,
+            }
         copilot_defaults: dict[str, object] = {}
         if payload.provider_type == "github_copilot":
             copilot_defaults = {
@@ -580,6 +599,7 @@ class ProviderService:
             **qwen_defaults,
             **codex_defaults,
             **ollama_defaults,
+            **acp_defaults,
             **copilot_defaults,
             **incoming_capabilities,
             "provider_role": spec.role,
@@ -614,11 +634,11 @@ class ProviderService:
                 if initial_default:
                     initial_states[initial_default] = True
                 capabilities["model_states"] = initial_states
-        # Local providers (Ollama) are fully configured with only a base URL.
+        # Local providers (Ollama / Antigravity ACP) are configured without a secret.
         configured_without_secret = (
             not secret
             and not spec.requires_secret
-            and bool(payload.base_url)
+            and (bool(payload.base_url) or not spec.requires_base_url)
         )
         # 免费且无需 Key / Base URL 的供应商（如 Openverse 匿名文搜图）创建即启用，
         # 用户可随时在 Provider 管理里关闭。
@@ -704,10 +724,12 @@ class ProviderService:
             auto_probe
             and not secret
             and spec.supports_probe
-            and provider.provider_type == "ollama"
-            and provider.base_url
+            and (
+                (provider.provider_type == "ollama" and provider.base_url)
+                or provider.provider_type == "antigravity_acp"
+            )
         ):
-            # Local Ollama needs no API key; still auto-probe so discovery runs.
+            # Local Ollama and Antigravity ACP need no API key; auto-probe on create.
             self._probe_after_configuration(provider.id)
             provider = self.providers.require(provider.id, "provider")
             self.db.refresh(provider)
@@ -1514,14 +1536,22 @@ class ProviderService:
         assert isinstance(enabled, bool)
         if enabled and provider.provider_type in MODEL_PROVIDER_TYPES:
             secret = self._active_secret_record(provider.id)
-            requires_secret = provider.provider_type != "ollama"
-            if (requires_secret and secret is None) or not provider.base_url:
+            spec = provider_type_spec(provider.provider_type)
+            requires_secret = (
+                spec.requires_secret
+                if spec is not None
+                else provider.provider_type != "ollama"
+            )
+            requires_base_url = spec.requires_base_url if spec is not None else True
+            if (requires_secret and secret is None) or (
+                requires_base_url and not provider.base_url
+            ):
                 raise AppError(
                     409,
                     "provider_not_configured",
                     (
                         "Provider requires a base URL"
-                        if provider.provider_type == "ollama"
+                        if not requires_secret and requires_base_url
                         else "Provider requires a base URL and encrypted secret"
                     ),
                 )
@@ -2582,6 +2612,29 @@ class ProviderService:
                 "zero_cost": True,
                 "details": details,
             }
+        elif provider.provider_type == "antigravity_acp":
+            from app.acp import probe_acp_binary
+
+            binary_override = (
+                str((provider.capabilities or {}).get("binary_path") or "").strip()
+                or None
+            )
+            try:
+                probe_info = probe_acp_binary(binary_override)
+            except (FileNotFoundError, RuntimeError, TimeoutError, OSError) as exc:
+                raise AppError(
+                    502,
+                    "acp_probe_failed",
+                    f"Antigravity ACP probe failed: {exc}",
+                ) from exc
+            discovered_model_ids = self._discover(provider)
+            details = {
+                "capability": "acp_cli",
+                "binary_path": probe_info["binary_path"],
+                "version": probe_info["version"],
+                "discovered_model_count": len(discovered_model_ids),
+            }
+            provider.status = "healthy"
         elif provider.provider_type in {
             *MODEL_PROVIDER_TYPES,
             *IMAGE_GENERATION_PROVIDER_TYPES,
@@ -3643,6 +3696,29 @@ class ProviderService:
         if provider.provider_type == "local_mock":
             provider.status = "healthy_local"
             details = {"capability": "development_demo", "remote": False}
+        elif provider.provider_type == "antigravity_acp":
+            from app.acp import probe_acp_binary
+
+            binary_override = (
+                str((provider.capabilities or {}).get("binary_path") or "").strip()
+                or None
+            )
+            try:
+                probe_info = probe_acp_binary(binary_override)
+            except (FileNotFoundError, RuntimeError, TimeoutError, OSError) as exc:
+                raise AppError(
+                    502,
+                    "acp_probe_failed",
+                    f"Antigravity ACP probe failed: {exc}",
+                ) from exc
+            discovered_model_ids = self._discover(provider)
+            details = {
+                "capability": "acp_cli",
+                "binary_path": probe_info["binary_path"],
+                "version": probe_info["version"],
+                "discovered_model_count": len(discovered_model_ids),
+            }
+            provider.status = "healthy"
         elif provider.provider_type in {
             *MODEL_PROVIDER_TYPES,
             *IMAGE_GENERATION_PROVIDER_TYPES,
@@ -3914,6 +3990,10 @@ class ProviderService:
 
     def _discover(self, provider: ProviderConfig) -> list[str]:
         # Static catalogues for endpoints without a public model list.
+        if provider.provider_type == "antigravity_acp":
+            from app.acp.config import SUPPORTED_MODEL_IDS
+
+            return list(SUPPORTED_MODEL_IDS)
         if provider.provider_type == "codex_chatgpt":
             return list(CODEX_KNOWN_MODELS)
         if not provider.base_url:

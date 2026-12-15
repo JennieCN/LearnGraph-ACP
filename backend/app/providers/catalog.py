@@ -274,6 +274,24 @@ PROVIDER_TYPE_SPECS: tuple[ProviderTypeSpec, ...] = (
         is_free=True,
     ),
     ProviderTypeSpec(
+        provider_type="antigravity_acp",
+        role="model",
+        label="Antigravity ACP (Neon)",
+        description=(
+            "本地 Antigravity CLI (agy acp) 协议桥接：复用已登录的 Antigravity 账号，"
+            "原生支持 Gemini 4 Neon/Carbon/Hydrogen 与 Claude 5.5 思考档位、视觉多模态，"
+            "并通过进程内受限 FastMCP 反向安全调用 LearnGraph 学习域工具。"
+        ),
+        requires_base_url=False,
+        requires_secret=False,
+        supports_model_discovery=True,
+        supports_probe=True,
+        probe_notice=(
+            "探测会检查本机 agy 可执行文件及版本（agy --version），不会发起生成调用。"
+        ),
+        brand_id="googlegemini",
+    ),
+    ProviderTypeSpec(
         provider_type="codex_chatgpt",
         role="model",
         label="Codex 官方直登（ChatGPT 订阅）",

@@ -541,29 +541,36 @@ def model_provider_for_workspace(
                 provider_id=provider.id,
                 model_id=resolved_model_id or "unavailable",
             )
-        if not provider.base_url:
+        is_acp = provider.provider_type == "antigravity_acp"
+        if not provider.base_url and not is_acp:
             return UnavailableModelProvider(
                 "The enabled model provider has no base URL",
                 provider_id=provider.id,
                 model_id=resolved_model_id or "unavailable",
             )
         if not resolved_model_id:
-            return UnavailableModelProvider(
-                "The enabled model provider has no default model",
-                provider_id=provider.id,
-            )
-        try:
-            api_key = _secret_for_provider(db, workspace_id, provider, settings)
-        except Exception as exc:  # intentional log-and-skip
-            _log_secret_failure(workspace_id, provider, exc)
-            return UnavailableModelProvider(
-                "The enabled model provider secret cannot be decrypted",
-                provider_id=provider.id,
-                model_id=resolved_model_id,
-            )
-        # Ollama is local by default and does not require a real secret; the
-        # adapter substitutes the conventional ``ollama`` bearer when empty.
-        if not api_key and not is_ollama_provider_type(provider.provider_type):
+            if is_acp:
+                from app.acp.config import ACP_DEFAULT_MODEL
+
+                resolved_model_id = ACP_DEFAULT_MODEL
+            else:
+                return UnavailableModelProvider(
+                    "The enabled model provider has no default model",
+                    provider_id=provider.id,
+                )
+        api_key: str | None = None
+        if not is_acp:
+            try:
+                api_key = _secret_for_provider(db, workspace_id, provider, settings)
+            except Exception as exc:  # intentional log-and-skip
+                _log_secret_failure(workspace_id, provider, exc)
+                return UnavailableModelProvider(
+                    "The enabled model provider secret cannot be decrypted",
+                    provider_id=provider.id,
+                    model_id=resolved_model_id,
+                )
+        # Ollama and local Antigravity ACP do not require a stored secret.
+        if not api_key and not is_ollama_provider_type(provider.provider_type) and not is_acp:
             return UnavailableModelProvider(
                 "The enabled model provider has no usable encrypted secret",
                 provider_id=provider.id,
@@ -686,6 +693,13 @@ def model_provider_for_workspace(
                 provider_id=provider.id,
                 model_id=resolved_model_id,
             )
+        if provider.provider_type == "antigravity_acp":
+            from app.acp.adapter import ACPModelProvider
+
+            binary_override = (
+                str(capabilities.get("binary_path") or "").strip() or None
+            )
+            return ACPModelProvider(**common, binary_path=binary_override)
         if provider.provider_type == "codex_chatgpt":
             try:
                 credentials, _ = ensure_fresh_codex_credentials(

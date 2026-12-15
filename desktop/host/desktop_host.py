@@ -234,8 +234,14 @@ def run(root: Path, dist: Path, *, port: int = PORT, portable: bool = False) -> 
     os.chdir(root)
     # Never inherit a Web deployment's database, queues, proxy, or sandbox settings.
     for name in list(os.environ):
-        if name.upper().startswith("LEARNGRAPH_"):
+        upper = name.upper()
+        if upper.startswith("LEARNGRAPH_") and not upper.startswith("LEARNGRAPH_ACP_"):
             del os.environ[name]
+    host_dir = Path(__file__).resolve().parent
+    repo_root = host_dir.parent.parent
+    runtime_libs_dir = host_dir / "runtime-libs"
+    if not runtime_libs_dir.is_dir() and (repo_root / "runtime-libs").is_dir():
+        runtime_libs_dir = repo_root / "runtime-libs"
     os.environ.update({
         "LEARNGRAPH_DEPLOYMENT_PROFILE": "personal_desktop",
         "LEARNGRAPH_DESKTOP_PACKAGE": "portable" if portable else "setup",
@@ -243,7 +249,7 @@ def run(root: Path, dist: Path, *, port: int = PORT, portable: bool = False) -> 
         "LEARNGRAPH_STORAGE_ROOT": str(root / "storage"),
         "LEARNGRAPH_MEMORY_ROOT": str(root / "memory"),
         "LEARNGRAPH_FRONTEND_DIST": str(dist),
-        "LEARNGRAPH_RUNTIME_LIBS_ROOT": str(Path(__file__).resolve().parent / "runtime-libs"),
+        "LEARNGRAPH_RUNTIME_LIBS_ROOT": str(runtime_libs_dir),
         "LEARNGRAPH_SANDBOX_NET_ENABLED": "true",
         "LEARNGRAPH_ENABLE_DEMO_SEED": "false",
         "LEARNGRAPH_ENABLE_DEMO_LOGIN": "false",
@@ -252,7 +258,9 @@ def run(root: Path, dist: Path, *, port: int = PORT, portable: bool = False) -> 
         "LEARNGRAPH_SANDBOX_CLEANUP_SCHEDULER_ENABLED": "false",
         "LEARNGRAPH_SANDBOX_EXECUTION_SCHEDULER_ENABLED": "false",
     })
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(host_dir))
+    if not (host_dir / "app").is_dir() and (repo_root / "backend" / "app").is_dir():
+        sys.path.insert(0, str(repo_root / "backend"))
     ticket = secrets.token_urlsafe(32)
 
     async def serve(sock: socket.socket) -> None:

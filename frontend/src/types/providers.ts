@@ -204,6 +204,7 @@ export const MODEL_PROVIDER_TYPES = [
   "github_copilot",
   "ollama",
   "ollama_cloud",
+  "antigravity_acp",
 ] as const;
 
 export function isModelProviderType(providerType: string): boolean {

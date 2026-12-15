@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { modelSupportsAgent, providerModelOptions } from "./model-choices";
+import { modelProtocolLabel, modelSupportsAgent, providerModelOptions } from "./model-choices";
+import { thinkingModesForModel } from "./generation-config";
 import { isModelProvider, type Provider, type ProviderModel, type ProviderModelCapabilities } from "@/types/providers";
 
 const caps = (values: Partial<ProviderModelCapabilities>) => values as ProviderModelCapabilities;
@@ -21,6 +22,29 @@ describe("server role is authoritative and old servers remain compatible", () =>
   });
   it("includes Ollama Cloud when an old server omits role", () => {
     expect(isModelProvider(provider({ provider_type: "ollama_cloud" }))).toBe(true);
+  });
+  it("recognizes Antigravity ACP as a model provider with protocol label, agent tools, and reasoning efforts", () => {
+    const acpProvider = provider({
+      provider_type: "antigravity_acp",
+      base_url: null,
+      api_key_masked: null,
+      secret_status: "missing",
+      remote_capability: true,
+      capabilities: {
+        supports_agent_tools: true,
+        reasoning_efforts: ["low", "medium", "high", "xhigh"],
+      },
+    });
+    const neonModel = model("gemini-4-neon", {
+      capabilities: caps({
+        supports_agent_tools: true,
+        reasoning_efforts: ["low", "medium", "high", "xhigh"],
+      }),
+    });
+    expect(isModelProvider(acpProvider)).toBe(true);
+    expect(modelProtocolLabel("antigravity_acp")).toBe("Antigravity ACP");
+    expect(modelSupportsAgent(acpProvider, neonModel)).toBe(true);
+    expect(thinkingModesForModel(acpProvider, neonModel)).toEqual(["low", "medium", "high", "xhigh"]);
   });
 });
 

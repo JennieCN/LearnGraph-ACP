@@ -40,6 +40,7 @@ from app.services.document_learning import mark_interrupted_document_jobs
 from app.services.chat import mark_interrupted_message_streams
 from app.services.chat_durable import enqueue_interrupted_chat_resumes
 from app.voice.embedded_runtime import close_embedded_runtime, install_embedded_runtime
+from app.acp import close_acp_runtime, install_acp_runtime
 
 
 def _prune_dead_egress_policy_snapshots() -> None:
@@ -214,9 +215,11 @@ async def lifespan(app: FastAPI):
         feishu_task = asyncio.create_task(feishu_listener_manager.supervise(feishu_stop), name="feishu-listeners")
         wechat_stop = asyncio.Event()
         wechat_task = asyncio.create_task(wechat_listener_manager.supervise(wechat_stop), name="wechat-listeners")
+    install_acp_runtime(app)
     try:
         yield
     finally:
+        await close_acp_runtime(app)
         if wechat_stop is not None and wechat_task is not None:
             wechat_stop.set()
             await wechat_task

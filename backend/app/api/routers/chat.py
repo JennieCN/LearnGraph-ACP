@@ -412,6 +412,20 @@ def _detached_message_stream(
                         agent_mode=payload.agent_mode,
                     )
                     worker_service.location_resolver = location_resolver
+                    from app.acp import ACPChatStreamRunner, is_acp_provider
+
+                    if is_acp_provider(worker_service.model_provider):
+                        runner = ACPChatStreamRunner(
+                            worker_service,
+                            permissions=worker_context.permissions,
+                        )
+                        yield from runner.create_stream(
+                            session_id,
+                            payload,
+                            idempotency_key=idempotency_key,
+                            last_event_id=last_event_id,
+                        )
+                        return
                 yield from worker_service.create_stream(
                     session_id,
                     payload,
@@ -470,6 +484,19 @@ def _detached_retry_stream(
                     search_route=payload.search_route,
                 )
                 worker_service.location_resolver = location_resolver
+                from app.acp import ACPChatStreamRunner, is_acp_provider
+
+                if is_acp_provider(worker_service.model_provider):
+                    runner = ACPChatStreamRunner(
+                        worker_service,
+                        permissions=worker_context.permissions,
+                    )
+                    yield from runner.retry_message(
+                        session_id,
+                        message_id,
+                        payload,
+                    )
+                    return
                 yield from worker_service.retry_message(
                     session_id,
                     message_id,
@@ -1701,6 +1728,13 @@ def stream_message(
         idempotency_key=idempotency_key,
         last_event_id=after_event_id or last_event_id,
     )
+    from app.acp import get_acp_runtime, install_acp_runtime, is_acp_provider
+
+    if payload.generation_mode != "image" and is_acp_provider(
+        getattr(stream_service, "model_provider", None)
+    ):
+        if get_acp_runtime(request.app) is None:
+            install_acp_runtime(request.app)
 
     # Hand the slot to the transport: from here the worker, the never-started
     # guard or the generator's GC finalizer releases it. Nothing in this

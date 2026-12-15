@@ -395,4 +395,77 @@ describe('ProvidersPage unified single-layout selection', () => {
     await user.click(within(toolbar).getByRole('button', { name: '停用' }))
     await waitFor(() => expect(toast.warning).toHaveBeenCalledWith('已停用 2 个供应商，1 个失败'))
   })
+
+  it('supports Antigravity ACP (Neon) preset without Base URL or API Key and allows probe/discover', async () => {
+    const user = userEvent.setup()
+    const acpCatalogItem: ProviderTypeCatalogItem = {
+      ...CATALOG[0],
+      provider_type: 'antigravity_acp',
+      label: 'Antigravity ACP',
+      description: 'Local agy acp runtime',
+      requires_base_url: false,
+      requires_secret: false,
+      supports_model_discovery: true,
+      supports_probe: true,
+      create_allowed: true,
+      default_base_url: null,
+      brand_id: 'antigravity',
+    }
+    const createdAcp = buildProvider({
+      id: 'p-acp',
+      display_name: 'Antigravity ACP (Neon)',
+      provider_type: 'antigravity_acp',
+      base_url: null,
+      api_key_masked: null,
+      secret_status: 'missing',
+      enabled: false,
+      remote_capability: true,
+      capabilities: {
+        brand_id: 'antigravity',
+        default_model: 'gemini-4-neon',
+        discovered_model_ids: ['gemini-4-neon'],
+      },
+    })
+    vi.mocked(apiClient.get).mockImplementation(async (path: string) => {
+      if (path === '/providers') return [createdAcp]
+      if (path === '/providers/catalog') return [...CATALOG, acpCatalogItem]
+      if (path === '/providers/secret-store/status') return { available: false }
+      return []
+    })
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValue(createdAcp)
+
+    renderProvidersPage()
+    await user.click(await screen.findByRole('button', { name: '添加连接' }))
+    const dialog = within(screen.getByRole('dialog', { name: '添加连接' }))
+    await user.click(dialog.getByRole('button', { name: /Antigravity ACP \(Neon\)/ }))
+
+    expect(dialog.getByLabelText('显示名称')).toHaveValue('Antigravity ACP (Neon)')
+    expect(dialog.queryByLabelText(/^Base URL/)).not.toBeInTheDocument()
+    expect(dialog.queryByLabelText(/^API Key/)).not.toBeInTheDocument()
+    expect(dialog.getByText(/复用本机官方 agy acp 登录态/)).toBeInTheDocument()
+
+    await user.click(dialog.getByRole('button', { name: '保存并连接' }))
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/providers',
+        expect.objectContaining({
+          display_name: 'Antigravity ACP (Neon)',
+          provider_type: 'antigravity_acp',
+          base_url: undefined,
+          api_key: undefined,
+        }),
+        expect.anything(),
+      ),
+    )
+
+    // Close the auto-opened settings dialog and verify list row actions are enabled without key/URL.
+    const settingsDialog = screen.queryByRole('dialog', { name: '供应商配置' })
+    if (settingsDialog) {
+      await user.click(within(settingsDialog).getByRole('button', { name: '关闭' }))
+    }
+    await user.click(screen.getByRole('button', { name: '展开 Antigravity ACP (Neon) 连接详情' }))
+    expect(screen.getByRole('button', { name: '发现模型' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '能力探测' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '启用' })).toBeEnabled()
+  })
 })
