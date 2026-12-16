@@ -3915,24 +3915,106 @@ function WorkspaceShellContent() {
   });
   const queryClient = useQueryClient();
   const mainScrollRef = useRef<HTMLElement>(null);
-  const [pullRefreshDistance, setPullRefreshDistance] = useState(0);
-  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const pullPillRef = useRef<HTMLDivElement>(null);
+  const pullRefreshingRef = useRef(false);
+  const [pullPhase, setPullPhase] = useState<"idle" | "pulling" | "ready" | "refreshing">("idle");
   const supportsMainPullRefresh =
-    !isChat && !isChannels && !isSources && !isDocumentReader && !isSettings && !pathname.includes("/graphs");
+    !isChat &&
+    !isChannels &&
+    !isSources &&
+    !isDocumentReader &&
+    !isSettings &&
+    !isPracticeSession &&
+    !pathname.includes("/graphs") &&
+    !pathname.includes("/capabilities") &&
+    !pathname.includes("/graph-review");
   useEffect(() => {
     const main = mainScrollRef.current;
-    if (!main || !supportsMainPullRefresh) return;
+    if (!main || !supportsMainPullRefresh) {
+      pullRefreshingRef.current = false;
+      setPullPhase("idle");
+      return;
+    }
     let startY: number | null = null;
     let startX = 0;
     let activePull = 0;
+    let currentPhase: "idle" | "pulling" | "ready" | "refreshing" = "idle";
+    let finishTimer: number | null = null;
     const PULL_THRESHOLD = 64;
 
+    const isPullViewportEligible = () => {
+      if (typeof window.matchMedia !== "function") return false;
+      if (window.matchMedia("(max-width: 767px)").matches) return true;
+      return (
+        window.matchMedia("(max-width: 1023px)").matches &&
+        document.documentElement.classList.contains("is-pwa-standalone")
+      );
+    };
+
+    const hasBlockingPullAncestor = (target: EventTarget | null) => {
+      if (document.body.hasAttribute("data-scroll-locked")) return true;
+      if (!(target instanceof Element)) return false;
+      let node: Element | null = target;
+      while (node && node !== main && node !== document.documentElement) {
+        if (
+          node.matches(
+            '.react-flow, textarea, input, select, [contenteditable="true"], [contenteditable=""]',
+          )
+        ) {
+          return true;
+        }
+        const style = window.getComputedStyle(node);
+        if (style.touchAction === "none") return true;
+        const overflowY = style.overflowY;
+        if (
+          (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+          node.scrollTop > 0
+        ) {
+          return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+
+    const applyPillVisual = (distance: number, refreshing: boolean) => {
+      const pill = pullPillRef.current;
+      if (!pill) return;
+      const visible = refreshing || distance > 10;
+      const translateY = refreshing ? 8 : Math.max(-24, distance - 48);
+      pill.style.transform = `translate3d(-50%, ${translateY}px, 0)`;
+      pill.style.opacity = visible
+        ? refreshing
+          ? "1"
+          : String(Math.min(1, Math.max(0, (distance - 10) / 36)))
+        : "0";
+      pill.style.visibility = visible ? "visible" : "hidden";
+    };
+
+    const syncPhase = (next: "idle" | "pulling" | "ready" | "refreshing") => {
+      if (currentPhase === next) return;
+      currentPhase = next;
+      setPullPhase(next);
+    };
+
+    const resetPullVisual = () => {
+      activePull = 0;
+      applyPillVisual(0, false);
+      syncPhase("idle");
+    };
+
     const onTouchStart = (event: TouchEvent) => {
-      if (event.touches.length !== 1 || main.scrollTop > 0) {
+      if (pullRefreshingRef.current) {
         startY = null;
         return;
       }
-      if (window.matchMedia && !window.matchMedia("(max-width: 1023px)").matches) {
+      if (
+        event.touches.length !== 1 ||
+        main.scrollTop > 0 ||
+        window.scrollY > 0 ||
+        !isPullViewportEligible() ||
+        hasBlockingPullAncestor(event.target)
+      ) {
         startY = null;
         return;
       }
@@ -3942,59 +4024,80 @@ function WorkspaceShellContent() {
     };
 
     const onTouchMove = (event: TouchEvent) => {
-      if (startY === null || event.touches.length !== 1) return;
-      if (main.scrollTop > 0) {
+      if (pullRefreshingRef.current || startY === null || event.touches.length !== 1) return;
+      if (main.scrollTop > 0 || window.scrollY > 0) {
         startY = null;
-        if (activePull > 0) {
-          activePull = 0;
-          setPullRefreshDistance(0);
-        }
+        if (activePull > 0) resetPullVisual();
         return;
       }
       const dy = event.touches[0].clientY - startY;
       const dx = Math.abs(event.touches[0].clientX - startX);
       if (dy <= 0 || dx > dy) {
-        if (activePull > 0) {
-          activePull = 0;
-          setPullRefreshDistance(0);
-        }
+        if (activePull > 0) resetPullVisual();
         return;
       }
       activePull = Math.min(84, Math.round(dy * 0.45));
-      setPullRefreshDistance(activePull);
+      applyPillVisual(activePull, false);
+      if (activePull >= PULL_THRESHOLD) {
+        syncPhase("ready");
+      } else if (activePull > 10) {
+        syncPhase("pulling");
+      } else {
+        syncPhase("idle");
+      }
     };
 
     const onTouchEnd = () => {
-      if (startY === null) return;
+      if (pullRefreshingRef.current || startY === null) return;
       startY = null;
       const shouldRefresh = activePull >= PULL_THRESHOLD;
       activePull = 0;
-      setPullRefreshDistance(0);
       if (shouldRefresh) {
-        setPullRefreshing(true);
+        pullRefreshingRef.current = true;
+        applyPillVisual(PULL_THRESHOLD, true);
+        syncPhase("refreshing");
         void queryClient
           .invalidateQueries({
             predicate: (query) =>
               query.queryKey[0] === "workspace" && query.queryKey[1] === workspaceId,
           })
           .finally(() => {
-            window.setTimeout(() => setPullRefreshing(false), 450);
+            finishTimer = window.setTimeout(() => {
+              finishTimer = null;
+              pullRefreshingRef.current = false;
+              applyPillVisual(0, false);
+              syncPhase("idle");
+            }, 450);
           });
+      } else {
+        applyPillVisual(0, false);
+        syncPhase("idle");
       }
     };
 
+    applyPillVisual(0, false);
     main.addEventListener("touchstart", onTouchStart, { passive: true });
     main.addEventListener("touchmove", onTouchMove, { passive: true });
     main.addEventListener("touchend", onTouchEnd, { passive: true });
     main.addEventListener("touchcancel", onTouchEnd, { passive: true });
     return () => {
+      if (finishTimer !== null) window.clearTimeout(finishTimer);
+      pullRefreshingRef.current = false;
       main.removeEventListener("touchstart", onTouchStart);
       main.removeEventListener("touchmove", onTouchMove);
       main.removeEventListener("touchend", onTouchEnd);
       main.removeEventListener("touchcancel", onTouchEnd);
-      setPullRefreshDistance(0);
+      applyPillVisual(0, false);
+      setPullPhase("idle");
     };
   }, [queryClient, supportsMainPullRefresh, workspaceId]);
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute("data-mobile-tab-bar", mobileTabBarHidden ? "hidden" : "visible");
+    return () => {
+      root.removeAttribute("data-mobile-tab-bar");
+    };
+  }, [mobileTabBarHidden]);
   const lastChatStorageKey = workspaceId
     ? `learngraph:last-chat-session:${workspaceId}`
     : null;
@@ -4189,12 +4292,14 @@ function WorkspaceShellContent() {
   }, []);
   const edgeBackEnabled = isSecondaryDetailRoute(pathname);
   const handleEdgeBack = useCallback(() => {
-    if (window.history.length > 1 && locationKey !== "default") {
+    const historyIdx =
+      (window.history.state as { idx?: number } | null)?.idx ?? 0;
+    if (historyIdx > 0) {
       navigate(-1);
       return;
     }
     navigate(resolveDetailParentRoute(workspaceId, pathname));
-  }, [locationKey, navigate, pathname, workspaceId]);
+  }, [navigate, pathname, workspaceId]);
   // 全屏手势：右滑拉出左侧导航，左滑拉出右侧图谱抽屉；二级详情页左边缘右滑返回上一页。
   useMobileDrawerDrag({
     edgeBackEnabled,
@@ -4240,23 +4345,27 @@ function WorkspaceShellContent() {
         )}
         ref={mainScrollRef}
       >
-        {supportsMainPullRefresh && (pullRefreshDistance > 10 || pullRefreshing) ? (
+        {supportsMainPullRefresh ? (
           <div
+            aria-hidden={pullPhase === "idle"}
             aria-live="polite"
             className="mobile-pull-refresh-pill lg:hidden"
+            ref={pullPillRef}
             role="status"
             style={{
-              transform: `translate3d(-50%, ${pullRefreshing ? 8 : Math.max(-24, pullRefreshDistance - 48)}px, 0)`,
+              opacity: 0,
+              transform: "translate3d(-50%, -24px, 0)",
+              visibility: "hidden",
             }}
           >
             <RefreshCw
               aria-hidden="true"
-              className={cn("size-3.5", pullRefreshing && "animate-spin")}
+              className={cn("size-3.5", pullPhase === "refreshing" && "animate-spin")}
             />
             <span>
-              {pullRefreshing
+              {pullPhase === "refreshing"
                 ? translateUi("正在刷新…", "Refreshing…")
-                : pullRefreshDistance >= 64
+                : pullPhase === "ready"
                   ? translateUi("松手刷新", "Release to refresh")
                   : translateUi("下拉刷新", "Pull to refresh")}
             </span>

@@ -471,7 +471,7 @@ export const PromptInputActionAddScreenshot = ({
 
 export interface PromptInputMessage {
   text: string;
-  files: (FileUIPart & { localFile?: File })[];
+  files: (FileUIPart & { id?: string; localFile?: File })[];
 }
 
 export type PromptInputProps = Omit<

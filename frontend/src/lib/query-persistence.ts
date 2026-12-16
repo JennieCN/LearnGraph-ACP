@@ -135,7 +135,30 @@ function trimState(state: DehydratedState): DehydratedState {
   return { mutations: [], queries: kept };
 }
 
+const pausedPersistenceClients = new WeakSet<QueryClient>();
+
+/**
+ * Pause or resume writing `queryClient` snapshots to storage.
+ * Used when background RAM trimming evicts unobserved queries so a subsequent
+ * `pagehide`/`beforeunload` flush does not overwrite the full snapshot on disk.
+ */
+export function setPersistedQueryCachePaused(
+  queryClient: QueryClient,
+  paused: boolean,
+): void {
+  if (paused) {
+    pausedPersistenceClients.add(queryClient);
+  } else {
+    pausedPersistenceClients.delete(queryClient);
+  }
+}
+
+export function isPersistedQueryCachePaused(queryClient: QueryClient): boolean {
+  return pausedPersistenceClients.has(queryClient);
+}
+
 function persistQueryCache(queryClient: QueryClient): void {
+  if (pausedPersistenceClients.has(queryClient)) return;
   const scope = activeScope();
   const storage = getStorage();
   if (!scope || !storage) return;
@@ -289,14 +312,18 @@ export function startPersistedQueryCache(queryClient: QueryClient): () => void {
       clearTimeout(timer);
       timer = null;
     }
-    if (!stopped) persistQueryCache(queryClient);
+    if (!stopped && !pausedPersistenceClients.has(queryClient)) {
+      persistQueryCache(queryClient);
+    }
   };
   const schedule = () => {
-    if (stopped) return;
+    if (stopped || pausedPersistenceClients.has(queryClient)) return;
     if (timer !== null) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
-      persistQueryCache(queryClient);
+      if (!pausedPersistenceClients.has(queryClient)) {
+        persistQueryCache(queryClient);
+      }
     }, WRITE_DELAY_MS);
   };
 
@@ -317,6 +344,7 @@ export function startPersistedQueryCache(queryClient: QueryClient): () => void {
 
   return () => {
     stopped = true;
+    pausedPersistenceClients.delete(queryClient);
     if (activeFlushers.get(queryClient) === flush) {
       activeFlushers.delete(queryClient);
     }

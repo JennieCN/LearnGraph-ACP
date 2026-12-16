@@ -4,6 +4,11 @@ export interface PushConfig {
   enabled: boolean
   public_key: string | null
   subscribed_count: number
+  current_endpoint_subscribed?: boolean
+}
+
+export interface GetPushConfigOptions extends ApiRequestOptions {
+  endpoint?: string
 }
 
 export interface PushSubscriptionKeysPayload {
@@ -34,10 +39,16 @@ export interface PushTestResponse {
   sent: number
   failed: number
   removed: number
+  errors?: string[]
 }
 
-export function getPushConfig(options?: ApiRequestOptions): Promise<PushConfig> {
-  return apiClient.get<PushConfig>('/push/config', options)
+export function getPushConfig(options?: GetPushConfigOptions): Promise<PushConfig> {
+  const { endpoint, ...requestOptions } = options ?? {}
+  const path = endpoint
+    ? `/push/config?endpoint=${encodeURIComponent(endpoint)}`
+    : '/push/config'
+  const hasRequestOptions = Object.keys(requestOptions).length > 0
+  return apiClient.get<PushConfig>(path, hasRequestOptions ? requestOptions : undefined)
 }
 
 export function subscribePush(

@@ -13,6 +13,7 @@ const DEFAULT_JPEG_QUALITY = 0.84
 
 const HEIC_EXTENSION_RE = /\.(heic|heif)$/i
 const NON_RASTER_OR_ANIMATED_MIME = new Set(['image/svg+xml', 'image/gif'])
+const compressedImageFiles = new WeakSet<File>()
 
 export function isHeicImage(file: Pick<File, 'name' | 'type'>): boolean {
   const mime = (file.type || '').toLowerCase()
@@ -118,6 +119,7 @@ export async function compressImageForUpload(
   file: File,
   options: ImageCompressOptions = {},
 ): Promise<File> {
+  if (compressedImageFiles.has(file)) return file
   if (!isCompressibleImageFile(file)) return file
   if (typeof document === 'undefined') return file
 
@@ -169,10 +171,12 @@ export async function compressImageForUpload(
       return file
     }
 
-    return new File([blob], toJpegFilename(file.name), {
+    const compressed = new File([blob], toJpegFilename(file.name), {
       type: 'image/jpeg',
       lastModified: file.lastModified || Date.now(),
     })
+    compressedImageFiles.add(compressed)
+    return compressed
   } catch {
     return file
   } finally {

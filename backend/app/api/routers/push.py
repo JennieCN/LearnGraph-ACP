@@ -13,6 +13,7 @@ from app.services.web_push import (
     WebPushValidationError,
     count_user_workspace_subscriptions,
     delete_push_subscriptions,
+    is_endpoint_subscribed,
     load_or_create_vapid_keys,
     send_push_to_user_workspace,
     upsert_push_subscription,
@@ -27,6 +28,7 @@ class PushConfigResponse(BaseModel):
     enabled: bool
     public_key: str | None = None
     subscribed_count: int
+    current_endpoint_subscribed: bool = False
 
 
 class PushSubscriptionKeys(BaseModel):
@@ -62,6 +64,7 @@ class PushTestResponse(BaseModel):
     sent: int
     failed: int
     removed: int
+    errors: list[str] = Field(default_factory=list)
 
 
 @router.get("/config", response_model=PushConfigResponse)
@@ -69,17 +72,25 @@ def get_push_config(
     db: DB,
     context: CurrentWorkspace,
     settings: AppSettings,
+    endpoint: Annotated[str | None, Query(max_length=2048)] = None,
 ) -> PushConfigResponse:
     subscribed_count = count_user_workspace_subscriptions(
         db,
         user_id=context.principal.user_id,
         workspace_id=context.workspace_id,
     )
+    current_endpoint_subscribed = is_endpoint_subscribed(
+        db,
+        user_id=context.principal.user_id,
+        workspace_id=context.workspace_id,
+        endpoint=endpoint,
+    )
     if not settings.web_push_enabled:
         return PushConfigResponse(
             enabled=False,
             public_key=None,
             subscribed_count=subscribed_count,
+            current_endpoint_subscribed=current_endpoint_subscribed,
         )
     try:
         vapid = load_or_create_vapid_keys(settings)
@@ -89,11 +100,13 @@ def get_push_config(
             enabled=False,
             public_key=None,
             subscribed_count=subscribed_count,
+            current_endpoint_subscribed=current_endpoint_subscribed,
         )
     return PushConfigResponse(
         enabled=True,
         public_key=vapid.public_key_b64,
         subscribed_count=subscribed_count,
+        current_endpoint_subscribed=current_endpoint_subscribed,
     )
 
 
@@ -173,4 +186,5 @@ def send_test_push(
         sent=summary.sent,
         failed=summary.failed,
         removed=summary.removed,
+        errors=list(summary.errors),
     )

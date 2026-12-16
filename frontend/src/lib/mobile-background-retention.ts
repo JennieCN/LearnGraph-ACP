@@ -1,6 +1,9 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 
-import { flushPersistedQueryCacheNow } from "@/lib/query-persistence";
+import {
+  flushPersistedQueryCacheNow,
+  setPersistedQueryCachePaused,
+} from "@/lib/query-persistence";
 
 const MOBILE_VIEWPORT_MEDIA_QUERY = "(max-width: 1023px)";
 const STANDALONE_DISPLAY_MEDIA_QUERY = "(display-mode: standalone)";
@@ -139,12 +142,19 @@ export function installMobileBackgroundRetention(
 
   const { queryClient, onFlushState, trimDelayMs = MOBILE_BACKGROUND_TRIM_DELAY_MS } = options;
   let trimTimer: ReturnType<typeof setTimeout> | null = null;
+  let trimmedWhileHidden = false;
 
   const cancelTrimTimer = () => {
     if (trimTimer !== null) {
       clearTimeout(trimTimer);
       trimTimer = null;
     }
+  };
+
+  const restorePersistenceOnForeground = () => {
+    cancelTrimTimer();
+    trimmedWhileHidden = false;
+    setPersistedQueryCachePaused(queryClient, false);
   };
 
   const flushAllNow = () => {
@@ -156,39 +166,58 @@ export function installMobileBackgroundRetention(
     flushPersistedQueryCacheNow(queryClient);
   };
 
+  const trimForBackgroundNow = () => {
+    trimmedWhileHidden = true;
+    setPersistedQueryCachePaused(queryClient, true);
+    trimInactiveQueriesForBackground(queryClient);
+  };
+
   const onVisibilityChange = () => {
     if (!isMobileOrPwaRetentionActive()) {
-      cancelTrimTimer();
+      restorePersistenceOnForeground();
       return;
     }
 
     if (document.visibilityState === "hidden") {
-      flushAllNow();
+      if (!trimmedWhileHidden) {
+        flushAllNow();
+      }
       cancelTrimTimer();
       trimTimer = setTimeout(() => {
         trimTimer = null;
         if (document.visibilityState === "hidden" && isMobileOrPwaRetentionActive()) {
-          trimInactiveQueriesForBackground(queryClient);
+          trimForBackgroundNow();
         }
       }, trimDelayMs);
     } else {
-      cancelTrimTimer();
+      restorePersistenceOnForeground();
     }
   };
 
   const onPageHide = () => {
     if (!isMobileOrPwaRetentionActive()) return;
     cancelTrimTimer();
+    if (trimmedWhileHidden) {
+      // Cache was already persisted before background RAM trim; keep persistence
+      // paused so pagehide never overwrites localStorage with the trimmed RAM state.
+      return;
+    }
     flushAllNow();
-    trimInactiveQueriesForBackground(queryClient);
+    trimForBackgroundNow();
+  };
+
+  const onPageShow = () => {
+    restorePersistenceOnForeground();
   };
 
   document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("pageshow", onPageShow);
 
   return () => {
-    cancelTrimTimer();
+    restorePersistenceOnForeground();
     document.removeEventListener("visibilitychange", onVisibilityChange);
     window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onPageShow);
   };
 }

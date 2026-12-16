@@ -253,7 +253,7 @@ describe("pwa-route-restore", () => {
       scroller.remove();
     });
 
-    it("smoothly restores an upward reading scrollTop on chat pages when atBottom === false", () => {
+    it("restores an upward reading scrollTop immediately on chat pages when atBottom === false", () => {
       const scroller = document.createElement("div");
       scroller.setAttribute("data-conversation-scroll", "true");
       setScrollMetrics(scroller, { scrollTop: 0, scrollHeight: 2400, clientHeight: 800 });
@@ -279,8 +279,8 @@ describe("pwa-route-restore", () => {
       vi.advanceTimersByTime(100);
 
       expect(events).toHaveLength(1);
-      expect(events[0].detail).toEqual({ scrollTop: 640, smooth: true });
-      expect(scrollToSpy).toHaveBeenCalledWith({ top: 640, behavior: "smooth" });
+      expect(events[0].detail).toEqual({ scrollTop: 640, smooth: false });
+      expect(scrollToSpy).toHaveBeenCalledWith({ top: 640, behavior: "auto" });
       expect(scroller.scrollTop).toBe(640);
       expect(onRestored).toHaveBeenCalledWith(640);
 
@@ -400,6 +400,37 @@ describe("pwa-route-restore", () => {
       document.dispatchEvent(new Event("visibilitychange"));
 
       expect(readSavedScrollPosition("/w/ws-1/chat/s-live")?.scrollTop).toBe(780);
+    });
+
+    it("skips saved scroll restore on push notification chat navigation and requests scroll-to-bottom", () => {
+      setMatchMedia({ "(max-width: 1023px)": true });
+      const queryClient = new QueryClient();
+      const route = "/w/ws-1/chat/s-push";
+      saveScrollPosition(route, { scrollTop: 420, atBottom: false });
+
+      const onRestore = vi.fn();
+      const onScrollBottom = vi.fn();
+      window.addEventListener(CONVERSATION_RESTORE_SCROLL_EVENT, onRestore);
+      window.addEventListener("learngraph:conversation-scroll-bottom", onScrollBottom);
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AuthContext.Provider value={makeAuthValue()}>
+            <MemoryRouter initialEntries={[{ pathname: route, state: { fromPushNotification: true } }]}>
+              <MobileRetentionBridge queryClient={queryClient} />
+              <div data-conversation-scroll="true" />
+            </MemoryRouter>
+          </AuthContext.Provider>
+        </QueryClientProvider>,
+      );
+
+      vi.advanceTimersByTime(200);
+      expect(onRestore).not.toHaveBeenCalled();
+      expect(onScrollBottom).toHaveBeenCalledOnce();
+      expect(readSavedScrollPosition(route)).toBeNull();
+
+      window.removeEventListener(CONVERSATION_RESTORE_SCROLL_EVENT, onRestore);
+      window.removeEventListener("learngraph:conversation-scroll-bottom", onScrollBottom);
     });
   });
 });

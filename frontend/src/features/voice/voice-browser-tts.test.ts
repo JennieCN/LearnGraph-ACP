@@ -261,7 +261,56 @@ describe("browser voice output", () => {
       expect(resumed.text).toBe("from LearnGraph voice");
       resumed.onstart?.();
       resumed.onend?.();
-      expect(receipt.mock.calls.map(([r]) => r.phase)).toEqual(["started", "started", "ended"]);
+      expect(receipt.mock.calls.map(([r]) => r.phase)).toEqual(["started", "ended"]);
+    } finally {
+      player.close();
+      Object.defineProperty(navigator, "userAgent", {
+        configurable: true,
+        value: originalUserAgent,
+      });
+    }
+  });
+
+  it("avoids canceling iOS Chinese speech on brief duck without onboundary, and advances slice on mute without duplicate started", () => {
+    vi.useFakeTimers();
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15",
+    });
+    const receipt = vi.fn<(message: BrowserSpeechReceipt) => void>();
+    const player = new BrowserTTSPlayback({ ...defaultVoiceTTS, engine: "browser-native" }, receipt);
+    try {
+      player.accept({
+        action: "speak",
+        sentence_seq: 1,
+        generation_id: 0,
+        turn_id: "ios-zh-turn",
+        text: "这是一个用于测试中文语音打断与静音恢复的长句子。",
+      });
+      const first = synth.speak.mock.calls[0][0] as Utterance;
+      first.onstart?.();
+
+      // Brief duck without onboundary must NOT cancel and restart Chinese utterance from char 0.
+      player.setDucked(true);
+      expect(synth.cancel).not.toHaveBeenCalled();
+      player.setDucked(false);
+      expect(synth.speak).toHaveBeenCalledTimes(1);
+
+      // Advance 2s then explicitly mute: must cancel and resume from estimated remaining slice.
+      vi.advanceTimersByTime(2_000);
+      player.setMuted(true);
+      expect(synth.cancel).toHaveBeenCalledOnce();
+
+      player.setMuted(false);
+      expect(synth.speak).toHaveBeenCalledTimes(2);
+      const resumed = synth.speak.mock.calls[1][0] as Utterance;
+      expect(resumed.text.length).toBeLessThan("这是一个用于测试中文语音打断与静音恢复的长句子。".length);
+      expect(resumed.text.length).toBeGreaterThan(0);
+
+      resumed.onstart?.();
+      resumed.onend?.();
+      expect(receipt.mock.calls.map(([r]) => r.phase)).toEqual(["started", "ended"]);
     } finally {
       player.close();
       Object.defineProperty(navigator, "userAgent", {

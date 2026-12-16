@@ -4,8 +4,8 @@
  * resources are cache-first; local caches stay enough to reopen the UI during a
  * short outage, while API data continues to use the app's own persistence.
  */
-const SHELL_CACHE = 'learngraph-shell-v9'
-const ASSET_CACHE = 'learngraph-assets-v9'
+const SHELL_CACHE = 'learngraph-shell-v10'
+const ASSET_CACHE = 'learngraph-assets-v10'
 const MAX_CACHED_ASSETS = 240
 const ROUTES = ['/', '/auth/login', '/auth/change-password']
 const CACHEABLE_STATUS = 200
@@ -195,6 +195,45 @@ self.addEventListener('push', (event) => {
   )
 })
 
+async function requestClientSpaNavigate(client, relativeTarget, timeoutMs = 400) {
+  if (typeof MessageChannel === 'undefined') {
+    try {
+      client.postMessage({ type: 'learngraph:push-navigate', url: relativeTarget })
+      return true
+    } catch {
+      return false
+    }
+  }
+  return await new Promise((resolve) => {
+    let settled = false
+    const channel = new MessageChannel()
+    const finish = (acked) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      channel.port1.onmessage = null
+      try {
+        channel.port1.close()
+      } catch {
+        // Ignore close errors.
+      }
+      resolve(acked)
+    }
+    const timer = setTimeout(() => finish(false), timeoutMs)
+    channel.port1.onmessage = (ackEvent) => {
+      finish(Boolean(ackEvent?.data?.ok))
+    }
+    try {
+      client.postMessage(
+        { type: 'learngraph:push-navigate', url: relativeTarget },
+        [channel.port2],
+      )
+    } catch {
+      finish(false)
+    }
+  })
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
   const rawUrl = event.notification?.data?.url || '/'
@@ -224,17 +263,14 @@ self.addEventListener('notificationclick', (event) => {
       } catch {
         // Focus may fail on locked screens; still attempt navigation.
       }
-      try {
-        existing.postMessage({ type: 'learngraph:push-navigate', url: relativeTarget })
-      } catch {
-        // Best-effort SPA navigation hint.
-      }
+      const handledBySpa = await requestClientSpaNavigate(existing, relativeTarget, 400)
+      if (handledBySpa) return
       if ('navigate' in existing && existing.url !== target.href) {
         try {
           await existing.navigate(target.href)
           return
         } catch {
-          // If navigate() is restricted in standalone WebKit, postMessage handles SPA routing.
+          // If navigate() is restricted in standalone WebKit, leave the focused window intact.
         }
       }
       return

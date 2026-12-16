@@ -43,4 +43,23 @@ describe("dictation result drain", () => {
     await stopping;
     expect(onFinal).not.toHaveBeenCalled();
   });
+
+  it("closes prewarmed AudioContext when start fails or is aborted before activation", async () => {
+    const close = vi.fn().mockResolvedValue(undefined);
+    const fakeAudioContext = { state: "running", close } as unknown as AudioContext;
+    vi.mocked(startProviderDictation).mockRejectedValueOnce(new Error("Permission denied"));
+
+    await expect(
+      startDictationOrchestrator({
+        audioContext: fakeAudioContext,
+        transcribeSegment: async () => "",
+        onPartial: vi.fn(),
+        onFinal: vi.fn(),
+        onDegrade: vi.fn(),
+        onFatal: vi.fn(),
+      }),
+    ).rejects.toThrow("Permission denied");
+
+    expect(close).toHaveBeenCalledOnce();
+  });
 });

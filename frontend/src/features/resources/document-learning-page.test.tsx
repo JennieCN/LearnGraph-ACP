@@ -9,6 +9,7 @@ import { listGoals } from "@/api/goals";
 import { listProviders } from "@/api/providers";
 import { createTestQueryClient, renderWithProviders } from "@/test/render";
 import { workspaceQueryKey } from "@/lib/query-keys";
+import { readLastWorkspaceRoute, saveLastWorkspaceRoute } from "@/lib/pwa-route-restore";
 import type { FileRecord } from "@/types/files";
 import { audioStudyFile, audioStudyProvider, audioStudyTranscript } from "@/test/fixtures/audio-study";
 import { englishReadingChunks, englishReadingFile, englishReadingRevision } from "@/test/fixtures/english-reading";
@@ -420,5 +421,32 @@ describe("document learning workbench", () => {
     expect(screen.queryByRole("button", { name: "查看证据与图谱" })).not.toBeInTheDocument();
     expect(screen.queryByText("证据检索")).not.toBeInTheDocument();
     expect(screen.queryByText("从文档构建图谱")).not.toBeInTheDocument();
+  });
+
+  it("clears stale PWA remembered route and provides exit navigation when document is missing", async () => {
+    saveLastWorkspaceRoute("ws", "/w/ws/documents/deleted-doc");
+    vi.mocked(listFiles).mockResolvedValue([]);
+    vi.mocked(listFileChunks).mockResolvedValue([]);
+    vi.mocked(listDocumentRevisions).mockResolvedValue([]);
+    vi.mocked(listDocumentConceptBranches).mockResolvedValue([]);
+    vi.mocked(listProviders).mockResolvedValue([]);
+
+    renderWithProviders(
+      <Routes>
+        <Route element={<DocumentLearningPage />} path="/w/:workspaceId/documents/:fileId" />
+        <Route element={<div data-testid="sources-page">Sources</div>} path="/w/:workspaceId/sources" />
+      </Routes>,
+      { initialEntries: ["/w/ws/documents/deleted-doc"] },
+    );
+
+    expect(await screen.findByText("文档不存在或无权访问。")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(readLastWorkspaceRoute("ws")).toBeNull();
+    });
+    expect(screen.getByRole("button", { name: "打开菜单" })).toBeInTheDocument();
+    const backButtons = screen.getAllByRole("button", { name: "返回资料库" });
+    expect(backButtons.length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(backButtons[0]);
+    expect(await screen.findByTestId("sources-page")).toBeInTheDocument();
   });
 });

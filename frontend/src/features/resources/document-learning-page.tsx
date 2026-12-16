@@ -56,6 +56,7 @@ import { ApiError } from "@/api/client";
 import { createSession } from "@/api/sessions";
 import { createConceptBranch, listDocumentConceptBranches } from "@/api/sessions";
 import { workspaceQueryKey } from "@/lib/query-keys";
+import { clearLastWorkspaceRouteIfMatches } from "@/lib/pwa-route-restore";
 import { cacheCreatedSession } from "@/lib/session-queries";
 import type { Session } from "@/types/sessions";
 import { Badge } from "@/components/ui/badge";
@@ -504,6 +505,12 @@ function DocumentLearningWorkspace() {
 
   const files = useQuery({ queryKey: workspaceQueryKey(workspaceId, "files"), queryFn: () => listFiles() });
   const file = files.data?.find((item) => item.id === fileId);
+  useEffect(() => {
+    if (!workspaceId || !fileId) return;
+    if (!files.isPending && !file) {
+      clearLastWorkspaceRouteIfMatches(workspaceId, `/w/${workspaceId}/documents/${fileId}`);
+    }
+  }, [workspaceId, fileId, files.isPending, file]);
   const isPdf = Boolean(file && resolveFilePreviewKind(file.original_name, file.mime_type) === "pdf");
   const readingState = useQuery({
     queryKey: workspaceQueryKey(workspaceId, "material-reading-summary", fileId),
@@ -908,11 +915,58 @@ function DocumentLearningWorkspace() {
     if (typeof page === "number") changeReaderPage(page);
   }
 
+  const fallbackHeader = (
+    <header
+      className="document-learning-header z-20 flex items-center gap-2 border-b bg-background/95 px-3 py-2.5 backdrop-blur sm:gap-3 sm:px-4 sm:py-3"
+      style={{ paddingTop: "max(0.625rem, env(safe-area-inset-top, 0px))" }}
+    >
+      <Button
+        aria-label={translateUi("打开菜单", "Open menu")}
+        className="lg:hidden"
+        onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
+        size="icon-sm"
+        type="button"
+        variant="ghost"
+      >
+        <Menu className="size-4" />
+      </Button>
+      <Button
+        aria-label={returnToPreview ? translateUi("返回来源", "Back to source") : translateUi("返回资料库", "Back to library")}
+        className="gap-1.5"
+        onClick={returnToLibrary}
+        size="sm"
+        type="button"
+        variant="ghost"
+      >
+        <ArrowLeft className="size-4" />
+        <span>{returnToPreview ? translateUi("返回来源", "Back to source") : translateUi("返回资料库", "Back to library")}</span>
+      </Button>
+    </header>
+  );
+
   if (files.isPending || chunks.isPending) {
-    return <div className="grid min-h-[70svh] place-items-center"><LoaderCircle className="size-5 animate-spin" /></div>;
+    return (
+      <div className="document-learning-page bg-background">
+        {fallbackHeader}
+        <div className="grid flex-1 place-items-center">
+          <LoaderCircle className="size-5 animate-spin" />
+        </div>
+      </div>
+    );
   }
   if (!file) {
-    return <div className="grid min-h-[70svh] place-items-center text-sm text-muted-foreground">文档不存在或无权访问。</div>;
+    return (
+      <div className="document-learning-page bg-background">
+        {fallbackHeader}
+        <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+          <p className="text-sm text-muted-foreground">文档不存在或无权访问。</p>
+          <Button onClick={returnToLibrary} size="sm" type="button" variant="outline">
+            <ArrowLeft className="size-4" />
+            {returnToPreview ? translateUi("返回来源", "Back to source") : translateUi("返回资料库", "Back to library")}
+          </Button>
+        </div>
+      </div>
+    );
   }
 
   const capabilities = resolveFileCapabilities(

@@ -9034,10 +9034,6 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
     padding-top: calc(10px + env(safe-area-inset-top, 0px));
   }
 
-  .workspace-main--document-reader .document-reader-mobile-topbar {
-    flex: none;
-  }
-
   .workspace-main--document-reader > .workspace-route-motion {
     flex: 1 1 0;
     min-height: 0;
@@ -9355,12 +9351,14 @@ html.is-pwa-standalone body {
     font-size: max(16px, 1em) !important;
   }
 
-  /* P1: Bottom Tab Bar offset variable driven by visibility state */
+  /* P1: Bottom Tab Bar offset variable driven by visibility state (mirrored to :root for portals/banners) */
+  :root[data-mobile-tab-bar="visible"],
   .workspace-shell[data-mobile-tab-bar="visible"] {
     --mobile-tab-bar-height: 52px;
     --mobile-tab-bar-offset: calc(var(--mobile-tab-bar-height) + env(safe-area-inset-bottom, 0px));
   }
 
+  :root[data-mobile-tab-bar="hidden"],
   .workspace-shell[data-mobile-tab-bar="hidden"] {
     --mobile-tab-bar-height: 52px;
     --mobile-tab-bar-offset: 0px;
@@ -9714,7 +9712,7 @@ html.is-pwa-standalone body {
 .web-shell-update-banner {
   position: fixed;
   left: 50%;
-  bottom: calc(16px + var(--mobile-tab-bar-offset, env(safe-area-inset-bottom, 0px)));
+  bottom: calc(16px + max(var(--mobile-tab-bar-offset, 0px), env(safe-area-inset-bottom, 0px)));
   transform: translateX(-50%);
   z-index: 920;
   display: inline-flex;
@@ -9759,53 +9757,55 @@ html.is-pwa-standalone body {
   color: var(--foreground);
 }
 
-.mobile-edge-back-indicator {
-  position: fixed;
-  left: 0;
-  top: 50%;
-  z-index: 80;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 44px;
-  border-radius: 0 999px 999px 0;
-  border: 0.5px solid var(--border);
-  border-left: 0;
-  background: color-mix(in srgb, var(--popover) 92%, transparent);
-  color: var(--foreground);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  pointer-events: none;
-  opacity: clamp(0, var(--lg-edge-back-progress, 0) * 1.4, 1);
-  transform: translate3d(
-    calc(-100% + var(--lg-edge-back-progress, 0) * 100%),
-    -50%,
-    0
-  );
-  transition: transform 180ms ease-out, opacity 180ms ease-out;
-}
-html[data-edge-back-dragging="true"] .mobile-edge-back-indicator {
-  transition: none;
-}
+@media (max-width: 1023px) {
+  .mobile-edge-back-indicator {
+    position: fixed;
+    left: 0;
+    top: 50%;
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 44px;
+    border-radius: 0 999px 999px 0;
+    border: 0.5px solid var(--border);
+    border-left: 0;
+    background: color-mix(in srgb, var(--popover) 92%, transparent);
+    color: var(--foreground);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    pointer-events: none;
+    opacity: clamp(0, var(--lg-edge-back-progress, 0) * 1.4, 1);
+    transform: translate3d(
+      calc(-100% + var(--lg-edge-back-progress, 0) * 100%),
+      -50%,
+      0
+    );
+    transition: transform 180ms ease-out, opacity 180ms ease-out;
+  }
+  html[data-edge-back-dragging="true"] .mobile-edge-back-indicator {
+    transition: none;
+  }
 
-.mobile-pull-refresh-pill {
-  position: fixed;
-  top: calc(52px + env(safe-area-inset-top, 0px));
-  left: 50%;
-  z-index: 60;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border: 0.5px solid var(--border);
-  border-radius: 999px;
-  background: var(--popover);
-  color: var(--popover-foreground);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
-  font-size: 12px;
-  pointer-events: none;
+  .mobile-pull-refresh-pill {
+    position: fixed;
+    top: calc(52px + env(safe-area-inset-top, 0px));
+    left: 50%;
+    z-index: 60;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border: 0.5px solid var(--border);
+    border-radius: 999px;
+    background: var(--popover);
+    color: var(--popover-foreground);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+    font-size: 12px;
+    pointer-events: none;
+  }
 }
 
 .exercise-markdown .katex-display {

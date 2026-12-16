@@ -102,6 +102,15 @@ describe('image-upload-compress', () => {
     expect(fakeCanvas.height).toBe(1200)
     expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 1800, 1200)
     expect(bitmap.close).toHaveBeenCalledOnce()
+
+    // Passing the already-compressed File instance again must skip re-encoding via WeakSet.
+    const createBitmapSpy = vi.mocked(globalThis.createImageBitmap)
+    createBitmapSpy.mockClear()
+    toBlob.mockClear()
+    const secondPass = await compressImageForUpload(result)
+    expect(secondPass).toBe(result)
+    expect(createBitmapSpy).not.toHaveBeenCalled()
+    expect(toBlob).not.toHaveBeenCalled()
   })
 
   it('falls back safely to original file when decoding fails', async () => {

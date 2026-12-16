@@ -3762,12 +3762,15 @@ export function ChatCanvasPage() {
     starting: Promise<DictationOrchestratorHandle> | null;
     finishSpeech: (() => void) | null;
     timer: number | null;
+    startX: number;
     startY: number;
+    prewarmedAudioContext: AudioContext | null;
+    suppressMicClick: boolean;
     handle: DictationOrchestratorHandle | null;
     speech: BrowserSpeechRecognition | null;
     final: string;
     interim: string;
-  }>({ active: false, canceled: false, starting: null, finishSpeech: null, timer: null, startY: 0, handle: null, speech: null, final: "", interim: "" });
+  }>({ active: false, canceled: false, starting: null, finishSpeech: null, timer: null, startX: 0, startY: 0, prewarmedAudioContext: null, suppressMicClick: false, handle: null, speech: null, final: "", interim: "" });
   const dictationStopRequestedRef = useRef(false);
   const dictationCleanupSessionRef = useRef<DictationCleanupSession | null>(
     null,
@@ -9405,6 +9408,11 @@ ${detail.text!.trim()}` : detail.text!.trim(),
       hold.active = false;
       if (hold.timer != null) window.clearTimeout(hold.timer);
       hold.timer = null;
+      if (hold.prewarmedAudioContext) {
+        const ctx = hold.prewarmedAudioContext;
+        hold.prewarmedAudioContext = null;
+        void ctx.close().catch(() => undefined);
+      }
       hold.handle?.abort();
       hold.speech?.abort();
       hold.finishSpeech?.();
@@ -9811,14 +9819,27 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     workspaceId,
    uiLocale()]);
 
+  const releaseHoldPrewarmedAudioContext = () => {
+    const ctx = holdRef.current.prewarmedAudioContext;
+    if (!ctx) return;
+    holdRef.current.prewarmedAudioContext = null;
+    void ctx.close().catch(() => undefined);
+  };
+
   // ------------------------------------------------------------------ //
   // 长按语音条（push-to-talk）
   // ------------------------------------------------------------------ //
-  const beginHoldDictation = () => {
-    if (holdRef.current.active || isListening || holdFinalizing || dictationFinalizing || voiceBlocksComposer || sessionIsClosed || goalFlow.busy) return;
-    if (composerText.trim().length > 0) return;
+  const beginHoldDictation = (prewarmedFromGesture?: AudioContext) => {
+    if (holdRef.current.active || isListening || holdFinalizing || dictationFinalizing || voiceBlocksComposer || sessionIsClosed || goalFlow.busy) {
+      if (prewarmedFromGesture) void prewarmedFromGesture.close().catch(() => undefined);
+      return;
+    }
+    if (composerText.trim().length > 0) {
+      if (prewarmedFromGesture) void prewarmedFromGesture.close().catch(() => undefined);
+      return;
+    }
     // Each gesture owns its callbacks, including the results returned by stop().
-    const hold = { ...holdRef.current, active: true, canceled: false, starting: null as Promise<DictationOrchestratorHandle> | null, finishSpeech: null as (() => void) | null, final: "", interim: "", handle: null as DictationOrchestratorHandle | null, speech: null as BrowserSpeechRecognition | null };
+    const hold = { ...holdRef.current, active: true, canceled: false, prewarmedAudioContext: null, starting: null as Promise<DictationOrchestratorHandle> | null, finishSpeech: null as (() => void) | null, final: "", interim: "", handle: null as DictationOrchestratorHandle | null, speech: null as BrowserSpeechRecognition | null };
     holdRef.current = hold;
     lastDictationFinal = { text: "", at: 0 };
     setVoiceBarActive(true);
@@ -9835,7 +9856,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     };
     if (asrAvailable && dictationOrchestratorSupported()) {
       const language = asrLanguage !== "auto" ? asrLanguage : undefined;
-      const prewarmedAudioContext = prewarmDictationAudioContext();
+      const prewarmedAudioContext = prewarmedFromGesture ?? prewarmDictationAudioContext();
       hold.starting = startDictationOrchestrator({
         realtime: asrRealtimeConfigured && asrVadMode !== "local_only" ? {
           providerId: realtimeAudioTranscriptionProvider!.id,
@@ -9947,13 +9968,28 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     }
   };
 
-  const handleComposerPointerDown = (event: ReactPointerEvent<HTMLTextAreaElement>) => {
+  const startHoldGesture = (
+    event: ReactPointerEvent<HTMLElement>,
+    source: "textarea" | "microphone",
+  ) => {
     if (composerHasDraft || voiceBarActive || isListening || holdFinalizing || dictationFinalizing || voiceBlocksComposer || sessionIsClosed || goalFlow.busy) return;
     if (holdRef.current.timer != null) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
     if (event.pointerType !== "mouse" && event.pointerType !== "touch" && event.pointerType !== "pen") return;
+    // Touch long-press on <textarea> conflicts with iOS native Paste/Selection
+    // callout menus and loses the gesture stack after 500ms; route touch hold-to-talk
+    // through the dedicated non-selectable microphone button instead.
+    if (source === "textarea" && event.pointerType === "touch") return;
     const hold = holdRef.current;
+    hold.startX = event.clientX;
     hold.startY = event.clientY;
+    hold.suppressMicClick = false;
+    releaseHoldPrewarmedAudioContext();
+    if (asrAvailable && dictationOrchestratorSupported()) {
+      // Prewarm synchronously inside pointerdown so iOS WebKit unlocks AudioContext
+      // within the active user gesture stack before the 500ms hold timer fires.
+      hold.prewarmedAudioContext = prewarmDictationAudioContext() ?? null;
+    }
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -9961,14 +9997,26 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     }
     hold.timer = window.setTimeout(() => {
       hold.timer = null;
-      beginHoldDictation();
+      if (source === "microphone") hold.suppressMicClick = true;
+      const prewarmed = hold.prewarmedAudioContext ?? undefined;
+      hold.prewarmedAudioContext = null;
+      beginHoldDictation(prewarmed);
     }, 500);
   };
-  const handleComposerPointerUp = (event: ReactPointerEvent<HTMLTextAreaElement>) => {
+  const handleComposerPointerDown = (event: ReactPointerEvent<HTMLTextAreaElement>) => {
+    startHoldGesture(event, "textarea");
+  };
+  const handleMicPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === "touch" || event.pointerType === "pen") {
+      startHoldGesture(event, "microphone");
+    }
+  };
+  const handleComposerPointerUp = (event: ReactPointerEvent<HTMLElement>) => {
     const hold = holdRef.current;
     if (hold.timer != null) {
       window.clearTimeout(hold.timer);
       hold.timer = null;
+      releaseHoldPrewarmedAudioContext();
     }
     if (!hold.active) return;
     const swipedUp = hold.startY - event.clientY > 80;
@@ -9980,14 +10028,18 @@ ${detail.text!.trim()}` : detail.text!.trim(),
       window.clearTimeout(hold.timer);
       hold.timer = null;
     }
+    releaseHoldPrewarmedAudioContext();
     if (hold.active) endHoldDictation(false);
   };
-  const handleComposerPointerMove = (event: ReactPointerEvent<HTMLTextAreaElement>) => {
+  const handleComposerPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
     const hold = holdRef.current;
     if (!hold.active) {
-      if (hold.timer != null && Math.abs(hold.startY - event.clientY) > 12) {
+      const dx = event.clientX - hold.startX;
+      const dy = event.clientY - hold.startY;
+      if (hold.timer != null && Math.hypot(dx, dy) > 12) {
         window.clearTimeout(hold.timer);
         hold.timer = null;
+        releaseHoldPrewarmedAudioContext();
       }
       return;
     }
@@ -10937,6 +10989,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
         return [
           ...current,
           ...accepted.map((file) => ({
+            id: createUuid(),
             filename: file.name,
             localFile: file,
             mediaType: file.type || "image/jpeg",
@@ -12542,6 +12595,12 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                   }
                   if (pastedFiles.some((file) => file.type.startsWith("image/") || /\.(heic|heif)$/i.test(file.name))) {
                     event.preventDefault();
+                    const attachmentsDisabled =
+                      sessionIsClosed ||
+                      voiceBlocksComposer ||
+                      goalFlow.busy ||
+                      (generationMode === "image" && !imageEditEnabled);
+                    if (attachmentsDisabled) return;
                     void appendCompressedFilesToComposer(pastedFiles);
                     return;
                   }
@@ -12837,7 +12896,22 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                   closeSessionMutation.isPending ||
                   goalFlow.busy
                 }
-                onClick={toggleDictation}
+                onClick={() => {
+                  if (holdRef.current.suppressMicClick) {
+                    holdRef.current.suppressMicClick = false;
+                    return;
+                  }
+                  void toggleDictation();
+                }}
+                onContextMenu={(event) => {
+                  if (isPhoneLayout || holdRef.current.active || holdRef.current.timer != null) {
+                    event.preventDefault();
+                  }
+                }}
+                onPointerCancel={handleComposerPointerCancel}
+                onPointerDown={handleMicPointerDown}
+                onPointerMove={handleComposerPointerMove}
+                onPointerUp={handleComposerPointerUp}
                 tooltip={isListening ? translateUi("停止语音输入", "Stop dictation") : translateUi("语音输入", "Voice input")}
               >
                 <Mic className="size-[18px]" />

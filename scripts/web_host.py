@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import mimetypes
 import os
@@ -18,6 +19,7 @@ import socket
 import sys
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import urlparse
 
 DEFAULT_PORT = 18762
 DEFAULT_PREVIEW_PORT = 0
@@ -76,6 +78,64 @@ def _merge_no_proxy(existing: str | None) -> str:
     return ",".join(entries)
 
 
+def _parse_cors_origins(raw_origins: str | None) -> list[str]:
+    cleaned = (raw_origins or "").strip()
+    if not cleaned:
+        return []
+    if cleaned.startswith("["):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if isinstance(item, str) and item.strip()]
+        except json.JSONDecodeError:
+            pass
+    return [item.strip() for item in cleaned.split(",") if item.strip()]
+
+
+def _derive_vapid_subject_from_cors(raw_origins: str | None) -> str | None:
+    """Select the first public https:// origin from LEARNGRAPH_CORS_ORIGINS as VAPID subject."""
+    for raw_origin in _parse_cors_origins(raw_origins):
+        candidate = raw_origin.strip().rstrip("/")
+        if not candidate:
+            continue
+        parsed = urlparse(candidate)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            continue
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            continue
+        try:
+            port = parsed.port
+        except ValueError:
+            continue
+        host = parsed.hostname.casefold().rstrip(".")
+        if (
+            not host
+            or host in {"localhost", "127.0.0.1", "::1"}
+            or host.endswith(".localhost")
+            or host.endswith(".local")
+            or host.endswith(".internal")
+        ):
+            continue
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None and (
+            literal_ip.is_loopback
+            or literal_ip.is_private
+            or literal_ip.is_link_local
+            or literal_ip.is_multicast
+            or literal_ip.is_reserved
+            or literal_ip.is_unspecified
+        ):
+            continue
+        formatted_host = f"[{host}]" if ":" in host else host
+        if port is None or port == 443:
+            return f"https://{formatted_host}"
+        return f"https://{formatted_host}:{port}"
+    return None
+
+
 def build_web_environment(
     data_dir: Path,
     dist: Path,
@@ -120,6 +180,12 @@ def build_web_environment(
         ),
         "LEARNGRAPH_WEB_PUSH_ENABLED": preserved.get("LEARNGRAPH_WEB_PUSH_ENABLED") or "true",
     }
+    if not (preserved.get("LEARNGRAPH_VAPID_SUBJECT") or "").strip():
+        derived_vapid_subject = _derive_vapid_subject_from_cors(
+            preserved.get("LEARNGRAPH_CORS_ORIGINS")
+        )
+        if derived_vapid_subject:
+            updates["LEARNGRAPH_VAPID_SUBJECT"] = derived_vapid_subject
     if runtime_libs_dir.is_dir() and "LEARNGRAPH_RUNTIME_LIBS_ROOT" not in preserved:
         updates["LEARNGRAPH_RUNTIME_LIBS_ROOT"] = str(runtime_libs_dir)
     if preview_origin and not (preserved.get("LEARNGRAPH_SUBAPP_PREVIEW_ORIGIN") or "").strip():

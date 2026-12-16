@@ -447,14 +447,14 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       };
     };
 
-    /** 方向锁定那一刻才做的排除判定（只在真的开始拖时才付这笔查询成本）。 */
-    const shouldSkipGesture = (target: Element): boolean => {
+    /** 弹层与选区保护（对边缘返回与抽屉拖拽均生效）。 */
+    const isBlockedByOverlayOrSelection = (): boolean => {
       // 其它 Radix 弹层（设置、活动抽屉、附件诊断…）打开时让位。
       if (document.body.hasAttribute("data-scroll-locked")) return true;
       // 正在调整已选中的文本（拖选 / 拖拽选择手柄）时不抢手势。
       const selection = window.getSelection();
       if (selection && !selection.isCollapsed) return true;
-      return shouldIgnoreDrawerSwipe(target);
+      return false;
     };
 
     const onTouchMove = (event: TouchEvent) => {
@@ -475,14 +475,15 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
         }
         if (Math.abs(dx) < LOCK_DISTANCE) return;
         if (Math.abs(dx) < Math.abs(dy) * LOCK_SLOPE) return;
-        if (shouldSkipGesture(track.target)) {
-          // 判定为不抢手势：直接作废，也不 preventDefault，让原生滚动/拖选照常。
+        if (isBlockedByOverlayOrSelection()) {
           track.axis = "dead";
           return;
         }
         const surfaceElement = track.target.closest(`[${SURFACE_ATTR}]`);
         const surface = (surfaceElement?.getAttribute(SURFACE_ATTR) ??
           "canvas") as DrawerSurface;
+        // 二级详情页左边缘（<= 28px）右滑返回优先于画布 touch-action: none 与横向滚动容器拦截，
+        // 确保图谱画布和缩放后的 PDF/图片左边缘都能返回上一页。
         if (
           surface === "canvas" &&
           dx > 0 &&
@@ -495,6 +496,11 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
           setEdgeBackProgress(0);
           beginEdgeBackDrag();
         } else {
+          if (shouldIgnoreDrawerSwipe(track.target)) {
+            // 判定为不抢手势：直接作废，也不 preventDefault，让原生滚动/拖选照常。
+            track.axis = "dead";
+            return;
+          }
           const resolved = resolveDrag(surface, dx);
           if (!resolved) {
             track.axis = "dead";

@@ -93,16 +93,21 @@ class ImageChatService:
         session_id: str,
         status: str,
         started_monotonic: float,
+        client_detached: bool | None = None,
     ) -> None:
         try:
             from sqlalchemy.orm import sessionmaker as _sessionmaker
             from app.domain.models import ChatSession
             from app.services.web_push import schedule_chat_completion_push
 
-            client_detached = (
-                bool(self.client_detached_probe())
-                if callable(self.client_detached_probe)
-                else False
+            resolved_detached = (
+                bool(client_detached)
+                if client_detached is not None
+                else (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
             )
             elapsed_seconds = max(0.0, time.monotonic() - started_monotonic)
             session_title = None
@@ -125,7 +130,7 @@ class ImageChatService:
                 status=status,
                 session_title=session_title,
                 reply_text="图片已生成" if status == "completed" else None,
-                client_detached=client_detached,
+                client_detached=resolved_detached,
                 elapsed_seconds=elapsed_seconds,
             )
         except Exception:
@@ -937,12 +942,18 @@ class ImageChatService:
                     event_type="message.completed",
                     payload={"status": "completed", "provider_trace": trace},
                 )
-                yield self._encode(completed_event)
+                client_detached = (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
                 self._notify_turn_terminal_push(
                     session_id=session_id,
                     status="completed",
                     started_monotonic=generation_started_monotonic,
+                    client_detached=client_detached,
                 )
+                yield self._encode(completed_event)
             except _ImageCancellationRequested:
                 attempt.status = "cancelled"
                 self.images.cancel(task.id)
@@ -1090,6 +1101,11 @@ class ImageChatService:
                     },
                 )
                 sequence += 1
+                client_detached = (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
                 yield self._encode(image_failed)
                 failed = self._append_event(
                     session_id=session_id,
@@ -1106,12 +1122,13 @@ class ImageChatService:
                         },
                     },
                 )
-                yield self._encode(failed)
                 self._notify_turn_terminal_push(
                     session_id=session_id,
                     status="failed",
                     started_monotonic=generation_started_monotonic,
+                    client_detached=client_detached,
                 )
+                yield self._encode(failed)
             finally:
                 close = getattr(provider_stream, "close", None)
                 if callable(close):

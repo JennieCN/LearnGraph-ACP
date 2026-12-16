@@ -745,23 +745,34 @@ export function useConversationScrollController(): ConversationScrollController 
       setHasNewContent(false);
       const next = clamp(top, 0, maxScrollTop(element));
       markProgrammaticScroll(next);
-      if (detail?.smooth && typeof element.scrollTo === "function") {
+      if (typeof element.scrollTo === "function") {
         try {
-          element.scrollTo({ top: next, behavior: "smooth" });
+          element.scrollTo({ top: next, behavior: "auto" });
         } catch {
           element.scrollTop = next;
         }
       } else {
         element.scrollTop = next;
       }
+      if (element.scrollTop !== next) {
+        element.scrollTop = next;
+      }
       lastScrollTopRef.current = next;
       refreshAtBottom();
-      window.requestAnimationFrame(adoptManualAnchor);
+      adoptManualAnchor();
+    };
+    const onConversationScrollBottom = () => {
+      if (!scrollElementRef.current) return;
+      returnToLatest();
     };
     window.addEventListener("learngraph:conversation-jump", onConversationJump);
     window.addEventListener(
       "learngraph:conversation-restore-scroll",
       onConversationRestoreScroll,
+    );
+    window.addEventListener(
+      "learngraph:conversation-scroll-bottom",
+      onConversationScrollBottom,
     );
     return () => {
       window.removeEventListener(
@@ -772,11 +783,16 @@ export function useConversationScrollController(): ConversationScrollController 
         "learngraph:conversation-restore-scroll",
         onConversationRestoreScroll,
       );
+      window.removeEventListener(
+        "learngraph:conversation-scroll-bottom",
+        onConversationScrollBottom,
+      );
     };
   }, [
     adoptManualAnchor,
     markProgrammaticScroll,
     refreshAtBottom,
+    returnToLatest,
     scrollMessageIntoView,
     setMode,
   ]);

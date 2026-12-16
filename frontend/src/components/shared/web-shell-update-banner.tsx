@@ -59,16 +59,26 @@ export function ServiceWorkerPushBridge() {
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return
+    const sw = navigator.serviceWorker
+    if (!sw || typeof sw.addEventListener !== 'function') return
     const onMessage = (event: MessageEvent) => {
       const data = event.data as { type?: unknown; url?: unknown } | null
       if (!data || data.type !== 'learngraph:push-navigate') return
       const url = typeof data.url === 'string' ? data.url.trim() : ''
       if (!url || !url.startsWith('/')) return
-      navigate(url)
+      navigate(url, { state: { fromPushNotification: true } })
+      const ackPort = event.ports?.[0]
+      if (ackPort && typeof ackPort.postMessage === 'function') {
+        try {
+          ackPort.postMessage({ ok: true })
+        } catch {
+          // Ignore closed MessageChannel port.
+        }
+      }
     }
-    navigator.serviceWorker.addEventListener('message', onMessage)
+    sw.addEventListener('message', onMessage)
     return () => {
-      navigator.serviceWorker.removeEventListener('message', onMessage)
+      sw.removeEventListener('message', onMessage)
     }
   }, [navigate])
 

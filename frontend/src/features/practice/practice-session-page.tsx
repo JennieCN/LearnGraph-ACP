@@ -415,9 +415,11 @@ export function PracticeSessionPage() {
                       还没有完全掌握
                     </p>
                     <p className="mt-3 text-xs font-medium">你的答案：</p>
-                    <p className="mt-1 break-words text-sm">
-                      {Array.isArray(answer) ? answer.join("、") : answer}
-                    </p>
+                    <ExerciseRichText
+                      className="mt-1 text-sm leading-6"
+                      inline
+                      text={Array.isArray(answer) ? answer.join("、") : answer}
+                    />
                     <p className="mt-3 text-xs font-medium">关键问题：</p>
                     <ExerciseRichText
                       className="mt-1 text-sm leading-6"

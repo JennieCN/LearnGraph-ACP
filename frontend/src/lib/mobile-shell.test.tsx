@@ -1,5 +1,5 @@
 import { act, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   readDrawerProgress,
@@ -347,5 +347,58 @@ describe("抽屉展开标记（portal 弹层的 CSS 层级输入）", () => {
     expect(document.documentElement.getAttribute("data-drawer-open")).toBe("left");
     act(() => setDrawerLayerOpen("left", false));
     expect(document.documentElement.hasAttribute("data-drawer-open")).toBe(false);
+  });
+});
+
+describe("二级详情页左边缘右滑返回（优先于 touch-action: none）", () => {
+  it("在 touch-action: none 的图谱画布和横向滚动区左边缘右滑依然触发 onEdgeBack", () => {
+    const onEdgeBack = vi.fn();
+    function EdgeBackHarness() {
+      useMobileDrawerDrag({
+        leftAvailable: true,
+        rightAvailable: false,
+        onCommit: vi.fn(),
+        edgeBackEnabled: true,
+        onEdgeBack,
+      });
+      return (
+        <div>
+          <div
+            className="react-flow"
+            data-testid="graph-canvas"
+            style={{ touchAction: "none" }}
+          />
+          <div data-testid="zoomed-pdf" style={{ overflowX: "auto" }} />
+        </div>
+      );
+    }
+
+    const view = render(<EdgeBackHarness />);
+    const canvas = view.getByTestId("graph-canvas");
+
+    act(() => {
+      touch("touchstart", canvas, [{ identifier: 11, clientX: 12, clientY: 200 }]);
+      touch("touchmove", canvas, [{ identifier: 11, clientX: 100, clientY: 205 }]);
+      touch("touchend", canvas, [], [{ identifier: 11, clientX: 100, clientY: 205 }]);
+    });
+    expect(onEdgeBack).toHaveBeenCalledTimes(1);
+
+    // 非左边缘（startX > 28）在 touch-action: none 画布上仍被拦截，不抢画布拖拽也不触发返回。
+    act(() => {
+      touch("touchstart", canvas, [{ identifier: 12, clientX: 120, clientY: 200 }]);
+      touch("touchmove", canvas, [{ identifier: 12, clientX: 240, clientY: 205 }]);
+      touch("touchend", canvas, [], [{ identifier: 12, clientX: 240, clientY: 205 }]);
+    });
+    expect(onEdgeBack).toHaveBeenCalledTimes(1);
+
+    // 弹层打开（data-scroll-locked）时依然保护，不触发返回。
+    document.body.setAttribute("data-scroll-locked", "");
+    act(() => {
+      touch("touchstart", canvas, [{ identifier: 13, clientX: 10, clientY: 200 }]);
+      touch("touchmove", canvas, [{ identifier: 13, clientX: 110, clientY: 205 }]);
+      touch("touchend", canvas, [], [{ identifier: 13, clientX: 110, clientY: 205 }]);
+    });
+    document.body.removeAttribute("data-scroll-locked");
+    expect(onEdgeBack).toHaveBeenCalledTimes(1);
   });
 });

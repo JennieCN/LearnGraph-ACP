@@ -1,6 +1,6 @@
 const CACHE_SCRIPT = '/learngraph-sw.js'
-export const WEB_SHELL_VERSION = 'v9'
-export const WEB_SHELL_CACHE_BUSTER = '2026-12-16-ios-pwa-v9'
+export const WEB_SHELL_VERSION = 'v10'
+export const WEB_SHELL_CACHE_BUSTER = '2026-12-16-ios-pwa-v10'
 const RELOAD_GUARD_KEY = 'lg:sw-controllerchange-reloaded'
 
 export interface WebShellUpdateSnapshot {
@@ -13,6 +13,7 @@ let registrationPromise: Promise<ServiceWorkerRegistration | null> | null = null
 let controllerChangeBound = false
 let pendingUpdate = false
 let pendingUpdateMarker: string | null = null
+let observedRegistrations = new WeakSet<ServiceWorkerRegistration>()
 const updateListeners = new Set<() => void>()
 
 let cachedSnapshot: WebShellUpdateSnapshot = {
@@ -74,6 +75,8 @@ function observeRegistrationUpdates(registration: ServiceWorkerRegistration) {
   if (registration.waiting && navigator.serviceWorker?.controller) {
     markPendingUpdate(registration.waiting.scriptURL || WEB_SHELL_CACHE_BUSTER)
   }
+  if (observedRegistrations.has(registration)) return
+  observedRegistrations.add(registration)
   if (typeof registration.addEventListener !== 'function') return
   registration.addEventListener('updatefound', () => {
     const installing = registration.installing
@@ -134,7 +137,7 @@ export function registerWebShellCache(): Promise<ServiceWorkerRegistration | nul
   bindControllerChangeNotice()
 
   const pending = navigator.serviceWorker
-    .register(`${CACHE_SCRIPT}?v=${WEB_SHELL_CACHE_BUSTER}`, {
+    .register(CACHE_SCRIPT, {
       scope: '/',
       updateViaCache: 'none',
     })
@@ -167,6 +170,7 @@ export function __resetWebShellCacheForTests() {
   controllerChangeBound = false
   pendingUpdate = false
   pendingUpdateMarker = null
+  observedRegistrations = new WeakSet<ServiceWorkerRegistration>()
   cachedSnapshot = {
     hasPendingUpdate: false,
     version: WEB_SHELL_VERSION,

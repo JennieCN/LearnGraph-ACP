@@ -4061,19 +4061,25 @@ class ACPChatStreamRunner:
             )
             self.db.commit()
             terminal_event_persisted = True
-            yield self.chat._encode_event(part_completed_ev)
-            for item in extra_events:
-                yield item
-            for item in moved_events:
-                yield item
-            yield self.chat._encode_event(completed_ev)
+            client_detached = (
+                bool(self.chat.client_detached_probe())
+                if callable(self.chat.client_detached_probe)
+                else False
+            )
             self.chat._notify_turn_terminal_push(
                 session_id=session_id,
                 status="completed",
                 session_title=getattr(session, "title", None),
                 reply_text=final_text,
                 started_monotonic=generation_started_monotonic,
+                client_detached=client_detached,
             )
+            yield self.chat._encode_event(part_completed_ev)
+            for item in extra_events:
+                yield item
+            for item in moved_events:
+                yield item
+            yield self.chat._encode_event(completed_ev)
             try:
                 from app.services.queued_turns import schedule_queued_turn_drain
 
@@ -4188,14 +4194,20 @@ class ACPChatStreamRunner:
             )
             self.db.commit()
             terminal_event_persisted = True
-            yield self.chat._encode_event(failed_ev)
+            client_detached = (
+                bool(self.chat.client_detached_probe())
+                if callable(self.chat.client_detached_probe)
+                else False
+            )
             self.chat._notify_turn_terminal_push(
                 session_id=session_id,
                 status="failed",
                 session_title=None,
                 reply_text=final_text,
                 started_monotonic=generation_started_monotonic,
+                client_detached=client_detached,
             )
+            yield self.chat._encode_event(failed_ev)
         finally:
             turn_context.release_pending_acks()
 

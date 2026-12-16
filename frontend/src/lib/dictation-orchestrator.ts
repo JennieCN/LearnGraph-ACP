@@ -89,17 +89,25 @@ export function startDictationOrchestrator(
   let stopped = false;
   let aborted = false;
 
+  const closePrewarmedAudioContext = () => {
+    if (options.audioContext && options.audioContext.state !== "closed") {
+      void options.audioContext.close().catch(() => undefined);
+    }
+  };
+
   const handle: DictationOrchestratorHandle = {
     stop: async () => {
       if (stopped) return;
       stopped = true;
-      await active?.stop();
+      if (active) await active.stop();
+      else closePrewarmedAudioContext();
     },
     abort: () => {
       if (aborted) return;
       aborted = true;
       stopped = true;
-      active?.abort();
+      if (active) active.abort();
+      else closePrewarmedAudioContext();
     },
   };
 
@@ -175,7 +183,10 @@ export function startDictationOrchestrator(
         active = realtimeHandle;
       })
       .catch((error: Error & { code?: string }) => {
-        if (stopped || aborted) return;
+        if (stopped || aborted) {
+          closePrewarmedAudioContext();
+          return;
+        }
         if (isDegradableStartError(error) && attempt < MAX_REALTIME_FAILURES) {
           // 启动即失败：重试一次 WS，仍失败则降级。
           return tryRealtime(attempt + 1);
@@ -185,12 +196,21 @@ export function startDictationOrchestrator(
           return startSegmented();
         }
         // 协议/鉴权/麦克风权限类错误不可降级，直接终止（顶层 reject）。
+        closePrewarmedAudioContext();
         options.onFatal(error.message || "无法启动实时语音转写", error.code);
         return undefined;
       });
   };
 
-  return tryRealtime(1).then(() => handle);
+  return tryRealtime(1)
+    .then(() => {
+      if (!active) closePrewarmedAudioContext();
+      return handle;
+    })
+    .catch((error: unknown) => {
+      closePrewarmedAudioContext();
+      throw error;
+    });
 }
 
 /** 浏览器是否具备任一可用听写通道（供 UI 渲染语音按钮状态）。 */

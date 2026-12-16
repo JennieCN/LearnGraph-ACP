@@ -88,11 +88,13 @@ export function isIosWebKitSpeechRuntime(): boolean {
   return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
 }
 
+type QueuedSpeechCommand = BrowserSpeechCommand & { resumed?: boolean };
+
 /** Per-connection queue: canceled jobs can finish computing, but cannot reach the speakers. */
 export class BrowserTTSPlayback {
   private context: AudioContext | null = null;
   private gain: GainNode | null = null;
-  private queue: BrowserSpeechCommand[] = [];
+  private queue: QueuedSpeechCommand[] = [];
   private generation = -1;
   private floor = 0;
   private lastSequence = 0;
@@ -103,13 +105,15 @@ export class BrowserTTSPlayback {
   private muted = false;
   private closed = false;
   private stop: (() => void) | null = null;
-  private prefetched: { job: BrowserSpeechCommand; audio: Promise<PCM | null> } | null = null;
+  private prefetched: { job: QueuedSpeechCommand; audio: Promise<PCM | null> } | null = null;
   private firstPCM = true;
   private speaking = false;
-  private activeSystemJob: BrowserSpeechCommand | null = null;
+  private activeSystemJob: QueuedSpeechCommand | null = null;
   private activeSystemText = "";
   private activeSystemCharIndex = 0;
-  private iosPausedSystemJob: { job: BrowserSpeechCommand; remainingText: string } | null = null;
+  private activeSystemHasBoundary = false;
+  private activeSystemStartedAt: number | null = null;
+  private iosPausedSystemJob: { job: QueuedSpeechCommand; remainingText: string } | null = null;
   get active() { return this.speaking; }
   get blocked() { return !!this.context && this.context.state !== "running"; }
 
@@ -182,22 +186,50 @@ export class BrowserTTSPlayback {
     }
   }
 
-  private pauseNativeSafely() {
+  private estimateSpokenCharOffset(text: string): number {
+    if (!text) return 0;
+    if (this.activeSystemHasBoundary) {
+      return Math.max(0, Math.min(this.activeSystemCharIndex, text.length));
+    }
+    if (this.activeSystemStartedAt === null) return 0;
+    const elapsedSec = Math.max(0, (performance.now() - this.activeSystemStartedAt) / 1000);
+    const rate = Math.max(0.5, this.settings.rate || 1);
+    const isHan = /\p{Script=Han}/u.test(text);
+    const charsPerSec = (isHan ? 4.2 : 14) * rate;
+    const rawOffset = Math.min(text.length, Math.floor(elapsedSec * charsPerSec));
+    if (isHan || rawOffset <= 0 || rawOffset >= text.length) return rawOffset;
+    const nextSpace = text.indexOf(" ", rawOffset);
+    return nextSpace > 0 ? Math.min(text.length, nextSpace + 1) : rawOffset;
+  }
+
+  private pauseNativeSafely(reason: "duck" | "mute") {
     if (this.settings.engine !== "browser-native" || !systemVoiceSupported()) return;
     if (isIosWebKitSpeechRuntime()) {
       // iOS WebKit speechSynthesis.pause() frequently deadlocks the speech queue.
-      // Save the current position and cancel cleanly so we can resume from the
-      // remaining slice without dropping the turn.
+      // For transient ducking without reliable onboundary progress (e.g. iOS Chinese
+      // voices), avoid canceling and restarting the whole sentence from char 0;
+      // confirmed barge-in still cancels via interrupt()/cancelTurn().
       if (!this.activeSystemJob || this.iosPausedSystemJob) return;
-      const offset = Math.max(0, Math.min(this.activeSystemCharIndex, this.activeSystemText.length));
-      const remaining = this.activeSystemText.slice(offset).trim() || this.activeSystemText;
-      this.iosPausedSystemJob = { job: this.activeSystemJob, remainingText: remaining };
+      if (reason === "duck" && !this.activeSystemHasBoundary) {
+        return;
+      }
+      const offset = this.estimateSpokenCharOffset(this.activeSystemText);
+      const remaining = this.activeSystemText.slice(offset).trim();
+      const job = this.activeSystemJob;
       this.token++;
       this.busy = this.speaking = false;
       this.activeSystemJob = null;
       this.activeSystemText = "";
       this.activeSystemCharIndex = 0;
+      this.activeSystemHasBoundary = false;
+      this.activeSystemStartedAt = null;
       this.clearOutput();
+      if (remaining) {
+        this.iosPausedSystemJob = { job: { ...job, resumed: true }, remainingText: remaining };
+      } else {
+        const { text: _text, resumed: _resumed, ...identity } = job;
+        this.receipt({ ...identity, phase: "ended" });
+      }
       return;
     }
     if (this.speaking) window.speechSynthesis.pause();
@@ -209,7 +241,7 @@ export class BrowserTTSPlayback {
       if (this.iosPausedSystemJob) {
         const paused = this.iosPausedSystemJob;
         this.iosPausedSystemJob = null;
-        this.queue.unshift({ ...paused.job, text: paused.remainingText });
+        this.queue.unshift({ ...paused.job, text: paused.remainingText, resumed: true });
       }
       this.pump();
       return;
@@ -224,7 +256,8 @@ export class BrowserTTSPlayback {
     // System engines cannot change a live utterance's gain. Some browsers also
     // cannot pause a live utterance reliably; confirmed barge-in always cancels.
     if (this.settings.engine === "browser-native" && systemVoiceSupported()) {
-      if (ducked || this.muted) this.pauseNativeSafely();
+      if (this.muted) this.pauseNativeSafely("mute");
+      else if (ducked) this.pauseNativeSafely("duck");
       else this.resumeNativeSafely();
     }
     if (!ducked && !this.muted) this.pump();
@@ -235,7 +268,7 @@ export class BrowserTTSPlayback {
     this.muted = muted;
     this.applyGain();
     if (this.settings.engine === "browser-native" && systemVoiceSupported()) {
-      if (muted) this.pauseNativeSafely();
+      if (muted) this.pauseNativeSafely("mute");
       else if (!this.ducked) this.resumeNativeSafely();
     }
     if (!muted && !this.ducked) this.pump();
@@ -250,6 +283,8 @@ export class BrowserTTSPlayback {
     this.activeSystemJob = null;
     this.activeSystemText = "";
     this.activeSystemCharIndex = 0;
+    this.activeSystemHasBoundary = false;
+    this.activeSystemStartedAt = null;
     this.iosPausedSystemJob = null;
     this.clearOutput();
   }
@@ -286,18 +321,23 @@ export class BrowserTTSPlayback {
     let startedAt = 0;
     const notify = (phase: BrowserSpeechReceipt["phase"]) => {
       if (token !== this.token || this.closed) return;
-      const { text: _text, ...identity } = job;
+      const { text: _text, resumed, ...identity } = job;
       if (phase === "started") {
         if (this.speaking) return;
         this.speaking = true;
         startedAt = performance.now();
-        this.receipt({ ...identity, phase });
+        this.activeSystemStartedAt = startedAt;
+        if (!resumed) {
+          this.receipt({ ...identity, phase });
+        }
         return;
       }
       this.speaking = this.busy = false;
       this.activeSystemJob = null;
       this.activeSystemText = "";
       this.activeSystemCharIndex = 0;
+      this.activeSystemHasBoundary = false;
+      this.activeSystemStartedAt = null;
       this.clearOutput();
       this.receipt({ ...identity, phase, duration_ms: startedAt ? Math.round(performance.now() - startedAt) : undefined });
       if (phase === "failed") this.cancelTurn(job.turn_id);
@@ -313,7 +353,7 @@ export class BrowserTTSPlayback {
     } catch { notify("failed"); }
   }
 
-  private playSystem(job: BrowserSpeechCommand, notify: (phase: BrowserSpeechReceipt["phase"]) => void) {
+  private playSystem(job: QueuedSpeechCommand, notify: (phase: BrowserSpeechReceipt["phase"]) => void) {
     const text = job.text;
     if (!systemVoiceSupported()) throw new Error("System TTS unavailable");
     const synth = window.speechSynthesis;
@@ -326,6 +366,8 @@ export class BrowserTTSPlayback {
     this.activeSystemJob = job;
     this.activeSystemText = text;
     this.activeSystemCharIndex = 0;
+    this.activeSystemHasBoundary = false;
+    this.activeSystemStartedAt = null;
     const utterance = new SpeechSynthesisUtterance(text);
     if (voice) utterance.voice = voice;
     utterance.lang = voice?.lang ?? (/\p{Script=Han}/u.test(text) ? "zh-CN" : "en-US");
@@ -349,6 +391,7 @@ export class BrowserTTSPlayback {
     utterance.onboundary = (event) => {
       if (typeof event.charIndex === "number" && event.charIndex >= 0) {
         this.activeSystemCharIndex = event.charIndex;
+        this.activeSystemHasBoundary = true;
       }
     };
     utterance.onend = () => notify("ended");

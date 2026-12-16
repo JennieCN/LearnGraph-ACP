@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { Bell, BellOff, BellRing, LoaderCircle, Send, Smartphone } from 'lucide-react'
 import { toast } from '@/lib/notifications'
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
@@ -14,94 +14,166 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 
-export function useWebPushState() {
-  const [state, setState] = useState<WebPushClientState | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState(false)
-  const [testing, setTesting] = useState(false)
+interface WebPushStoreSnapshot {
+  state: WebPushClientState | null
+  loading: boolean
+  busy: boolean
+  testing: boolean
+}
 
-  const refresh = useCallback(async () => {
-    setLoading(true)
+let storeSnapshot: WebPushStoreSnapshot = {
+  state: null,
+  loading: true,
+  busy: false,
+  testing: false,
+}
+let refreshInFlight: Promise<void> | null = null
+const storeListeners = new Set<() => void>()
+
+function emitStoreChange() {
+  for (const listener of storeListeners) {
+    listener()
+  }
+}
+
+function updateStore(updater: (current: WebPushStoreSnapshot) => WebPushStoreSnapshot) {
+  storeSnapshot = updater(storeSnapshot)
+  emitStoreChange()
+}
+
+function subscribeWebPushStore(listener: () => void): () => void {
+  storeListeners.add(listener)
+  return () => {
+    storeListeners.delete(listener)
+  }
+}
+
+function getWebPushStoreSnapshot(): WebPushStoreSnapshot {
+  return storeSnapshot
+}
+
+async function refreshWebPushStore(options: { silent?: boolean } = {}): Promise<void> {
+  if (refreshInFlight) return refreshInFlight
+  const silent = Boolean(options.silent)
+  if (!silent && !storeSnapshot.state) {
+    updateStore((current) => (current.loading ? current : { ...current, loading: true }))
+  }
+  const pending: Promise<void> = (async () => {
     try {
-      setState(await loadWebPushClientState())
+      const nextState = await loadWebPushClientState()
+      updateStore((current) => ({ ...current, state: nextState, loading: false }))
     } finally {
-      setLoading(false)
+      if (storeSnapshot.loading) {
+        updateStore((current) => ({ ...current, loading: false }))
+      }
     }
+  })().finally(() => {
+    if (refreshInFlight === pending) {
+      refreshInFlight = null
+    }
+  })
+  refreshInFlight = pending
+  return pending
+}
+
+/** Reset shared Web Push UI store (for unit tests only). */
+export function __resetWebPushStoreForTests() {
+  refreshInFlight = null
+  storeSnapshot = {
+    state: null,
+    loading: true,
+    busy: false,
+    testing: false,
+  }
+  storeListeners.clear()
+}
+
+export function useWebPushState() {
+  const snapshot = useSyncExternalStore(
+    subscribeWebPushStore,
+    getWebPushStoreSnapshot,
+    getWebPushStoreSnapshot,
+  )
+
+  const refresh = useCallback((options?: { silent?: boolean }) => {
+    return refreshWebPushStore(options)
   }, [])
 
   useEffect(() => {
-    void refresh()
+    void refresh({ silent: Boolean(storeSnapshot.state) })
   }, [refresh])
 
-  const toggle = useCallback(
-    async (nextEnabled: boolean) => {
-      if (busy) return
-      setBusy(true)
-      try {
-        if (nextEnabled) {
-          const { response } = await enableWebPush({
-            config: state
-              ? {
-                  enabled: state.serverEnabled,
-                  public_key: state.publicKey,
-                  subscribed_count: state.subscribedCount,
-                }
-              : undefined,
-          })
-          setState((current) =>
-            current
-              ? {
-                  ...current,
-                  permission: 'granted',
-                  subscribed: true,
-                  subscribedCount: response.subscribed_count,
-                }
-              : current,
-          )
-          toast.success(
-            translateUi(
-              '已开启后台完成推送通知',
-              'Background completion notifications enabled',
-            ),
-          )
-        } else {
-          const response = await disableWebPush()
-          setState((current) =>
-            current
-              ? {
-                  ...current,
-                  subscribed: false,
-                  endpoint: null,
-                  subscribedCount: response.subscribed_count,
-                }
-              : current,
-          )
-          toast.message(
-            translateUi(
-              '已关闭当前设备的推送通知',
-              'Push notifications disabled for this device',
-            ),
-          )
-        }
-      } catch (error) {
-        toast.error(
-          error instanceof Error
-            ? error.message
-            : translateUi('更新推送通知失败', 'Failed to update push notifications'),
+  const toggle = useCallback(async (nextEnabled: boolean) => {
+    if (storeSnapshot.busy) return
+    updateStore((current) => ({ ...current, busy: true }))
+    try {
+      if (nextEnabled) {
+        const currentState = storeSnapshot.state
+        const { subscription, response } = await enableWebPush({
+          config: currentState
+            ? {
+                enabled: currentState.serverEnabled,
+                public_key: currentState.publicKey,
+                subscribed_count: currentState.subscribedCount,
+              }
+            : undefined,
+        })
+        updateStore((current) => ({
+          ...current,
+          state: current.state
+            ? {
+                ...current.state,
+                permission: 'granted',
+                subscribed: true,
+                endpoint: subscription.endpoint,
+                subscribedCount: response.subscribed_count,
+              }
+            : current.state,
+        }))
+        toast.success(
+          translateUi(
+            '已开启后台完成推送通知',
+            'Background completion notifications enabled',
+          ),
         )
-      } finally {
-        setBusy(false)
-        void refresh()
+      } else {
+        const response = await disableWebPush()
+        updateStore((current) => ({
+          ...current,
+          state: current.state
+            ? {
+                ...current.state,
+                subscribed: false,
+                endpoint: response.subscribed_count === 0 ? null : current.state.endpoint,
+                subscribedCount: response.subscribed_count,
+              }
+            : current.state,
+        }))
+        toast.message(
+          translateUi(
+            '已关闭当前设备的推送通知',
+            'Push notifications disabled for this device',
+          ),
+        )
       }
-    },
-    [busy, refresh, state],
-  )
+    } catch (error) {
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : translateUi('更新推送通知失败', 'Failed to update push notifications'),
+      )
+    } finally {
+      updateStore((current) => ({ ...current, busy: false }))
+      void refresh({ silent: true })
+    }
+  }, [refresh])
 
   const sendTest = useCallback(async () => {
-    if (testing) return
-    setTesting(true)
+    if (storeSnapshot.testing) return
+    updateStore((current) => ({ ...current, testing: true }))
     try {
       const result = await triggerTestWebPush()
+      const errorDetail = result.errors?.filter((item) => Boolean(item && item.trim())).join('；')
       if (result.sent > 0) {
         toast.success(
           translateUi(
@@ -111,10 +183,15 @@ export function useWebPushState() {
         )
       } else {
         toast.warning(
-          translateUi(
-            '测试通知未能送达，请确认已开启通知权限',
-            'Test notification was not delivered. Please check notification permissions.',
-          ),
+          errorDetail
+            ? translateUi(
+                `测试通知未能送达：${errorDetail}`,
+                `Test notification was not delivered: ${errorDetail}`,
+              )
+            : translateUi(
+                '测试通知未能送达，请确认已开启通知权限',
+                'Test notification was not delivered. Please check notification permissions.',
+              ),
         )
       }
     } catch (error) {
@@ -124,11 +201,19 @@ export function useWebPushState() {
           : translateUi('发送测试通知失败', 'Failed to send test notification'),
       )
     } finally {
-      setTesting(false)
+      updateStore((current) => ({ ...current, testing: false }))
     }
-  }, [testing])
+  }, [])
 
-  return { state, loading, busy, testing, refresh, toggle, sendTest }
+  return {
+    state: snapshot.state,
+    loading: snapshot.loading,
+    busy: snapshot.busy,
+    testing: snapshot.testing,
+    refresh,
+    toggle,
+    sendTest,
+  }
 }
 
 export function WebPushSettingsCard({ compact = false }: { compact?: boolean }) {
@@ -164,8 +249,8 @@ export function WebPushSettingsCard({ compact = false }: { compact?: boolean }) 
         <div className="min-w-0 flex-1">
           <SectionHeading
             description={translateUi(
-              '长任务、深度推理或定时任务在后台完成后，自动推送到当前设备锁屏通知栏。',
-              'Receive lock-screen push notifications when long runs, deep reasoning, or scheduled tasks finish in the background.',
+              '后台对话生成完成后自动推送到当前设备锁屏通知栏。',
+              'Automatically receive lock-screen push notifications when background conversation replies finish.',
             )}
             title={translateUi('后台完成推送通知', 'Background completion push notifications')}
           />

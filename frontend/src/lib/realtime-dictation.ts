@@ -82,31 +82,51 @@ function toPcm16(samples: Float32Array, sourceRate: number): ArrayBuffer {
 export async function startRealtimeDictation(
   options: RealtimeDictationOptions,
 ): Promise<RealtimeDictationHandle> {
+  const closeProvidedAudioContext = () => {
+    if (options.audioContext && options.audioContext.state !== "closed") {
+      void options.audioContext.close().catch(() => undefined);
+    }
+  };
   const token = authStore.getAccessToken();
   const workspaceId = authStore.getWorkspaceId();
-  if (!token || !workspaceId) throw new Error("当前会话未登录");
+  if (!token || !workspaceId) {
+    closeProvidedAudioContext();
+    throw new Error("当前会话未登录");
+  }
 
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+  } catch (error) {
+    closeProvidedAudioContext();
+    throw error;
+  }
 
   let audioContext: AudioContext;
-  if (options.audioContext && options.audioContext.state !== "closed") {
-    audioContext = options.audioContext;
-  } else {
-    try {
-      audioContext = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
-    } catch {
-      // 少数平台不接受 16kHz 上下文,退回默认采样率再软件重采样。
-      audioContext = new AudioContext();
+  try {
+    if (options.audioContext && options.audioContext.state !== "closed") {
+      audioContext = options.audioContext;
+    } else {
+      try {
+        audioContext = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+      } catch {
+        // 少数平台不接受 16kHz 上下文,退回默认采样率再软件重采样。
+        audioContext = new AudioContext();
+      }
     }
-  }
-  if (audioContext.state === "suspended") {
-    void audioContext.resume().catch(() => undefined);
+    if (audioContext.state === "suspended") {
+      void audioContext.resume().catch(() => undefined);
+    }
+  } catch (error) {
+    for (const track of stream.getTracks()) track.stop();
+    closeProvidedAudioContext();
+    throw error;
   }
 
   let socket: WebSocket | null = null;
@@ -227,26 +247,37 @@ export async function startRealtimeDictation(
   });
 
   // 连接就绪后再接音频管线:ScriptProcessor 输出保持静音,不会回放麦克风。
-  const source = audioContext.createMediaStreamSource(stream);
-  processor = audioContext.createScriptProcessor(FRAME_SAMPLES, 1, 1);
-  processor.onaudioprocess = (event) => {
-    // 波形音量：即使尚未 ready 也采样，保证语音条即时反馈。
-    const frame = event.inputBuffer.getChannelData(0);
-    let levelSum = 0;
-    for (let index = 0; index < frame.length; index += 1) {
-      const value = frame[index];
-      levelSum += value * value;
+  try {
+    const source = audioContext.createMediaStreamSource(stream);
+    processor = audioContext.createScriptProcessor(FRAME_SAMPLES, 1, 1);
+    processor.onaudioprocess = (event) => {
+      // 波形音量：即使尚未 ready 也采样，保证语音条即时反馈。
+      const frame = event.inputBuffer.getChannelData(0);
+      let levelSum = 0;
+      for (let index = 0; index < frame.length; index += 1) {
+        const value = frame[index];
+        levelSum += value * value;
+      }
+      options.onLevel?.(Math.min(1, Math.sqrt(levelSum / frame.length) * 4));
+      if (!ready || stopped || aborted) return;
+      const ws = socket;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      // 背压保护:缓冲积压过多时丢帧,避免断网时内存无限增长。
+      if (ws.bufferedAmount > 1_000_000) return;
+      ws.send(toPcm16(event.inputBuffer.getChannelData(0), audioContext.sampleRate));
+    };
+    source.connect(processor);
+    processor.connect(audioContext.destination);
+  } catch (error) {
+    teardown();
+    const activeSocket = socket as WebSocket | null;
+    try {
+      activeSocket?.close();
+    } catch {
+      // Ignore close error.
     }
-    options.onLevel?.(Math.min(1, Math.sqrt(levelSum / frame.length) * 4));
-    if (!ready || stopped || aborted) return;
-    const ws = socket;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    // 背压保护:缓冲积压过多时丢帧,避免断网时内存无限增长。
-    if (ws.bufferedAmount > 1_000_000) return;
-    ws.send(toPcm16(event.inputBuffer.getChannelData(0), audioContext.sampleRate));
-  };
-  source.connect(processor);
-  processor.connect(audioContext.destination);
+    throw error;
+  }
 
   for (const track of stream.getAudioTracks()) {
     track.onended = () => fatal("麦克风已断开，语音输入停止。");

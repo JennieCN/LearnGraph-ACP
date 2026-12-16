@@ -46,6 +46,7 @@ PUSH_MAX_SUBSCRIPTIONS_PER_USER = 20
 PUSH_LONG_GENERATION_THRESHOLD_SECONDS = 15.0
 PUSH_MAX_ENDPOINT_LENGTH = 2048
 PUSH_MAX_PAYLOAD_BYTES = 3072
+PUSH_HARD_MAX_PAYLOAD_BYTES = 3900
 AES128GCM_RECORD_SIZE = 4096
 
 _VAPID_FILE_LOCK = threading.Lock()
@@ -92,6 +93,7 @@ class PushDispatchSummary:
     sent: int
     failed: int
     removed: int
+    errors: tuple[str, ...] = ()
 
 
 def b64url_encode(data: bytes) -> str:
@@ -241,12 +243,39 @@ def load_or_create_vapid_keys(settings: Settings | None = None) -> VapidKeyPair:
             return generated
 
 
+def _extract_subject_host(subject: str) -> str:
+    lowered = subject.strip()
+    if lowered.lower().startswith("mailto:"):
+        address = lowered[len("mailto:") :].strip()
+        if "@" in address:
+            return address.rsplit("@", 1)[1].casefold().rstrip(".")
+        return address.casefold().rstrip(".")
+    parsed = urlparse(lowered)
+    return (parsed.hostname or "").casefold().rstrip(".")
+
+
+def _is_local_vapid_subject(subject: str) -> bool:
+    host = _extract_subject_host(subject)
+    return bool(
+        host in {"localhost", "127.0.0.1", "::1"}
+        or host.endswith(".local")
+        or host.endswith(".localhost")
+    )
+
+
 def effective_vapid_subject(settings: Settings | None = None) -> str:
     effective = settings or get_settings()
     subject = (effective.vapid_subject or "").strip()
-    if subject.startswith(("mailto:", "https://")):
-        return subject
-    return DEFAULT_VAPID_SUBJECT
+    if not subject.startswith(("mailto:", "https://")):
+        subject = DEFAULT_VAPID_SUBJECT
+    if _is_local_vapid_subject(subject):
+        logger.warning(
+            "VAPID subject %r uses a local/loopback domain; Apple Web Push (APNs) will reject "
+            ".local/localhost subjects with HTTP 403 BadJwtToken. Set LEARNGRAPH_VAPID_SUBJECT "
+            "to a public https:// origin or a valid mailto: address.",
+            subject,
+        )
+    return subject
 
 
 def _configured_fake_ip_networks(
@@ -558,17 +587,130 @@ def encrypt_aes128gcm(
     return header + ciphertext
 
 
+def _dump_notification_payload(normalized: dict[str, Any]) -> bytes:
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _shrink_payload_text_field(
+    normalized: dict[str, Any],
+    field: str,
+    target_bytes: int,
+) -> bytes:
+    """Strictly shrink a string field via binary search until UTF-8 JSON <= target_bytes."""
+    raw = _dump_notification_payload(normalized)
+    if len(raw) <= target_bytes or field not in normalized:
+        return raw
+    text = str(normalized.get(field) or "")
+    if not text:
+        return raw
+    normalized[field] = ""
+    empty_raw = _dump_notification_payload(normalized)
+    if len(empty_raw) >= target_bytes:
+        return empty_raw
+    lo, hi = 0, len(text) - 1
+    best_text = ""
+    best_raw = empty_raw
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = f"{text[:mid]}…" if mid > 0 else ""
+        normalized[field] = candidate
+        candidate_raw = _dump_notification_payload(normalized)
+        if len(candidate_raw) <= target_bytes:
+            best_text = candidate
+            best_raw = candidate_raw
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    normalized[field] = best_text
+    return best_raw
+
+
 def _encode_notification_payload(payload: dict[str, Any]) -> bytes:
+    """Encode notification JSON with guaranteed termination and <= 3900B hard cap.
+
+    Apple Web Push enforces a 4096-byte ciphertext ceiling; keeping plaintext
+    <= 3900 bytes reserves >= 196 bytes for the 86-byte RFC 8291 header,
+    1-byte record delimiter, and 16-byte AES-GCM authentication tag.
+    """
     normalized = dict(payload)
-    raw = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = _dump_notification_payload(normalized)
     if len(raw) <= PUSH_MAX_PAYLOAD_BYTES:
         return raw
-    body = str(normalized.get("body") or "")
-    while len(raw) > PUSH_MAX_PAYLOAD_BYTES and len(body) > 16:
-        body = body[: max(16, len(body) // 2)] + "…"
-        normalized["body"] = body
-        raw = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    # First pass: trim body then title towards the comfortable soft target (3072B).
+    raw = _shrink_payload_text_field(normalized, "body", PUSH_MAX_PAYLOAD_BYTES)
+    if len(raw) <= PUSH_MAX_PAYLOAD_BYTES:
+        return raw
+    raw = _shrink_payload_text_field(normalized, "title", PUSH_MAX_PAYLOAD_BYTES)
+    if len(raw) <= PUSH_HARD_MAX_PAYLOAD_BYTES:
+        return raw
+
+    # Hard-cap fallback (<= 3900B): strip non-essential keys, shrink tag, then fallback url.
+    core_keys = ("title", "body", "url", "tag")
+    normalized = {key: normalized[key] for key in core_keys if key in normalized}
+    raw = _dump_notification_payload(normalized)
+    if len(raw) <= PUSH_HARD_MAX_PAYLOAD_BYTES:
+        return raw
+
+    raw = _shrink_payload_text_field(normalized, "tag", PUSH_HARD_MAX_PAYLOAD_BYTES)
+    if len(raw) <= PUSH_HARD_MAX_PAYLOAD_BYTES:
+        return raw
+
+    if "url" in normalized:
+        normalized["url"] = "/"
+        raw = _dump_notification_payload(normalized)
+        if len(raw) <= PUSH_HARD_MAX_PAYLOAD_BYTES:
+            return raw
+
+    raw = _shrink_payload_text_field(normalized, "body", PUSH_HARD_MAX_PAYLOAD_BYTES)
+    raw = _shrink_payload_text_field(normalized, "title", PUSH_HARD_MAX_PAYLOAD_BYTES)
     return raw
+
+
+_URL_REDACT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_AUTH_TOKEN_REDACT_RE = re.compile(
+    r"(?:vapid\s+[^\s,;]+|bearer\s+\S+|(?:t|k)=[A-Za-z0-9_.-]{16,})",
+    re.IGNORECASE,
+)
+_LONG_SECRET_REDACT_RE = re.compile(r"[A-Za-z0-9_-]{40,}")
+
+
+def _redact_push_detail(text: str, *, max_len: int = 120) -> str:
+    cleaned = (text or "").replace("\r", " ").replace("\n", " ").strip()
+    if not cleaned:
+        return ""
+    cleaned = _URL_REDACT_RE.sub("[redacted-url]", cleaned)
+    cleaned = _AUTH_TOKEN_REDACT_RE.sub("[redacted-token]", cleaned)
+    cleaned = _LONG_SECRET_REDACT_RE.sub("[redacted]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def _sanitize_push_http_error(status_code: int, response_text: str | None) -> str:
+    raw = (response_text or "").strip()
+    reason = ""
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("reason", "error", "message", "title"):
+                candidate = parsed.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    reason = candidate.strip()
+                    break
+        if not reason:
+            reason = raw.splitlines()[0].strip()
+    safe_reason = _redact_push_detail(reason, max_len=120)
+    return f"HTTP {status_code}: {safe_reason}" if safe_reason else f"HTTP {status_code}"
+
+
+def _sanitize_push_exception(exc: Exception) -> str:
+    safe_msg = _redact_push_detail(str(exc), max_len=120)
+    if safe_msg:
+        return f"{type(exc).__name__}: {safe_msg}"
+    return type(exc).__name__
 
 
 def send_web_push(
@@ -583,8 +725,10 @@ def send_web_push(
 ) -> PushDeliveryResult:
     """Encrypt and POST one Web Push notification. Never raises."""
     effective = settings or get_settings()
+    endpoint_host = (urlparse(getattr(subscription, "endpoint", "") or "").hostname or "unknown").casefold()
     try:
         endpoint = validate_push_endpoint(subscription.endpoint, settings=effective)
+        endpoint_host = (urlparse(endpoint).hostname or endpoint_host).casefold()
         key_pair = vapid or load_or_create_vapid_keys(effective)
         plaintext = _encode_notification_payload(payload)
         body = encrypt_aes128gcm(plaintext, subscription.p256dh, subscription.auth)
@@ -615,15 +759,19 @@ def send_web_push(
 
         if 200 <= response.status_code < 300:
             return PushDeliveryResult(delivered=True, status_code=response.status_code)
+        err = _sanitize_push_http_error(response.status_code, response.text)
+        logger.warning(
+            "Web Push non-2xx response from host=%s: %s",
+            endpoint_host,
+            err,
+        )
         if response.status_code in (404, 410):
             return PushDeliveryResult(
                 delivered=False,
                 gone=True,
                 status_code=response.status_code,
-                error=f"HTTP {response.status_code}",
+                error=err,
             )
-        detail = (response.text or "").strip()[:200]
-        err = f"HTTP {response.status_code}" + (f": {detail}" if detail else "")
         return PushDeliveryResult(
             delivered=False,
             gone=False,
@@ -631,15 +779,16 @@ def send_web_push(
             error=err,
         )
     except Exception as exc:
-        logger.debug(
-            "Web Push delivery failed for subscription %s: %s",
-            getattr(subscription, "id", "?"),
-            exc,
+        err = _sanitize_push_exception(exc)
+        logger.warning(
+            "Web Push delivery failed for host=%s: %s",
+            endpoint_host,
+            err,
         )
         return PushDeliveryResult(
             delivered=False,
             gone=False,
-            error=f"{type(exc).__name__}: {str(exc)[:200]}",
+            error=err,
         )
 
 
@@ -657,6 +806,30 @@ def count_user_workspace_subscriptions(
             )
         )
         or 0
+    )
+
+
+def is_endpoint_subscribed(
+    db: Session,
+    *,
+    user_id: str,
+    workspace_id: str,
+    endpoint: str | None,
+) -> bool:
+    cleaned = (endpoint or "").strip()
+    if not cleaned:
+        return False
+    return (
+        db.scalar(
+            select(PushSubscription.id)
+            .where(
+                PushSubscription.user_id == user_id,
+                PushSubscription.workspace_id == workspace_id,
+                PushSubscription.endpoint == cleaned,
+            )
+            .limit(1)
+        )
+        is not None
     )
 
 
@@ -787,11 +960,19 @@ def send_push_to_user_workspace(
         vapid = load_or_create_vapid_keys(effective)
     except Exception:
         logger.warning("Failed to load VAPID keys for Web Push dispatch", exc_info=True)
-        return PushDispatchSummary(ok=False, sent=0, failed=len(subscriptions), removed=0)
+        return PushDispatchSummary(
+            ok=False,
+            sent=0,
+            failed=len(subscriptions),
+            removed=0,
+            errors=("VAPID key initialization failed",),
+        )
 
     sent = 0
     failed = 0
     removed = 0
+    errors: list[str] = []
+    seen_errors: set[str] = set()
     now = datetime.now(timezone.utc)
 
     owned_client: httpx.Client | None = None
@@ -821,7 +1002,11 @@ def send_push_to_user_workspace(
                 db.delete(sub)
             else:
                 failed += 1
-                sub.last_error = (result.error or "delivery_failed")[:512]
+                err_msg = (result.error or "delivery_failed")[:512]
+                sub.last_error = err_msg
+                if err_msg not in seen_errors:
+                    seen_errors.add(err_msg)
+                    errors.append(err_msg)
         try:
             db.commit()
         except Exception:
@@ -831,7 +1016,13 @@ def send_push_to_user_workspace(
         if owned_client is not None:
             owned_client.close()
 
-    return PushDispatchSummary(ok=sent > 0, sent=sent, failed=failed, removed=removed)
+    return PushDispatchSummary(
+        ok=sent > 0,
+        sent=sent,
+        failed=failed,
+        removed=removed,
+        errors=tuple(errors),
+    )
 
 
 def strip_markdown_preview(text: str, *, max_chars: int = 50) -> str:
@@ -914,7 +1105,11 @@ def schedule_chat_completion_push(
     client_detached: bool = False,
     elapsed_seconds: float = 0.0,
 ) -> threading.Thread | None:
-    """Trigger background Web Push notification if the user detached or generation took >= 15s.
+    """Trigger background Web Push notification only when the client is detached.
+
+    iOS WebKit requires Service Workers to display a visible notification for
+    every push event, so foreground sessions actively watching the SSE stream
+    must never be interrupted even on long generations.
 
     Never raises and never blocks the caller's SSE / DB / ACP lifecycle.
     """
@@ -924,7 +1119,7 @@ def schedule_chat_completion_push(
             return None
         if status not in {"completed", "failed"}:
             return None
-        if not client_detached and elapsed_seconds < PUSH_LONG_GENERATION_THRESHOLD_SECONDS:
+        if not client_detached:
             return None
         if not user_id or not workspace_id or not session_id:
             return None

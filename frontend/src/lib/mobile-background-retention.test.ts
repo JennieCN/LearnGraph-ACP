@@ -170,6 +170,24 @@ describe("mobile-background-retention", () => {
     const hydratedAfterTrim = new QueryClient();
     hydratePersistedQueryCache(hydratedAfterTrim);
     expect(hydratedAfterTrim.getQueryData(activeMsgKey)).toEqual([{ id: "m-active" }]);
+    expect(hydratedAfterTrim.getQueryData(inactiveMsgKey)).toEqual([{ id: "m-old" }]);
+
+    // A subsequent pagehide after RAM trim must NOT overwrite localStorage with the trimmed cache.
+    window.dispatchEvent(new Event("pagehide"));
+    const hydratedAfterPageHide = new QueryClient();
+    hydratePersistedQueryCache(hydratedAfterPageHide);
+    expect(hydratedAfterPageHide.getQueryData(inactiveMsgKey)).toEqual([{ id: "m-old" }]);
+    expect(hydratedAfterPageHide.getQueryData(graphKey)).toEqual({ nodes: [1, 2] });
+
+    // Returning visible re-enables persistence cleanly.
+    setVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    const freshKey = ["workspace", "ws-retention", "graphs", "g-fresh"];
+    queryClient.setQueryData(freshKey, { nodes: [9] });
+    vi.advanceTimersByTime(1_000);
+    const hydratedAfterVisible = new QueryClient();
+    hydratePersistedQueryCache(hydratedAfterVisible);
+    expect(hydratedAfterVisible.getQueryData(freshKey)).toEqual({ nodes: [9] });
 
     unsubscribeObserver();
     uninstall();

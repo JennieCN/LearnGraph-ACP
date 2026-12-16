@@ -37,12 +37,15 @@ from app.providers.ports.model import ModelProviderPort, ProviderStreamEvent
 from app.services.chat import ChatService
 from app.services.web_push import (
     DEFAULT_VAPID_SUBJECT,
+    PUSH_HARD_MAX_PAYLOAD_BYTES,
     PUSH_MAX_SUBSCRIPTIONS_PER_USER,
     WebPushValidationError,
+    _encode_notification_payload,
     b64url_decode,
     b64url_encode,
     build_chat_completion_payload,
     build_vapid_headers,
+    effective_vapid_subject,
     encrypt_aes128gcm,
     load_or_create_vapid_keys,
     schedule_chat_completion_push,
@@ -479,6 +482,7 @@ def test_push_http_api_lifecycle_ssrf_and_410_pruning(
         cfg_data = cfg.json()
         assert cfg_data["enabled"] is True
         assert cfg_data["subscribed_count"] == 0
+        assert cfg_data["current_endpoint_subscribed"] is False
         assert isinstance(cfg_data["public_key"], str) and "=" not in cfg_data["public_key"]
         assert len(b64url_decode(cfg_data["public_key"])) == 65
 
@@ -563,7 +567,13 @@ def test_push_http_api_lifecycle_ssrf_and_410_pruning(
 
         test_resp = client.post("/api/v1/push/test")
         assert test_resp.status_code == 200
-        assert test_resp.json() == {"ok": True, "sent": 1, "failed": 0, "removed": 1}
+        assert test_resp.json() == {
+            "ok": True,
+            "sent": 1,
+            "failed": 0,
+            "removed": 1,
+            "errors": [],
+        }
 
         # Verify ep1 payload decrypts cleanly with UA private key & has RFC 8292 headers
         ep1_req = next(r for r in captured_requests if r["url"] == ep1)
@@ -753,7 +763,10 @@ def test_chat_completion_triggers_async_push_when_detached_or_slow_and_never_bre
     assert observed_detached == [True]
 
     # 4. Push network exception must NEVER propagate or break chat completion
+    exploding_called = threading.Event()
+
     def _exploding_post(self_client, url, *, content=None, headers=None, timeout=None):
+        exploding_called.set()
         raise httpx.ConnectTimeout("simulated timeout")
 
     monkeypatch.setattr(httpx.Client, "post", _exploding_post)
@@ -773,12 +786,32 @@ def test_chat_completion_triggers_async_push_when_detached_or_slow_and_never_bre
             )
         )
         assert any("message.completed" in c for c in chunks)
+    assert exploding_called.wait(timeout=3.0)
+    # Give the worker thread a moment to finish handling the exception before swapping httpx.Client.post
+    time.sleep(0.05)
 
-    # 5. Long foreground turn (>= 15s) triggers push even with client_detached=False
+    # 5. Long foreground turn (>= 15s) with client_detached=False must NOT send push
     delivered_event.clear()
     delivered_bodies.clear()
     monkeypatch.setattr(httpx.Client, "post", _fake_post)
-    thread = schedule_chat_completion_push(
+    fg_thread = schedule_chat_completion_push(
+        session_factory=SessionFactory,
+        settings=settings,
+        user_id=user1.id,
+        workspace_id=workspace.id,
+        session_id=chat_session.id,
+        status="completed",
+        session_title="",
+        reply_text="长时间思考完成，但用户正在前台看屏幕",
+        client_detached=False,
+        elapsed_seconds=42.5,
+    )
+    assert fg_thread is None
+    assert not delivered_event.wait(timeout=0.2)
+    assert delivered_bodies == []
+
+    # 6. Detached failed turn (client_detached=True) DOES send failure push
+    bg_thread = schedule_chat_completion_push(
         session_factory=SessionFactory,
         settings=settings,
         user_id=user1.id,
@@ -787,11 +820,11 @@ def test_chat_completion_triggers_async_push_when_detached_or_slow_and_never_bre
         status="failed",
         session_title="",
         reply_text="",
-        client_detached=False,
+        client_detached=True,
         elapsed_seconds=16.2,
     )
-    assert thread is not None
-    thread.join(timeout=3.0)
+    assert bg_thread is not None
+    bg_thread.join(timeout=3.0)
     assert delivered_event.is_set()
     assert delivered_bodies[0]["title"] == "LearnGraph · 生成中断"
 
@@ -845,8 +878,372 @@ def test_web_host_environment_enables_web_push_and_passes_vapid_vars(tmp_path: P
         base_env={
             "LEARNGRAPH_VAPID_SUBJECT": "mailto:ops@example.com",
             "LEARNGRAPH_VAPID_PRIVATE_KEY": "custom-private",
+            "LEARNGRAPH_CORS_ORIGINS": "https://app.example.com",
         },
     )
     assert env["LEARNGRAPH_WEB_PUSH_ENABLED"] == "true"
     assert env["LEARNGRAPH_VAPID_SUBJECT"] == "mailto:ops@example.com"
     assert env["LEARNGRAPH_VAPID_PRIVATE_KEY"] == "custom-private"
+
+    # When LEARNGRAPH_VAPID_SUBJECT is omitted, derive the first public https:// CORS origin
+    derived_env = web_host.build_web_environment(
+        tmp_path / "data",
+        tmp_path / "dist",
+        repo_root=repo_root,
+        base_env={
+            "LEARNGRAPH_CORS_ORIGINS": (
+                "http://localhost:5173,https://localhost:8443,"
+                "https://127.0.0.1:8443,https://studio.local,"
+                "https://192.168.1.20:8443,https://app.example.com/path"
+            ),
+        },
+    )
+    assert derived_env["LEARNGRAPH_VAPID_SUBJECT"] == "https://app.example.com"
+
+    # JSON-array format LEARNGRAPH_CORS_ORIGINS is also supported
+    derived_json_env = web_host.build_web_environment(
+        tmp_path / "data",
+        tmp_path / "dist",
+        repo_root=repo_root,
+        base_env={
+            "LEARNGRAPH_CORS_ORIGINS": json.dumps(
+                ["https://dev.local", "https://notes.example.org:8443"]
+            ),
+        },
+    )
+    assert derived_json_env["LEARNGRAPH_VAPID_SUBJECT"] == "https://notes.example.org:8443"
+
+    # Local-only origins must NOT be used as VAPID subject
+    local_only_env = web_host.build_web_environment(
+        tmp_path / "data",
+        tmp_path / "dist",
+        repo_root=repo_root,
+        base_env={
+            "LEARNGRAPH_CORS_ORIGINS": "http://localhost:5173,https://box.local,https://127.0.0.1",
+        },
+    )
+    assert "LEARNGRAPH_VAPID_SUBJECT" not in local_only_env
+
+
+def test_effective_vapid_subject_warns_on_local_domains(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for local_subject in (
+        "mailto:noreply@learngraph.local",
+        "https://studio.local",
+        "https://localhost:8443",
+        "https://127.0.0.1:8443",
+    ):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.services.web_push"):
+            resolved = effective_vapid_subject(
+                Settings(
+                    env="test",
+                    storage_root=tmp_path / "storage",
+                    vapid_subject=local_subject,
+                )
+            )
+        assert resolved == local_subject
+        assert any(".local" in rec.message or "Apple Web Push" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="app.services.web_push"):
+        assert (
+            effective_vapid_subject(
+                Settings(
+                    env="test",
+                    storage_root=tmp_path / "storage",
+                    vapid_subject="https://app.example.com",
+                )
+            )
+            == "https://app.example.com"
+        )
+    assert caplog.records == []
+
+
+def test_push_test_403_logs_warning_and_returns_sanitized_errors(
+    push_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _mock_public_dns(monkeypatch, "17.57.145.10")
+    SessionFactory = push_env["SessionFactory"]
+    settings = Settings(
+        **{
+            **push_env["settings"].model_dump(),
+            "vapid_subject": "https://app.example.com",
+        }
+    )
+    user1 = push_env["user1"]
+    workspace = push_env["workspace"]
+
+    def _override_db():
+        with SessionFactory() as db:
+            yield db
+
+    def _override_workspace():
+        principal = Principal(
+            user_id=user1.id,
+            username=user1.username,
+            tenant_id=user1.tenant_id,
+            session_id="auth-sess-403",
+            display_name=user1.display_name,
+            is_system_admin=True,
+            must_change_password=False,
+        )
+        return WorkspaceContext(
+            principal=principal,
+            workspace=workspace,
+            permissions=frozenset({"workspace.read", "workspace.write", "workspace.manage"}),
+        )
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[workspace_context] = _override_workspace
+    app.dependency_overrides[current_principal] = lambda: _override_workspace().principal
+
+    secret_token_segment = "QBS9VerySecretEndpointToken1234567890abcdefXYZ"
+    endpoint = f"https://web.push.apple.com/{secret_token_segment}"
+    _, p256dh, auth_b64, _ = _generate_ua_subscription_keys()
+
+    try:
+        client = TestClient(app)
+        sub_resp = client.post(
+            "/api/v1/push/subscriptions",
+            json={
+                "endpoint": endpoint,
+                "keys": {"p256dh": p256dh, "auth": auth_b64},
+            },
+        )
+        assert sub_resp.status_code == 200
+
+        def _fake_403_post(self_client, url, *, content=None, headers=None, timeout=None):
+            return httpx.Response(
+                403,
+                text='{"reason":"BadJwtToken"}',
+                request=httpx.Request("POST", url),
+            )
+
+        monkeypatch.setattr(httpx.Client, "post", _fake_403_post)
+
+        with caplog.at_level("WARNING", logger="app.services.web_push"):
+            test_resp = client.post("/api/v1/push/test")
+
+        assert test_resp.status_code == 200
+        body = test_resp.json()
+        assert body == {
+            "ok": False,
+            "sent": 0,
+            "failed": 1,
+            "removed": 0,
+            "errors": ["HTTP 403: BadJwtToken"],
+        }
+        assert any(
+            "403" in rec.message and "web.push.apple.com" in rec.message and "BadJwtToken" in rec.message
+            for rec in caplog.records
+        )
+        # Never leak the full endpoint URL or secret token in logs or HTTP response
+        for rec in caplog.records:
+            assert secret_token_segment not in rec.message
+            assert endpoint not in rec.message
+        assert secret_token_segment not in json.dumps(body)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_encode_notification_payload_body_len_17_and_apple_4096_limit() -> None:
+    _, p256dh, auth_b64, _ = _generate_ua_subscription_keys()
+
+    # Regression: len(body) == 17 previously triggered an infinite loop when total JSON > 3072B.
+    for body_value in ("a" * 17, "中" * 17, "x" * 6000):
+        payload = {
+            "title": "超长标题-" + ("标" * 1600),
+            "body": body_value,
+            "url": "/w/ws-123/chat/" + ("u" * 4500),
+            "tag": "lg-chat-" + ("t" * 500),
+            "extra": "e" * 2000,
+        }
+        encoded = _encode_notification_payload(payload)
+        assert len(encoded) <= PUSH_HARD_MAX_PAYLOAD_BYTES
+        decoded = json.loads(encoded.decode("utf-8"))
+        assert isinstance(decoded, dict)
+
+        encrypted = encrypt_aes128gcm(encoded, p256dh, auth_b64)
+        assert len(encrypted) <= 4096
+
+
+def test_terminal_push_samples_detached_before_yielding_terminal_event(
+    push_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch, "17.57.145.10")
+    SessionFactory = push_env["SessionFactory"]
+    settings = Settings(
+        **{
+            **push_env["settings"].model_dump(),
+            "vapid_subject": "https://app.example.com",
+        }
+    )
+    user1 = push_env["user1"]
+    workspace = push_env["workspace"]
+    chat_session = push_env["chat_session"]
+
+    _, p256dh, auth_b64, _ = _generate_ua_subscription_keys()
+    with SessionFactory() as db:
+        db.add(
+            PushSubscription(
+                user_id=user1.id,
+                workspace_id=workspace.id,
+                endpoint="https://web.push.apple.com/Qrace-test",
+                p256dh=p256dh,
+                auth=auth_b64,
+            )
+        )
+        db.commit()
+
+    push_sent = threading.Event()
+
+    def _fake_post(self_client, url, *, content=None, headers=None, timeout=None):
+        push_sent.set()
+        return httpx.Response(201, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.Client, "post", _fake_post)
+
+    # Simulate client staying connected until it receives the very first terminal chunk
+    # (part.completed / message.completed), then immediately closing SSE (setting detached=True).
+    client_state = {"detached": False}
+    with SessionFactory() as db:
+        svc = ChatService(
+            db,
+            workspace.id,
+            user1.id,
+            _StubModelProvider(["前台盯屏收完立刻断连"]),
+            settings=settings,
+        )
+        svc.client_detached_probe = lambda: client_state["detached"]
+        gen = svc.create_stream(
+            chat_session.id,
+            MessageCreateRequest(content="测试完成态竞态", agent_mode=False),
+        )
+        seen_completed = False
+        for chunk in gen:
+            if (
+                ("part.completed" in chunk and "前台盯屏收完立刻断连" in chunk)
+                or "message.completed" in chunk
+            ):
+                # Immediately mark client disconnected upon receiving terminal SSE event
+                client_state["detached"] = True
+            if "message.completed" in chunk:
+                seen_completed = True
+        assert seen_completed
+
+    assert not push_sent.wait(timeout=0.3), "False-positive push fired after client received completed event"
+
+    # Same check on failure event race
+    client_state["detached"] = False
+    with SessionFactory() as db:
+        svc = ChatService(
+            db,
+            workspace.id,
+            user1.id,
+            _StubModelProvider(["部分输出"], fail=True),
+            settings=settings,
+        )
+        svc.client_detached_probe = lambda: client_state["detached"]
+        gen = svc.create_stream(
+            chat_session.id,
+            MessageCreateRequest(content="测试失败态竞态", agent_mode=False),
+        )
+        seen_failed = False
+        for chunk in gen:
+            if "part.failed" in chunk or "message.failed" in chunk:
+                client_state["detached"] = True
+            if "message.failed" in chunk:
+                seen_failed = True
+        assert seen_failed
+
+    assert not push_sent.wait(timeout=0.3), "False-positive push fired after client received failed event"
+
+
+def test_push_config_current_endpoint_subscribed_across_workspaces(
+    push_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch, "17.57.145.10")
+    SessionFactory = push_env["SessionFactory"]
+    settings = push_env["settings"]
+    user1 = push_env["user1"]
+    workspace1 = push_env["workspace"]
+    tenant = push_env["tenant"]
+
+    with SessionFactory() as db:
+        workspace2 = Workspace(
+            id=f"ws2-{uuid4().hex[:8]}",
+            tenant_id=tenant.id,
+            name="Second Push Workspace",
+            owner_user_id=user1.id,
+        )
+        db.add(workspace2)
+        db.commit()
+        db.refresh(workspace2)
+
+    active_ws = {"ws": workspace1}
+
+    def _override_db():
+        with SessionFactory() as db:
+            yield db
+
+    def _override_workspace():
+        principal = Principal(
+            user_id=user1.id,
+            username=user1.username,
+            tenant_id=user1.tenant_id,
+            session_id="auth-sess-ws",
+            display_name=user1.display_name,
+            is_system_admin=True,
+            must_change_password=False,
+        )
+        return WorkspaceContext(
+            principal=principal,
+            workspace=active_ws["ws"],
+            permissions=frozenset({"workspace.read", "workspace.write", "workspace.manage"}),
+        )
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[workspace_context] = _override_workspace
+    app.dependency_overrides[current_principal] = lambda: _override_workspace().principal
+
+    _, p256dh, auth_b64, _ = _generate_ua_subscription_keys()
+    ep_device_a = "https://web.push.apple.com/Qdevice-a"
+    ep_device_b = "https://web.push.apple.com/Qdevice-b"
+
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/v1/push/subscriptions",
+            json={"endpoint": ep_device_a, "keys": {"p256dh": p256dh, "auth": auth_b64}},
+        )
+        assert resp.status_code == 200
+
+        # Workspace 1: ep_device_a is subscribed; ep_device_b and omitted endpoint are False
+        cfg_a = client.get("/api/v1/push/config", params={"endpoint": ep_device_a}).json()
+        assert cfg_a["subscribed_count"] == 1
+        assert cfg_a["current_endpoint_subscribed"] is True
+
+        cfg_b = client.get("/api/v1/push/config", params={"endpoint": ep_device_b}).json()
+        assert cfg_b["subscribed_count"] == 1
+        assert cfg_b["current_endpoint_subscribed"] is False
+
+        cfg_none = client.get("/api/v1/push/config").json()
+        assert cfg_none["subscribed_count"] == 1
+        assert cfg_none["current_endpoint_subscribed"] is False
+
+        # Switch to Workspace 2: ep_device_a is NOT subscribed in Workspace 2
+        active_ws["ws"] = workspace2
+        cfg_ws2 = client.get("/api/v1/push/config", params={"endpoint": ep_device_a}).json()
+        assert cfg_ws2["subscribed_count"] == 0
+        assert cfg_ws2["current_endpoint_subscribed"] is False
+    finally:
+        app.dependency_overrides.clear()

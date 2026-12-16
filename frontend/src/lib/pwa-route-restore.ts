@@ -18,6 +18,7 @@ export const SCROLL_SAVE_THROTTLE_MS = 250;
 export const SCROLL_AT_BOTTOM_THRESHOLD_PX = 24;
 export const SCROLL_RESTORE_MAX_WAIT_MS = 2_500;
 export const CONVERSATION_RESTORE_SCROLL_EVENT = "learngraph:conversation-restore-scroll";
+export const CONVERSATION_SCROLL_BOTTOM_EVENT = "learngraph:conversation-scroll-bottom";
 
 const VALID_WORKSPACE_ROUTE_SEGMENTS = new Set([
   "home",
@@ -538,17 +539,20 @@ export function startScrollPositionRestore(
     if (isChat) {
       const event = new CustomEvent(CONVERSATION_RESTORE_SCROLL_EVENT, {
         cancelable: true,
-        detail: { scrollTop: targetTop, smooth: true },
+        detail: { scrollTop: targetTop, smooth: false },
       });
       window.dispatchEvent(event);
       if (!event.defaultPrevented) {
         if (typeof container.scrollTo === "function") {
           try {
-            container.scrollTo({ top: targetTop, behavior: "smooth" });
+            container.scrollTo({ top: targetTop, behavior: "auto" });
           } catch {
             container.scrollTop = targetTop;
           }
         } else {
+          container.scrollTop = targetTop;
+        }
+        if (container.scrollTop !== targetTop) {
           container.scrollTop = targetTop;
         }
       }
@@ -637,6 +641,10 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
   const location = useLocation();
   const auth = useAuth();
   const routeKey = `${location.pathname}${location.search}`;
+  const fromPushNotification = Boolean(
+    (location.state as { fromPushNotification?: unknown } | null)?.fromPushNotification,
+  );
+  const hasHandledInitialRouteRef = useRef(false);
   const stateRef = useRef({
     authenticated: auth.authenticated,
     workspaceId: auth.workspaceId,
@@ -656,10 +664,27 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
     if (!auth.authenticated || !auth.workspaceId) return;
     if (!isValidWorkspaceRoute(auth.workspaceId, routeKey)) return;
 
+    const isColdStartRoute = !hasHandledInitialRouteRef.current;
+    hasHandledInitialRouteRef.current = true;
+
     saveLastWorkspaceRoute(auth.workspaceId, routeKey);
 
     stateRef.current.userInteracted = false;
     stateRef.current.restorePending = false;
+
+    const isChat = isChatRoutePath(routeKey);
+    if (isChat && fromPushNotification) {
+      // Tapping a push notification should always jump straight to the latest
+      // message at the bottom instead of restoring an older reading offset.
+      clearSavedScrollPosition(routeKey);
+      window.dispatchEvent(new CustomEvent(CONVERSATION_SCROLL_BOTTOM_EVENT));
+      return;
+    }
+    if (isChat && !isColdStartRoute) {
+      // In-app session switches should land at the latest message naturally;
+      // only restore old chat scroll offsets on cold start.
+      return;
+    }
 
     const restore = startScrollPositionRestore(routeKey, {
       onRestored: () => {
@@ -677,7 +702,7 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
       restore.cancel();
       stateRef.current.restorePending = false;
     };
-  }, [auth.authenticated, auth.workspaceId, routeKey]);
+  }, [auth.authenticated, auth.workspaceId, fromPushNotification, location.key, routeKey]);
 
   // 2. Throttled scroll tracking + background flush & memory trimming.
   useEffect(() => {

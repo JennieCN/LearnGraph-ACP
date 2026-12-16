@@ -97,25 +97,50 @@ export function providerDictationSupported(): boolean {
 export async function startProviderDictation(
   options: ProviderDictationOptions,
 ): Promise<ProviderDictationHandle> {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
+  const closeProvidedAudioContext = () => {
+    if (options.audioContext && options.audioContext.state !== "closed") {
+      void options.audioContext.close().catch(() => undefined);
+    }
+  };
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+  } catch (error) {
+    closeProvidedAudioContext();
+    throw error;
+  }
   const mimeType = pickRecorderMimeType();
 
-  const audioContext =
-    options.audioContext && options.audioContext.state !== "closed"
-      ? options.audioContext
-      : new AudioContext();
-  if (audioContext.state === "suspended") {
-    void audioContext.resume().catch(() => undefined);
+  let audioContext: AudioContext;
+  try {
+    audioContext =
+      options.audioContext && options.audioContext.state !== "closed"
+        ? options.audioContext
+        : new AudioContext();
+    if (audioContext.state === "suspended") {
+      void audioContext.resume().catch(() => undefined);
+    }
+  } catch (error) {
+    for (const track of stream.getTracks()) track.stop();
+    closeProvidedAudioContext();
+    throw error;
   }
-  const analyser = audioContext.createAnalyser();
-  analyser.fftSize = 2048;
-  audioContext.createMediaStreamSource(stream).connect(analyser);
+  let analyser: AnalyserNode;
+  try {
+    analyser = audioContext.createAnalyser();
+    analyser.fftSize = 2048;
+    audioContext.createMediaStreamSource(stream).connect(analyser);
+  } catch (error) {
+    for (const track of stream.getTracks()) track.stop();
+    void audioContext.close().catch(() => undefined);
+    throw error;
+  }
   const samples = new Float32Array(analyser.fftSize);
 
   let recorder: MediaRecorder | null = null;
@@ -274,7 +299,12 @@ export async function startProviderDictation(
     track.onended = () => fatal("麦克风已断开，语音输入停止。");
   }
 
-  startSegment();
+  try {
+    startSegment();
+  } catch (error) {
+    teardownCapture();
+    throw error;
+  }
   vadTimer = window.setInterval(pollVad, VAD_POLL_MS);
 
   return {

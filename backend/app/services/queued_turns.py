@@ -450,6 +450,7 @@ def run_queued_turn_dispatch(job: DurableJob, worker_id: str) -> None:
                 thinking_mode=request_body.thinking_mode,
                 search_route=request_body.search_route,
             )
+            chat_svc.client_detached_probe = lambda: True
             for _chunk in chat_svc.create_stream(
                 session_id,
                 request_body,

@@ -99,7 +99,7 @@ export function ExerciseResponseInput({
           return (
             <Label
               className={cn(
-                "flex cursor-pointer items-center gap-3 rounded-xl border p-3 text-sm transition-colors hover:bg-muted/40",
+                "flex cursor-pointer items-center gap-3 rounded-xl border p-3 text-sm leading-relaxed transition-colors hover:bg-muted/40",
                 checked && "border-foreground/30 bg-muted/50",
               )}
               htmlFor={`${idPrefix}-mc-${index}`}
@@ -117,10 +117,10 @@ export function ExerciseResponseInput({
                   )
                 }
               />
-              <span className="flex flex-1 items-baseline gap-1.5 font-normal">
+              <div className="flex flex-1 items-baseline gap-1.5 font-normal leading-relaxed">
                 <span className="shrink-0 font-medium">{String.fromCharCode(65 + index)}.</span>
                 <ExerciseRichText className="flex-1" inline text={option} />
-              </span>
+              </div>
             </Label>
           );
         })}
@@ -148,7 +148,7 @@ export function ExerciseResponseInput({
             >
               <RadioGroupItem id={`${idPrefix}-sc-${index}`} value={option} />
               <Label
-                className="flex flex-1 cursor-pointer items-baseline gap-1.5 font-normal"
+                className="flex flex-1 cursor-pointer items-baseline gap-1.5 font-normal leading-relaxed"
                 htmlFor={`${idPrefix}-sc-${index}`}
               >
                 {questionType === "true_false" ? (
@@ -263,10 +263,11 @@ export function ExerciseAnswerCard({
           questionType={qtype}
         />
         {isChoice && result?.is_correct && typeof answer === "string" ? (
-          <p className="mt-2 flex items-center gap-1 text-xs text-primary">
-            <CheckCircle2 className="size-3.5" />
-            已选择：{answer}
-          </p>
+          <div className="mt-2 flex flex-wrap items-baseline gap-1 text-xs leading-relaxed text-primary">
+            <CheckCircle2 className="size-3.5 shrink-0 self-center" />
+            <span className="shrink-0">已选择：</span>
+            <ExerciseRichText className="min-w-0" inline text={answer} />
+          </div>
         ) : null}
       </div>
 
@@ -297,9 +298,10 @@ export function ExerciseAnswerCard({
             </p>
           ) : null}
           {exercise.explanation ? (
-            <p className="mt-2 text-xs leading-5 text-muted-foreground">
-              {exercise.explanation}
-            </p>
+            <ExerciseRichText
+              className="mt-2 text-xs leading-5 text-muted-foreground"
+              text={exercise.explanation}
+            />
           ) : null}
           <p className="mt-2 text-xs text-muted-foreground">
             Evidence · {result.evidence_signal_id}

@@ -1047,16 +1047,21 @@ class ChatService:
         session_title: str | None = None,
         reply_text: str | None = None,
         started_monotonic: float | None = None,
+        client_detached: bool | None = None,
     ) -> None:
         """Best-effort async Web Push dispatch on terminal chat turn completion."""
         try:
             from sqlalchemy.orm import sessionmaker as _sessionmaker
             from app.services.web_push import schedule_chat_completion_push
 
-            client_detached = (
-                bool(self.client_detached_probe())
-                if callable(self.client_detached_probe)
-                else False
+            resolved_detached = (
+                bool(client_detached)
+                if client_detached is not None
+                else (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
             )
             elapsed_seconds = (
                 max(0.0, time.monotonic() - started_monotonic)
@@ -1085,7 +1090,7 @@ class ChatService:
                 status=status,
                 session_title=resolved_title,
                 reply_text=reply_text,
-                client_detached=client_detached,
+                client_detached=resolved_detached,
                 elapsed_seconds=elapsed_seconds,
             )
         except Exception:
@@ -8967,6 +8972,7 @@ class ChatService:
 
         from app.domain.models import FetchAuthorizationRequest
 
+        generation_started_monotonic = time.monotonic()
         request = self.db.scalar(
             select(FetchAuthorizationRequest).where(
                 FetchAuthorizationRequest.id == request_id,
@@ -9222,6 +9228,18 @@ class ChatService:
             payload={"status": "completed", "provider_trace": provider_trace},
         )
         self._touch_session(session_id)
+        self._notify_turn_terminal_push(
+            session_id=session_id,
+            status="completed",
+            session_title=None,
+            reply_text=final_text,
+            started_monotonic=generation_started_monotonic,
+            client_detached=(
+                bool(self.client_detached_probe())
+                if callable(self.client_detached_probe)
+                else True
+            ),
+        )
         return {"status": "completed", "assistant_message_id": assistant_message.id}
 
     def resume_egress_generation(self, request_id: str) -> dict[str, str]:
@@ -9238,6 +9256,7 @@ class ChatService:
         """
         from app.domain.models import EgressAuthorizationRequest
 
+        generation_started_monotonic = time.monotonic()
         request = self.db.scalar(
             select(EgressAuthorizationRequest).where(
                 EgressAuthorizationRequest.id == request_id,
@@ -9439,6 +9458,18 @@ class ChatService:
             payload={"status": "completed", "provider_trace": provider_trace},
         )
         self._touch_session(session_id)
+        self._notify_turn_terminal_push(
+            session_id=session_id,
+            status="completed",
+            session_title=None,
+            reply_text=final_text,
+            started_monotonic=generation_started_monotonic,
+            client_detached=(
+                bool(self.client_detached_probe())
+                if callable(self.client_detached_probe)
+                else True
+            ),
+        )
         return {"status": "completed", "assistant_message_id": assistant_message.id}
 
     def _generate_conversation_graph_proposal(
@@ -15721,19 +15752,25 @@ class ChatService:
                     },
                 )
                 terminal_event_persisted = True
-                yield self._encode_event(text_completed)
-                for extra_completed_event in extra_completed_events:
-                    yield extra_completed_event
-                for moved_event in moved_events:
-                    yield moved_event
-                yield self._encode_event(completed)
+                client_detached = (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
                 self._notify_turn_terminal_push(
                     session_id=session_id,
                     status="completed",
                     session_title=getattr(session, "title", None),
                     reply_text=final_text,
                     started_monotonic=generation_started_monotonic,
+                    client_detached=client_detached,
                 )
+                yield self._encode_event(text_completed)
+                for extra_completed_event in extra_completed_events:
+                    yield extra_completed_event
+                for moved_event in moved_events:
+                    yield moved_event
+                yield self._encode_event(completed)
                 try:
                     from app.services.queued_turns import schedule_queued_turn_drain
 
@@ -15941,15 +15978,21 @@ class ChatService:
                     },
                 )
                 terminal_event_persisted = True
-                yield self._encode_event(text_failed)
-                yield self._encode_event(failed)
+                client_detached = (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
                 self._notify_turn_terminal_push(
                     session_id=session_id,
                     status="failed",
                     session_title=None,
                     reply_text=final_text,
                     started_monotonic=generation_started_monotonic,
+                    client_detached=client_detached,
                 )
+                yield self._encode_event(text_failed)
+                yield self._encode_event(failed)
 
         # retry_message is a generator, so return stream() would discard
         # the stream generator (StopIteration carries it as a value and
@@ -19673,19 +19716,25 @@ class ChatService:
                 )
                 sequence += 1
                 terminal_event_persisted = True
-                yield self._encode_event(part_completed_event)
-                for extra_completed_event in extra_completed_events:
-                    yield extra_completed_event
-                for moved_event in moved_events:
-                    yield moved_event
-                yield self._encode_event(completed_event)
+                client_detached = (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
                 self._notify_turn_terminal_push(
                     session_id=session_id,
                     status="completed",
                     session_title=getattr(session, "title", None),
                     reply_text=final_text,
                     started_monotonic=generation_started_monotonic,
+                    client_detached=client_detached,
                 )
+                yield self._encode_event(part_completed_event)
+                for extra_completed_event in extra_completed_events:
+                    yield extra_completed_event
+                for moved_event in moved_events:
+                    yield moved_event
+                yield self._encode_event(completed_event)
                 try:
                     from app.services.queued_turns import schedule_queued_turn_drain
 
@@ -19899,15 +19948,21 @@ class ChatService:
                     payload={"status": "failed", "error": error},
                 )
                 terminal_event_persisted = True
-                yield self._encode_event(part_failed_event)
-                yield self._encode_event(failed_event)
+                client_detached = (
+                    bool(self.client_detached_probe())
+                    if callable(self.client_detached_probe)
+                    else False
+                )
                 self._notify_turn_terminal_push(
                     session_id=session_id,
                     status="failed",
                     session_title=None,
                     reply_text=final_text,
                     started_monotonic=generation_started_monotonic,
+                    client_detached=client_detached,
                 )
+                yield self._encode_event(part_failed_event)
+                yield self._encode_event(failed_event)
 
         # ``create_stream`` is a generator, so ``return stream()`` would discard
         # the stream generator; delegate into it so its events actually reach the

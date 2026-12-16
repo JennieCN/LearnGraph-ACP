@@ -64,12 +64,38 @@ describe('web-shell-cache', () => {
     expect(second).toBe(registration)
     expect(third).toBe(registration)
     expect(register).toHaveBeenCalledTimes(1)
-    expect(WEB_SHELL_VERSION).toBe('v9')
+    expect(WEB_SHELL_VERSION).toBe('v10')
     expect(register).toHaveBeenCalledWith(
-      `/learngraph-sw.js?v=${WEB_SHELL_CACHE_BUSTER}`,
+      '/learngraph-sw.js',
       { scope: '/', updateViaCache: 'none' },
     )
     expect(update).toHaveBeenCalledTimes(2)
+  })
+
+  it('deduplicates updatefound listeners across repeated updateWebShellCache calls', async () => {
+    const addEventListener = vi.fn()
+    const update = vi.fn().mockResolvedValue(undefined)
+    const registration = {
+      update,
+      addEventListener,
+    } as unknown as ServiceWorkerRegistration
+    const register = vi.fn().mockResolvedValue(registration)
+    const sw = Object.assign(new EventTarget(), {
+      controller: null,
+      register,
+    })
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: sw,
+    })
+
+    await registerWebShellCache()
+    await updateWebShellCache()
+    await updateWebShellCache()
+    await updateWebShellCache()
+
+    expect(addEventListener).toHaveBeenCalledTimes(1)
+    expect(addEventListener).toHaveBeenCalledWith('updatefound', expect.any(Function))
   })
 
   it('clears the cached promise when registration fails so later attempts can retry', async () => {

@@ -101,15 +101,54 @@ function defaultDeviceLabel(): string {
   return 'Web Browser'
 }
 
+const SERVICE_WORKER_READY_TIMEOUT_MS = 8_000
+
+function areUint8ArraysEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false
+  for (let index = 0; index < left.byteLength; index += 1) {
+    if (left[index] !== right[index]) return false
+  }
+  return true
+}
+
+function extractApplicationServerKeyBytes(subscription: PushSubscription): Uint8Array | null {
+  const raw: unknown = subscription.options?.applicationServerKey
+  if (!raw) return null
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  }
+  return null
+}
+
+async function waitForServiceWorkerReady(
+  timeoutMs: number = SERVICE_WORKER_READY_TIMEOUT_MS,
+): Promise<ServiceWorkerRegistration | null> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null
+  const readyPromise = navigator.serviceWorker.ready
+  if (!readyPromise || typeof readyPromise.then !== 'function') return null
+
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    const result = await Promise.race<ServiceWorkerRegistration | null>([
+      readyPromise.catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs)
+      }),
+    ])
+    return result
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
 async function resolveServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null
   const registered = await registerWebShellCache()
-  if (registered) return registered
-  try {
-    return await navigator.serviceWorker.ready
-  } catch {
-    return null
-  }
+  if (registered?.active) return registered
+  const ready = await waitForServiceWorkerReady()
+  if (ready) return ready
+  return registered?.active ? registered : null
 }
 
 export async function getCurrentPushSubscription(): Promise<PushSubscription | null> {
@@ -143,21 +182,26 @@ export async function loadWebPushClientState(): Promise<WebPushClientState> {
   const iosNeedsHomeScreen = needsIosHomeScreenForPush()
   const supported = isWebPushSupported()
   const permission = getNotificationPermission()
+  const subscription = supported ? await getCurrentPushSubscription() : null
 
   let config: PushConfig = { enabled: false, public_key: null, subscribed_count: 0 }
   try {
-    config = await getPushConfig()
+    config = await getPushConfig(
+      subscription?.endpoint ? { endpoint: subscription.endpoint } : undefined,
+    )
   } catch {
     // Keep safe defaults when offline or backend route is unavailable.
   }
 
-  const subscription = supported ? await getCurrentPushSubscription() : null
+  const subscribed =
+    Boolean(subscription) &&
+    (config.current_endpoint_subscribed ?? config.subscribed_count > 0)
 
   return {
     supported,
     iosNeedsHomeScreen,
     permission,
-    subscribed: Boolean(subscription),
+    subscribed,
     endpoint: subscription?.endpoint ?? null,
     serverEnabled: Boolean(config.enabled && config.public_key),
     publicKey: config.public_key ?? null,
@@ -199,23 +243,42 @@ export async function enableWebPush(options: {
     throw new Error('Service Worker 尚未就绪，请刷新页面后重试。')
   }
 
+  const expectedKeyBytes = urlBase64ToUint8Array(config.public_key)
   let subscription = await registration.pushManager.getSubscription()
+  let createdNewSubscription = false
+
+  if (subscription) {
+    const existingKeyBytes = extractApplicationServerKeyBytes(subscription)
+    if (existingKeyBytes && !areUint8ArraysEqual(existingKeyBytes, expectedKeyBytes)) {
+      await subscription.unsubscribe().catch(() => undefined)
+      subscription = null
+    }
+  }
+
   if (!subscription) {
     subscription = await registration.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(config.public_key),
+      applicationServerKey: expectedKeyBytes,
     })
+    createdNewSubscription = true
   }
 
-  const keys = extractSubscriptionKeys(subscription)
-  const response = await subscribePush({
-    endpoint: subscription.endpoint,
-    keys,
-    device_label: options.deviceLabel ?? defaultDeviceLabel(),
-    user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
-  })
+  try {
+    const keys = extractSubscriptionKeys(subscription)
+    const response = await subscribePush({
+      endpoint: subscription.endpoint,
+      keys,
+      device_label: options.deviceLabel ?? defaultDeviceLabel(),
+      user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+    })
 
-  return { subscription, response }
+    return { subscription, response }
+  } catch (error) {
+    if (createdNewSubscription) {
+      await subscription.unsubscribe().catch(() => undefined)
+    }
+    throw error
+  }
 }
 
 export async function disableWebPush(): Promise<PushUnsubscribeResponse> {
@@ -223,15 +286,19 @@ export async function disableWebPush(): Promise<PushUnsubscribeResponse> {
   const endpoint = subscription?.endpoint
   let response: PushUnsubscribeResponse = { ok: true, subscribed_count: 0 }
   if (endpoint) {
+    let shouldUnsubscribeBrowser = true
     try {
       response = await unsubscribePush({ endpoint })
+      shouldUnsubscribeBrowser = response.subscribed_count === 0
     } catch {
       // Proceed with local unsubscribe even if server record is already gone.
     }
-    try {
-      await subscription.unsubscribe()
-    } catch {
-      // Ignore browser unsubscribe errors.
+    if (shouldUnsubscribeBrowser) {
+      try {
+        await subscription.unsubscribe()
+      } catch {
+        // Ignore browser unsubscribe errors.
+      }
     }
   }
   return response

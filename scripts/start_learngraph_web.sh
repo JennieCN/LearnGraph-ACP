@@ -361,8 +361,42 @@ build_host_args() {
   fi
 }
 
+merge_no_proxy() {
+  local raw="${1:-}"
+  local out="127.0.0.1,localhost"
+  local entry
+  IFS=',' read -r -a parts <<< "$raw"
+  for entry in "${parts[@]}"; do
+    entry="${entry#"${entry%%[![:space:]]*}"}"
+    entry="${entry%"${entry##*[![:space:]]}"}"
+    [[ -z "$entry" ]] && continue
+    case ",$out," in
+      *",$entry,"*) ;;
+      *) out="${out},${entry}" ;;
+    esac
+  done
+  echo "$out"
+}
+
+is_codeg_mitm_proxy() {
+  local val="${1:-}"
+  case "$val" in
+    *codeg*|*antigravity-cli*)
+      return 0
+      ;;
+  esac
+  case "${SSL_CERT_FILE:-}${REQUESTS_CA_BUNDLE:-}${NODE_EXTRA_CA_CERTS:-}" in
+    *codeg*|*antigravity-cli*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 build_clean_env_args() {
   local clean_path="$1"
+  local merged_no_proxy
+  merged_no_proxy="$(merge_no_proxy "${NO_PROXY:-${no_proxy:-}}")"
   ENV_ARGS=(
     "HOME=$HOME"
     "USER=${USER:-$(id -un)}"
@@ -371,8 +405,8 @@ build_clean_env_args() {
     "PATH=$clean_path"
     "TMPDIR=$CLEAN_TMPDIR"
     "LANG=${LANG:-zh_CN.UTF-8}"
-    "NO_PROXY=127.0.0.1,localhost"
-    "no_proxy=127.0.0.1,localhost"
+    "NO_PROXY=$merged_no_proxy"
+    "no_proxy=$merged_no_proxy"
     "PYTHONPATH=$BACKEND_DIR"
     "LEARNGRAPH_SSRF_FAKE_IP_RANGES=${LEARNGRAPH_SSRF_FAKE_IP_RANGES:-198.18.0.0/15}"
   )
@@ -380,6 +414,15 @@ build_clean_env_args() {
   if [[ -n "${SSH_AUTH_SOCK:-}" && "$SSH_AUTH_SOCK" != *"codeg-acp"* ]]; then
     ENV_ARGS+=("SSH_AUTH_SOCK=$SSH_AUTH_SOCK")
   fi
+
+  # 按需透传外层 HTTP/HTTPS 代理（跳过 codeg 临时 MITM 环境，且保留 NO_PROXY=127.0.0.1,localhost）
+  local proxy_var proxy_val
+  for proxy_var in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy; do
+    proxy_val="${!proxy_var:-}"
+    if [[ -n "$proxy_val" ]] && ! is_codeg_mitm_proxy "$proxy_val"; then
+      ENV_ARGS+=("${proxy_var}=${proxy_val}")
+    fi
+  done
 
   # 透传 LEARNGRAPH_ACP_*、LEARNGRAPH_KEYRING_*、LEARNGRAPH_MASTER_KEY* 及安全配置覆盖项
   local var_name
@@ -454,6 +497,28 @@ passthrough_prefixes = (
     "LEARNGRAPH_VAPID_",
 )
 
+def _merge_no_proxy(existing: str) -> str:
+    entries = ["127.0.0.1", "localhost"]
+    for item in (existing or "").split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in entries:
+            entries.append(cleaned)
+    return ",".join(entries)
+
+
+def _is_codeg_mitm_proxy(val: str) -> bool:
+    lowered = val.lower()
+    if "codeg" in lowered or "antigravity-cli" in lowered:
+        return True
+    for cert_key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+        cert_val = (os.environ.get(cert_key) or "").lower()
+        if "codeg" in cert_val or "antigravity-cli" in cert_val:
+            return True
+    return False
+
+
+merged_no_proxy = _merge_no_proxy(os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "")
+
 clean_env = {
     "HOME": os.environ.get("HOME", ""),
     "USER": os.environ.get("USER", ""),
@@ -462,8 +527,8 @@ clean_env = {
     "PATH": clean_path,
     "TMPDIR": clean_tmpdir,
     "LANG": os.environ.get("LANG", "zh_CN.UTF-8"),
-    "NO_PROXY": "127.0.0.1,localhost",
-    "no_proxy": "127.0.0.1,localhost",
+    "NO_PROXY": merged_no_proxy,
+    "no_proxy": merged_no_proxy,
     "PYTHONPATH": backend_dir,
     "LEARNGRAPH_SSRF_FAKE_IP_RANGES": os.environ.get(
         "LEARNGRAPH_SSRF_FAKE_IP_RANGES", "198.18.0.0/15"
@@ -473,6 +538,10 @@ for key in ("__CF_USER_TEXT_ENCODING", "SSH_AUTH_SOCK"):
     val = os.environ.get(key)
     if val and "codeg-acp" not in val:
         clean_env[key] = val
+for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+    proxy_val = (os.environ.get(proxy_key) or "").strip()
+    if proxy_val and not _is_codeg_mitm_proxy(proxy_val):
+        clean_env[proxy_key] = proxy_val
 for key, val in os.environ.items():
     if key in passthrough_exact or any(key.startswith(p) for p in passthrough_prefixes):
         clean_env[key] = val
