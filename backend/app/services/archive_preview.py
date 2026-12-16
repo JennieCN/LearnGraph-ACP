@@ -67,7 +67,9 @@ def open_archive(storage, key: str, size: int, *, max_size: int, max_entries: in
 
 
 def safe_entry(info):
-    name = info.orig_filename
+    from app.services.zip_archive import decode_zip_filename
+
+    name = decode_zip_filename(info)
     parts = name.removesuffix("/").split("/")
     return (len(name) <= 1024 and len(parts) <= 32 and not any(ord(c) < 32 for c in name)
             and "\\" not in name and ":" not in name and not any(p in {"", ".", ".."} for p in parts)
@@ -75,6 +77,8 @@ def safe_entry(info):
 
 
 def read_entry(archive, index: int, deadline: float, limit: int):
+    from app.services.zip_archive import ENCRYPTED_ZIP_MESSAGE, decode_zip_filename
+
     entries = archive.infolist()
     if not 0 <= index < len(entries) or not safe_entry(entries[index]) or entries[index].is_dir():
         raise AppError(404, "archive_entry_unavailable", "压缩包条目不存在或不可读取。")
@@ -82,7 +86,9 @@ def read_entry(archive, index: int, deadline: float, limit: int):
     if (info.file_size > limit or info.compress_size > limit or
             info.file_size > max(64 * 1024, info.compress_size * 200)):
         raise AppError(413, "archive_member_limit", "条目大小或压缩率超过限制，请下载原包查看。")
-    if info.flag_bits & 1 or info.compress_type not in {ZIP_STORED, ZIP_DEFLATED}:
+    if info.flag_bits & 1:
+        raise AppError(422, "zip_encrypted", ENCRYPTED_ZIP_MESSAGE)
+    if info.compress_type not in {ZIP_STORED, ZIP_DEFLATED}:
         raise AppError(422, "archive_member_unsupported", "不支持在线读取此加密或压缩格式。")
     data = bytearray()
     with archive.open(info) as member:
@@ -90,4 +96,4 @@ def read_entry(archive, index: int, deadline: float, limit: int):
             if len(data) + len(chunk) > limit or monotonic() > deadline:
                 raise AppError(413, "archive_member_limit", "解压超过预览限制，请下载原包查看。")
             data.extend(chunk)
-    return info.filename.rsplit("/", 1)[-1], bytes(data)
+    return decode_zip_filename(info).rsplit("/", 1)[-1], bytes(data)

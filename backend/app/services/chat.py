@@ -1679,13 +1679,33 @@ class ChatService:
             f"size_bytes={view.get('size_bytes')} role={view.get('role')}"
             for view in views
         ]
-        notes.append((
-            f'本轮附件原始字节已复制到当前 {desktop_platform.display_name()} 项目或终端工作区。使用 desktop_list_files / desktop_read_file，'
-            f'或使用 desktop_shell_exec（{desktop_platform.native_shell_name()}）在当前所有者的活动会话内自动处理；不要使用 Linux/Docker 工具：\n'
-            if native_ready else ('附件已登记在应用文件存储中，可按 file_id 使用 read_session_file 读取上下文。以下 path 仅作逻辑位置，'
-                '本轮未检查或物化对应本机路径；本机文件处理需要桌面所有者的活动登录：\n' if native else
-                '本轮聊天附件已物化到会话工作区（Agent 可通过 sandbox_list_files / sandbox_read_file 访问）：\n')
-        )+'\n'.join(lines))
+        if native_ready:
+            lead = (
+                f'本轮附件原始字节已复制到当前 {desktop_platform.display_name()} 项目或终端工作区。使用 desktop_list_files / desktop_read_file，'
+                f'或使用 desktop_shell_exec（{desktop_platform.native_shell_name()}）在当前所有者的活动会话内自动处理；不要使用 Linux/Docker 工具：\n'
+            )
+        elif native:
+            lead = (
+                '附件已登记在应用文件存储中，可按 file_id 使用 read_session_file 读取上下文。以下 path 仅作逻辑位置，'
+                '本轮未检查或物化对应本机路径；本机文件处理需要桌面所有者的活动登录：\n'
+            )
+        elif sandbox is not None:
+            lead = '本轮聊天附件已物化到会话工作区（Agent 可通过 sandbox_list_files / sandbox_read_file 或 read_session_file 访问）：\n'
+        else:
+            lead = (
+                '本轮聊天附件已登记在应用文件存储中（当前未开启 Docker 沙箱，请直接使用 read_session_file / '
+                'lg_file_search_and_read 按 file_id 读取；.zip 压缩包支持免沙箱直接查看目录、读取包内文档与解包导入）：\n'
+            )
+        notes.append(lead + '\n'.join(lines))
+        from app.services.zip_archive import format_zip_manifest_for_prompt, is_zip_filename
+
+        zip_seedable = [
+            file for file in seedable if is_zip_filename(file.original_name, file.mime_type)
+        ]
+        if zip_seedable:
+            storage = object_storage_provider(self.db, self.workspace_id, self.settings)
+            for zf_rec in zip_seedable[:6]:
+                notes.append(format_zip_manifest_for_prompt(storage, zf_rec))
         return notes
 
     def _vision_available(self) -> bool:
@@ -7937,13 +7957,26 @@ class ChatService:
                         indexed_files.append(file)
                 else:
                     if agent_mode:
-                        unindexed_attachment_notes.append(
-                            f"- 原始附件 file_id={file.id} 文件名={file.original_name} "
-                            f"parse_status={file.parse_status} parse_capability={file.parse_capability} "
-                            f"size_bytes={file.size_bytes}。"
-                            "该文件未建立文本索引；请通过 sandbox_list_files / "
-                            f"sandbox_read_file 在 inputs/ 中处理原始文件（路径通常为 inputs/{file.original_name}）。"
+                        from app.services.zip_archive import (
+                            format_zip_manifest_for_prompt,
+                            is_zip_filename,
                         )
+
+                        if is_zip_filename(file.original_name, file.mime_type):
+                            storage = object_storage_provider(
+                                self.db, self.workspace_id, self.settings
+                            )
+                            unindexed_attachment_notes.append(
+                                format_zip_manifest_for_prompt(storage, file)
+                            )
+                        else:
+                            unindexed_attachment_notes.append(
+                                f"- 原始附件 file_id={file.id} 文件名={file.original_name} "
+                                f"parse_status={file.parse_status} parse_capability={file.parse_capability} "
+                                f"size_bytes={file.size_bytes}。"
+                                "该文件未建立文本索引；请通过 read_session_file（或沙箱可用时的 sandbox_list_files / "
+                                f"sandbox_read_file）处理原始文件（逻辑路径 inputs/{file.original_name}）。"
+                            )
                     # Non-agent: readiness already enforced before stream; skip
                     # unindexed files so they cannot masquerade as parsed text.
             document_file_ids = [file.id for file in indexed_files]

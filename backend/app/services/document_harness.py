@@ -358,6 +358,32 @@ class DocumentHarnessService:
             image_count = max(1, image_count)
 
         parse_status_view = "ready" if record.parse_status == "indexed" else record.parse_status
+        archive_extra: dict[str, Any] = {}
+        from app.services.zip_archive import (
+            ZipArchiveError,
+            inspect_zip_from_storage,
+            is_zip_filename,
+        )
+
+        if is_zip_filename(record.original_name, record.mime_type):
+            from app.providers.storage_factory import object_storage_provider
+
+            archive_extra["is_archive"] = True
+            try:
+                storage = object_storage_provider(self.db, self.workspace_id, self.settings)
+                manifest = inspect_zip_from_storage(storage, record)
+                archive_extra["archive_manifest"] = manifest.to_dict(max_entries=100)
+                archive_extra["hint"] = (
+                    "该文件为 ZIP 压缩包，无需 Docker 沙箱即可直接读取或解包："
+                    "请调用 lg_file_search_and_read(action='read', file_id=..., locator='<包内路径>') "
+                    "直接读取包内 PDF/DOCX/PPTX/XLSX/MD/TXT/代码/图片，或调用 "
+                    "lg_file_search_and_read(action='extract', file_id=...) 将包内资料批量导入工作区资料库。"
+                )
+            except ZipArchiveError as exc:
+                archive_extra["archive_error"] = {
+                    "code": exc.code,
+                    "message": exc.message,
+                }
         return {
             "file_id": record.id,
             "filename": record.original_name,
@@ -388,6 +414,7 @@ class DocumentHarnessService:
                 else DEFAULT_READ_TOKENS
             ),
             "untrusted_document_data": True,
+            **archive_extra,
         }
 
     # ------------------------------------------------------------------

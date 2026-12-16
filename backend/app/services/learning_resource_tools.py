@@ -147,6 +147,7 @@ def execute_resource_tool(
     user_id: str | None,
     name: str,
     arguments: dict[str, Any],
+    settings: Any = None,
 ) -> dict[str, Any]:
     node_svc = NodeResourceService(db, workspace_id, user_id)
     reading_svc = MaterialReadingService(db, workspace_id, user_id)
@@ -248,6 +249,55 @@ def execute_resource_tool(
             )
             if file_rec is None:
                 return {"ok": False, "error": "file_not_found"}
+            from app.core.config import get_settings
+            from app.providers.storage_factory import object_storage_provider
+            from app.services.zip_archive import (
+                ZipArchiveError,
+                inspect_zip_from_storage,
+                is_zip_filename,
+            )
+
+            if is_zip_filename(file_rec.original_name, file_rec.mime_type):
+                resolved_settings = settings or get_settings()
+                storage = object_storage_provider(db, workspace_id, resolved_settings)
+                try:
+                    manifest = inspect_zip_from_storage(storage, file_rec)
+                    return {
+                        "ok": True,
+                        "resource_kind": "file",
+                        "resource_id": file_rec.id,
+                        "title": file_rec.original_name,
+                        "mime_type": file_rec.mime_type,
+                        "size_bytes": file_rec.size_bytes,
+                        "is_archive": True,
+                        "archive": manifest.to_dict(max_entries=120),
+                        "outline": [
+                            {
+                                "locator": entry.path,
+                                "page": None,
+                                "section_path": entry.path.split("/")[:-1],
+                                "size_bytes": entry.size_bytes,
+                                "parseable": entry.parseable,
+                            }
+                            for entry in manifest.entries[:120]
+                        ],
+                        "usage_hint": (
+                            "无需 Docker 沙箱：调用 lg_file_search_and_read(action='read', file_id=..., locator='<包内路径>') "
+                            "即可直接读取任意子文件（PDF 支持 page/page_end 分页），或调用 action='extract' 将包内资料导入资料库。"
+                        ),
+                        "reading_state": summary.state.model_dump(mode="json"),
+                        "linked_nodes": [n.model_dump(mode="json") for n in summary.linked_nodes],
+                    }
+                except ZipArchiveError as exc:
+                    return {
+                        "ok": False,
+                        "error": exc.code,
+                        "message": exc.message,
+                        "resource_kind": "file",
+                        "resource_id": file_rec.id,
+                        "title": file_rec.original_name,
+                        "is_archive": True,
+                    }
             chunks = db.scalars(
                 select(FileTextChunk)
                 .where(
@@ -323,6 +373,63 @@ def execute_resource_tool(
         )
         if file_rec is None:
             return {"ok": False, "error": "file_not_found"}
+        from app.core.config import get_settings
+        from app.providers.storage_factory import object_storage_provider
+        from app.services.zip_archive import (
+            ZipArchiveError,
+            is_zip_filename,
+            preview_zip_text_highlights,
+            read_zip_member_from_storage,
+        )
+
+        if is_zip_filename(file_rec.original_name, file_rec.mime_type):
+            resolved_settings = settings or get_settings()
+            storage = object_storage_provider(db, workspace_id, resolved_settings)
+            locator_raw = str(arguments.get("locator") or arguments.get("entry_path") or "").strip()
+            page_arg = arguments.get("page")
+            page_end_arg = arguments.get("page_end")
+            offset_arg = int(arguments.get("offset") or 0)
+            try:
+                if locator_raw:
+                    payload, _img = read_zip_member_from_storage(
+                        storage,
+                        file_rec,
+                        entry_path=locator_raw,
+                        page=int(page_arg) if isinstance(page_arg, int) else None,
+                        page_end=int(page_end_arg) if isinstance(page_end_arg, int) else None,
+                        offset=offset_arg,
+                        max_chars=max_chars,
+                    )
+                    return {
+                        **payload,
+                        "resource_kind": "file",
+                        "resource_id": file_rec.id,
+                        "title": file_rec.original_name,
+                    }
+                manifest, previews = preview_zip_text_highlights(storage, file_rec)
+                return {
+                    "ok": True,
+                    "resource_kind": "file",
+                    "resource_id": file_rec.id,
+                    "title": file_rec.original_name,
+                    "is_archive": True,
+                    "archive": manifest.to_dict(max_entries=120),
+                    "text_previews": previews,
+                    "usage_hint": (
+                        "请传入 locator='<包内路径>'（PDF 可附 page/page_end）读取具体文件内容，"
+                        "或调用 action='extract' 将包内文件安全导入工作区。"
+                    ),
+                }
+            except ZipArchiveError as exc:
+                return {
+                    "ok": False,
+                    "error": exc.code,
+                    "message": exc.message,
+                    "resource_kind": "file",
+                    "resource_id": file_rec.id,
+                    "title": file_rec.original_name,
+                    "is_archive": True,
+                }
         page = arguments.get("page")
         page_end = arguments.get("page_end") or page
         locator = str(arguments.get("locator") or "").strip()

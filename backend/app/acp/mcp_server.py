@@ -1515,6 +1515,7 @@ class LearnGraphMCPTools:
         page: int | None = None,
         page_end: int | None = None,
         locator: str | None = None,
+        offset: int = 0,
         max_chars: int = 4000,
         limit: int = 8,
         session_id: str | None = None,
@@ -1529,12 +1530,61 @@ class LearnGraphMCPTools:
                     args["session_id"] = session_id
                 return self._dispatch_runtime_tool(ctx, "list_session_files", args)
 
-            if normalized_action == "read" and file_id and page is None and locator is None and resource_kind == "file":
-                return self._dispatch_runtime_tool(
-                    ctx,
-                    "read_session_file",
-                    {"file_id": file_id, "target": "context"},
-                )
+            if normalized_action == "extract":
+                if not file_id:
+                    return _truncate_json(
+                        {
+                            "ok": False,
+                            "code": "invalid_tool_arguments",
+                            "error": "file_id is required for action='extract'",
+                        }
+                    )
+                extract_args: dict[str, Any] = {
+                    "file_id": file_id,
+                    "target": "extract",
+                }
+                if locator and locator.strip():
+                    extract_args["entry_path"] = locator.strip()
+                elif query and query.strip():
+                    extract_args["entry_path"] = query.strip()
+                return self._dispatch_runtime_tool(ctx, "read_session_file", extract_args)
+
+            if normalized_action == "read" and file_id and resource_kind == "file":
+                is_zip_target = False
+                with self._open_db(ctx) as db:
+                    from app.domain.models import FileRecord
+                    from app.services.zip_archive import is_zip_filename
+
+                    rec = db.scalar(
+                        select(FileRecord).where(
+                            FileRecord.workspace_id == ctx.workspace_id,
+                            FileRecord.id == file_id,
+                        )
+                    )
+                    if rec is not None and is_zip_filename(rec.original_name, rec.mime_type):
+                        is_zip_target = True
+
+                if is_zip_target or (page is None and locator is None):
+                    read_session_args: dict[str, Any] = {
+                        "file_id": file_id,
+                        "target": "context",
+                    }
+                    if is_zip_target:
+                        if locator and locator.strip():
+                            read_session_args["entry_path"] = locator.strip()
+                        if page is not None:
+                            read_session_args["page"] = int(page)
+                        if page_end is not None:
+                            read_session_args["page_end"] = int(page_end)
+                        if offset:
+                            read_session_args["offset"] = max(0, int(offset))
+                        if max_chars:
+                            read_session_args["max_chars"] = max(200, min(24_000, int(max_chars)))
+                    return self._dispatch_runtime_tool(
+                        ctx,
+                        "read_session_file",
+                        read_session_args,
+                    )
 
             with self._open_db(ctx) as db:
                 from app.services.learning_resource_tools import execute_resource_tool
@@ -1549,6 +1599,7 @@ class LearnGraphMCPTools:
                             "query": query or "",
                             "limit": max(1, min(20, int(limit))),
                         },
+                        settings=self._get_settings(),
                     )
                     return _truncate_json(res)
 
@@ -1562,6 +1613,7 @@ class LearnGraphMCPTools:
                             "resource_kind": resource_kind,
                             "resource_id": file_id or "",
                         },
+                        settings=self._get_settings(),
                     )
                     return _truncate_json(res)
 
@@ -1585,12 +1637,15 @@ class LearnGraphMCPTools:
                         read_args["page_end"] = int(page_end)
                     if locator is not None:
                         read_args["locator"] = locator
+                    if offset:
+                        read_args["offset"] = max(0, int(offset))
                     res = execute_resource_tool(
                         db=db,
                         workspace_id=ctx.workspace_id,
                         user_id=ctx.actor_id,
                         name="resource_read",
                         arguments=read_args,
+                        settings=self._get_settings(),
                     )
                     return _truncate_json(res)
 
@@ -1598,7 +1653,7 @@ class LearnGraphMCPTools:
                     {
                         "ok": False,
                         "code": "invalid_tool_arguments",
-                        "error": f"Unsupported action '{action}'. Use list, search, inspect, or read.",
+                        "error": f"Unsupported action '{action}'. Use list, search, inspect, read, or extract.",
                     }
                 )
         except ToolError:
@@ -2573,9 +2628,11 @@ def build_learngraph_fastmcp(
     @mcp.tool(
         name="lg_file_search_and_read",
         description=(
-            "检索/列出会话附件与资料库并精确读段（图片附件自动附带原生多模态图像回传）。"
+            "检索/列出会话附件与资料库并精确读段，原生支持免 Docker 沙箱直接读取/解压 .zip 压缩包与原生图像回传。"
             "action='list' 列出会话文件；'search' 按 query 检索文件与文本块；"
-            "'inspect' 查看材料摘要；'read' 按 file_id（及可选 page/locator）读取原文。"
+            "'inspect' 查看材料摘要或 .zip 压缩包完整目录清单；"
+            "'read' 按 file_id（读取 .zip 内子文件时用 locator='<包内路径>'，PDF/PPTX 可附 page/page_end，大文件可附 offset/max_chars）直接提取原文或图片；"
+            "'extract' 将 .zip 压缩包内的学习资料安全解包并导入当前工作区资料库与会话文件（可选 locator/query 过滤路径）。"
         ),
     )
     def lg_file_search_and_read(
@@ -2586,6 +2643,7 @@ def build_learngraph_fastmcp(
         page: int | None = None,
         page_end: int | None = None,
         locator: str | None = None,
+        offset: int = 0,
         max_chars: int = 4000,
         limit: int = 8,
         session_id: str | None = None,
@@ -2598,6 +2656,7 @@ def build_learngraph_fastmcp(
             page=page,
             page_end=page_end,
             locator=locator,
+            offset=offset,
             max_chars=max_chars,
             limit=limit,
             session_id=session_id,

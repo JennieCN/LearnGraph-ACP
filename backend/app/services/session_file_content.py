@@ -178,6 +178,7 @@ def session_file_object(db, context, settings, session_id: str, *, path=None, fi
 def archive_response(item: SessionFileObject, entry: int | None, revision: str | None, settings):
     from fastapi.responses import JSONResponse, Response
     from app.services.archive_preview import open_archive, read_entry, safe_entry
+    from app.services.zip_archive import decode_zip_filename
 
     if entry is not None and revision != item.revision:
         raise AppError(409, "archive_changed", "压缩包已更改，请刷新目录后重试。")
@@ -185,7 +186,7 @@ def archive_response(item: SessionFileObject, entry: int | None, revision: str |
                       max_entries=settings.file_preview_zip_entries, timeout=settings.file_preview_zip_seconds) as (archive, deadline):
         if entry is None:
             return JSONResponse({"revision": item.revision, "entries": [
-                {"index": index, "path": info.filename, "size": info.file_size, "directory": info.is_dir()}
+                {"index": index, "path": decode_zip_filename(info), "size": info.file_size, "directory": info.is_dir()}
                 for index, info in enumerate(archive.infolist()) if safe_entry(info)
             ]}, headers={"Cache-Control": "private, no-store"})
         name, data = read_entry(archive, entry, deadline, settings.file_preview_zip_member_bytes)

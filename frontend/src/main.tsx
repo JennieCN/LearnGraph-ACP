@@ -16,9 +16,30 @@ import '@/styles/mobile-hit-areas.css'
 import '@/styles/question-choices.css'
 import { registerWebShellCache, updateWebShellCache } from '@/lib/web-shell-cache'
 
+function syncPwaStandaloneClass() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const nav = window.navigator as Navigator & { standalone?: boolean }
+  const media = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(display-mode: standalone)')
+    : null
+  const update = () => {
+    const standalone = Boolean(media?.matches || nav.standalone)
+    document.documentElement.classList.toggle('is-pwa-standalone', standalone)
+  }
+  update()
+  if (media) {
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', update)
+    } else if (typeof media.addListener === 'function') {
+      media.addListener(update)
+    }
+  }
+}
+
 try {
   initializeAppearance()
   initializeLocale()
+  syncPwaStandaloneClass()
   // APK 内强制手机 UI 风格：不依赖宽度（折叠屏/平板展开也走手机布局）
   if (isNativeApp()) {
     document.documentElement.classList.add('is-native-app')

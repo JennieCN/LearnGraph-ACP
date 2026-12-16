@@ -54,7 +54,8 @@ import {
   type ThinkingMode,
 } from "@/lib/session-composer-prefs";
 import { getAgentSandboxReadiness } from "@/api/control";
-import { runtimeUnavailableNotice } from "@/lib/execution-runtime";
+import { useDesktopDeployment } from "@/lib/deployment-profile";
+import { preflightAgentSandboxReadiness } from "@/lib/execution-runtime";
 import { isDeepSeekProvider, isModelProvider } from "@/types/providers";
 import {
   cancelSessionMessage,
@@ -240,6 +241,7 @@ export function DocumentChatPanel({
   useUiLocale();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const deployment = useDesktopDeployment();
   const [draft, setDraft] = useState("");
   const [localMessages, setLocalMessages] = useState<Message[]>([]);
   const [status, setStatus] = useState<ChatStatus>("ready");
@@ -556,19 +558,13 @@ export function DocumentChatPanel({
       toast.error("没有可用的真实模型 Provider，无法发送文档问题。");
       return;
     }
-    // 智能体模式：沙箱不可用时降级提示，不阻断文档问答本身。
+    // 智能体模式：沙箱关闭时静默放行，开启但不可用时按会话去重降级提示，不阻断文档问答本身。
     if (effectiveAgentMode) {
-      try {
-        const readiness = await getAgentSandboxReadiness();
-        if (!readiness.available) {
-          const notice = runtimeUnavailableNotice(readiness);
-          toast.message(notice.title, { description: notice.description });
-        }
-      } catch {
-        toast.message(translateUi("无法检查智能体沙箱状态", "Unable to check agent sandbox status"), {
-          description: translateUi("将继续发送；沙箱工具可能不可用。", "Sending will continue; sandbox tools may be unavailable."),
-        });
-      }
+      await preflightAgentSandboxReadiness({
+        sandboxEnabled: deployment.data?.sandbox_enabled,
+        scopeKey: `${workspaceId || "global"}:${sessionId || file.id}`,
+        fetchReadiness: getAgentSandboxReadiness,
+      });
     }
     if (needsIndex && (!allEmbeddedImages.length || selection || referencedFiles.length > 1)) {
       toast.error(`请先为「${needsIndex.original_name}」建立文档索引。`);

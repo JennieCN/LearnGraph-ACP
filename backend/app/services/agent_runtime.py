@@ -3074,7 +3074,13 @@ class AgentToolRuntime:
                         "image, read it first, then pass its file_id in "
                         "generate_image.source_file_ids so the original pixels "
                         "are preserved. UTF-8 text files return their decoded "
-                        "content. Binary or oversized files (and target="
+                        "content. ZIP archives are natively inspected, read, and "
+                        "extracted WITHOUT Docker sandbox: omit entry_path to list "
+                        "the archive manifest & text previews; pass entry_path "
+                        "(and optional page/page_end/offset/max_chars) to read any "
+                        "inner PDF/DOCX/PPTX/XLSX/MD/TXT/code/image directly; or "
+                        "set target='extract' to unpack files into the workspace "
+                        "library. Other binary or oversized files (and target="
                         "'workspace') are materialized into "
                         + (f"the current {desktop_platform.display_name()} project or terminal workspace inputs/ tree with an active desktop owner. Use desktop_list_files / "
                            f"desktop_read_file, or desktop_shell_exec with {desktop_platform.native_shell_name()} automatically in the active owner session. No Docker."
@@ -3090,14 +3096,52 @@ class AgentToolRuntime:
                             },
                             "target": {
                                 "type": "string",
-                                "enum": ["context", "workspace"],
+                                "enum": ["context", "workspace", "extract"],
                                 "description": (
                                     "context (default): return content to the "
                                     "conversation (images become visible model "
-                                    "input). workspace: materialize the raw file "
+                                    "input; ZIP archives return manifest or the "
+                                    "requested entry_path without needing a sandbox). "
+                                    "extract: safely unpack a ZIP archive into workspace "
+                                    "files & session inputs without needing a sandbox. "
+                                    "workspace: materialize the raw file "
                                     "into the session workspace inputs/ for "
                                     + (f"native {desktop_platform.display_name()} desktop tools." if native else "sandbox_list_files / sandbox_exec processing.")
                                 ),
+                            },
+                            "entry_path": {
+                                "type": "string",
+                                "description": "Optional inner file path inside a .zip archive to read/parse directly (supports PDF/DOCX/PPTX/XLSX/MD/TXT/code/image).",
+                            },
+                            "page": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Optional 1-based start page/slide when reading a PDF/PPTX inside a .zip archive.",
+                            },
+                            "page_end": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Optional 1-based end page/slide when reading a PDF/PPTX inside a .zip archive.",
+                            },
+                            "offset": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "description": "Optional character offset for paginated reading of large files inside a .zip archive.",
+                            },
+                            "max_chars": {
+                                "type": "integer",
+                                "minimum": 200,
+                                "maximum": 24000,
+                                "description": "Maximum characters to return when reading a file inside a .zip archive (default 8000).",
+                            },
+                            "paths": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Optional list of inner paths to unpack when target='extract' on a .zip archive.",
+                            },
+                            "folder_name": {
+                                "type": "string",
+                                "description": "Optional target folder name when target='extract' on a .zip archive.",
                             },
                         },
                         "required": ["file_id"],
@@ -8952,11 +8996,11 @@ class AgentToolRuntime:
             if isinstance(target_raw, str) and target_raw.strip()
             else "context"
         )
-        if target not in {"context", "workspace"}:
+        if target not in {"context", "workspace", "extract"}:
             raise AppError(
                 422,
                 "invalid_tool_arguments",
-                "target must be 'context' or 'workspace'",
+                "target must be 'context', 'workspace', or 'extract'",
             )
         file = self._require_workspace_file(file_id_raw.strip())
         base_result = {
@@ -8965,6 +9009,169 @@ class AgentToolRuntime:
             "mime_type": file.mime_type,
             "size_bytes": file.size_bytes,
         }
+
+        from app.services.zip_archive import (
+            ZipArchiveError,
+            extract_zip_to_workspace,
+            is_zip_filename,
+            preview_zip_text_highlights,
+            read_zip_member_from_storage,
+        )
+
+        if target == "extract" or (
+            target == "context" and is_zip_filename(file.original_name, file.mime_type)
+        ):
+            if target == "extract" and not is_zip_filename(file.original_name, file.mime_type):
+                return self._failure(
+                    "invalid_tool_arguments",
+                    "target='extract' 仅适用于 .zip 压缩包文件。",
+                )
+            storage = object_storage_provider(
+                self.extensions.db,
+                self.workspace_id,
+                self.settings or get_settings(),
+            )
+            try:
+                if target == "extract":
+                    raw_paths = arguments.get("paths")
+                    paths = (
+                        [str(p) for p in raw_paths if isinstance(p, str) and p.strip()]
+                        if isinstance(raw_paths, list)
+                        else None
+                    )
+                    folder_name = (
+                        str(arguments.get("folder_name")).strip()
+                        if isinstance(arguments.get("folder_name"), str)
+                        and arguments.get("folder_name").strip()
+                        else None
+                    )
+                    entry_filter = (
+                        str(arguments.get("entry_path") or arguments.get("locator") or "").strip()
+                        or None
+                    )
+                    extracted = extract_zip_to_workspace(
+                        self.extensions.db,
+                        workspace_id=self.workspace_id,
+                        actor_id=self.actor_id,
+                        settings=self.settings or get_settings(),
+                        archive_record=file,
+                        chat_session_id=chat_session_id,
+                        paths=paths,
+                        path_filter=entry_filter if not paths else None,
+                        folder_name=folder_name,
+                        commit=True,
+                    )
+                    return self._success(
+                        extracted,
+                        {
+                            "tool": "read_session_file",
+                            "file_id": file.id,
+                            "action": "extract",
+                            "extracted_count": extracted.get("extracted_count", 0),
+                        },
+                        [],
+                    )
+
+                entry_path_raw = arguments.get("entry_path") or arguments.get("locator")
+                entry_path = (
+                    entry_path_raw.strip()
+                    if isinstance(entry_path_raw, str) and entry_path_raw.strip()
+                    else None
+                )
+                if entry_path:
+                    page_val = arguments.get("page")
+                    page_end_val = arguments.get("page_end")
+                    offset_val = int(arguments.get("offset") or 0)
+                    max_chars_val = int(arguments.get("max_chars") or 8000)
+                    payload, image_bytes = read_zip_member_from_storage(
+                        storage,
+                        file,
+                        entry_path=entry_path,
+                        page=int(page_val) if page_val is not None else None,
+                        page_end=int(page_end_val) if page_end_val is not None else None,
+                        offset=offset_val,
+                        max_chars=max_chars_val,
+                    )
+                    if image_bytes is not None:
+                        if len(image_bytes) <= AGENT_IMAGE_INPUT_MAX_BYTES and model_supports_image_input:
+                            mime_type, width, height = self._validated_image_bytes(
+                                image_bytes, file_id=file.id
+                            )
+                            encoded = base64.b64encode(image_bytes).decode("ascii")
+                            image_part = {
+                                "type": "input_image",
+                                "image_url": f"data:{mime_type};base64,{encoded}",
+                                "detail": "auto",
+                                "file_id": file.id,
+                                "original_name": Path(entry_path).name,
+                            }
+                            return self._success(
+                                {
+                                    **payload,
+                                    "mime_type": mime_type,
+                                    "width": width,
+                                    "height": height,
+                                    "image_attached": True,
+                                    "note": "压缩包内的图片已作为原生多模态图像附带在工具结果中，可直接查看。",
+                                },
+                                {
+                                    "tool": "read_session_file",
+                                    "file_id": file.id,
+                                    "entry_path": payload.get("entry_path"),
+                                    "image_attached": True,
+                                    "model_image_parts": [image_part],
+                                },
+                                [],
+                            )
+                        return self._success(
+                            {
+                                **payload,
+                                "image_attached": False,
+                                "note": "压缩包内的图片过大或当前模型不支持图像输入；可先通过 target='extract' 解包后按需处理。",
+                            },
+                            {
+                                "tool": "read_session_file",
+                                "file_id": file.id,
+                                "entry_path": payload.get("entry_path"),
+                                "image_attached": False,
+                            },
+                            [],
+                        )
+                    return self._success(
+                        payload,
+                        {
+                            "tool": "read_session_file",
+                            "file_id": file.id,
+                            "entry_path": payload.get("entry_path"),
+                            "truncated": bool(payload.get("truncated")),
+                        },
+                        [],
+                    )
+
+                manifest, previews = preview_zip_text_highlights(storage, file)
+                return self._success(
+                    {
+                        **base_result,
+                        "is_archive": True,
+                        "archive": manifest.to_dict(max_entries=120),
+                        "text_previews": previews,
+                        "note": (
+                            "已安全读取 ZIP 压缩包目录（无需 Docker 沙箱）。"
+                            "如需阅读包内任意文件（PDF/DOCX/PPTX/XLSX/MD/TXT/代码/图片），"
+                            "请传入 entry_path/locator='<包内路径>'（PDF 可附加 page/page_end 分页阅读）；"
+                            "如需将包内资料批量解包导入当前工作区资料库与会话文件，请使用 action='extract' 或 target='extract'。"
+                        ),
+                    },
+                    {
+                        "tool": "read_session_file",
+                        "file_id": file.id,
+                        "is_archive": True,
+                        "total_files": manifest.total_files,
+                    },
+                    [],
+                )
+            except ZipArchiveError as exc:
+                return self._failure(exc.code, exc.message, data=exc.details)
 
         if target == "workspace":
             view = self._materialize_session_file(chat_session_id, file)
@@ -9120,15 +9327,22 @@ class AgentToolRuntime:
                 )
 
         view = self._materialize_session_file(chat_session_id, file)
+        fallback_note = (
+            "The file is binary or too large to inline; it was "
+            "materialized into the session workspace. Use "
+            "sandbox_list_files / sandbox_exec to process it."
+            if self.sandbox is not None
+            else (
+                "The file is binary or too large to inline directly. "
+                "If this is a document (PDF/DOCX/PPTX/XLSX), use document reading tools "
+                "(lg_document_read / resource_read); sandbox execution is not enabled in this environment."
+            )
+        )
         return self._success(
             {
                 **base_result,
                 "workspace_path": view.get("path"),
-                "note": processing_note(view,(
-                    "The file is binary or too large to inline; it was "
-                    "materialized into the session workspace. Use "
-                    "sandbox_list_files / sandbox_exec to process it."
-                )),
+                "note": processing_note(view, fallback_note),
                 **({'runtime_mode':view['runtime_mode']} if view.get('runtime_mode') else {}),
             },
             {

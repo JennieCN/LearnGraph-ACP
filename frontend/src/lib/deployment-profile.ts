@@ -1,6 +1,9 @@
-import { useQuery } from '@tanstack/react-query'
+import { useContext } from 'react'
+import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query'
 import { fetchDeploymentProfile } from '@/api/deployment'
 import type { DeploymentProfile } from '@/api/deployment'
+
+const fallbackQueryClient = new QueryClient()
 
 /** Any native single-user desktop package, including macOS. */
 export function isNativeDesktop(profile:DeploymentProfile|undefined) {
@@ -13,7 +16,16 @@ export function isWindowsDesktop(profile:DeploymentProfile|undefined) {
 }
 
 export function useDesktopDeployment() {
-  return useQuery({queryKey:['deployment-profile'],queryFn:fetchDeploymentProfile,staleTime:Infinity})
+  const client = useContext(QueryClientContext)
+  return useQuery(
+    {
+      queryKey:['deployment-profile'],
+      queryFn:fetchDeploymentProfile,
+      staleTime:Infinity,
+      enabled:Boolean(client),
+    },
+    client ?? fallbackQueryClient,
+  )
 }
 
 export function useCanLogOut() {

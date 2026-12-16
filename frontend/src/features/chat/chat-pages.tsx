@@ -1,5 +1,9 @@
 import { tx as translateUi, useI18n as useUiLocale, getLocale as uiLocale } from '@/lib/i18n'
-import { runtimeUnavailableNotice } from "@/lib/execution-runtime";
+import {
+  isSandboxDisabledReadiness,
+  preflightAgentSandboxReadiness,
+} from "@/lib/execution-runtime";
+import { useDesktopDeployment } from "@/lib/deployment-profile";
 import { scheduleSessionRefresh } from "@/lib/session-refresh";
 import {
   memo,
@@ -711,28 +715,36 @@ function useHorizontalDragScroll<T extends HTMLElement>() {
   return { ref, onPointerDown, onClickCapture };
 }
 
-function SandboxReadinessNotice({ workspaceId }: { workspaceId: string }) {
+export function SandboxReadinessNotice({ workspaceId }: { workspaceId: string }) {
   useUiLocale();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const deployment = useDesktopDeployment();
+  const sandboxDisabled = deployment.data?.sandbox_enabled === false;
+  const sandboxQueryEnabled = !deployment.isPending && !sandboxDisabled;
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const readiness = useQuery({
     queryKey: workspaceQueryKey(workspaceId, "agent-sandbox-readiness"),
     queryFn: getAgentSandboxReadiness,
+    enabled: sandboxQueryEnabled,
     refetchInterval: (query) =>
-      adaptivePollInterval(query.state.data?.available === false ? 5_000 : false),
+      adaptivePollInterval(
+        sandboxQueryEnabled && query.state.data?.code === "sandbox_backend_unavailable"
+          ? 5_000
+          : false,
+      ),
   });
   const bootstrap = useQuery({
     queryKey: workspaceQueryKey(workspaceId, "sandbox-bootstrap-status"),
     queryFn: getSandboxBootstrapStatus,
     // Banner also needs bootstrap state when the daemon is reachable but the
     // runner image is not initialized (readiness probe only pings Docker).
-    enabled: readiness.data?.backend_id !== "desktop" && (
+    enabled: sandboxQueryEnabled && readiness.data?.backend_id !== "desktop" && (
       readiness.data?.code === "sandbox_backend_unavailable" ||
       readiness.data?.available === true),
     refetchInterval: (query) =>
-      adaptivePollInterval(query.state.data?.active_job ? 1_500 : false),
+      adaptivePollInterval(sandboxQueryEnabled && query.state.data?.active_job ? 1_500 : false),
   });
   const initialize = useMutation({
     mutationFn: startSandboxBootstrap,
@@ -766,20 +778,23 @@ function SandboxReadinessNotice({ workspaceId }: { workspaceId: string }) {
     queryKey: ["auth-me"],
     queryFn: getCurrentUser,
     staleTime: 5 * 60_000,
+    enabled: sandboxQueryEnabled,
   });
   const isAdmin = Boolean(currentUser.data?.is_system_admin);
 
   useEffect(() => {
-    if (!bootstrap.data?.image_ready) return;
+    if (sandboxDisabled || !bootstrap.data?.image_ready) return;
     void queryClient.invalidateQueries({
       queryKey: workspaceQueryKey(workspaceId, "agent-sandbox-readiness"),
     });
-  }, [bootstrap.data?.image_ready, queryClient, workspaceId]);
+  }, [bootstrap.data?.image_ready, queryClient, sandboxDisabled, workspaceId]);
 
   if (
+    sandboxDisabled ||
     dismissed ||
     readiness.data?.backend_id === "desktop" ||
     !readiness.data ||
+    isSandboxDisabledReadiness(readiness.data) ||
     (readiness.data.code !== "sandbox_backend_unavailable" &&
       !(readiness.data.available && bootstrap.data && !bootstrap.data.image_ready))
   )
@@ -2908,6 +2923,7 @@ export function ChatCanvasPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const deployment = useDesktopDeployment();
   /**
    * Show the deterministic question prefix while the model title is pending.
    * Only draft titles are eligible, so a manual rename always wins.
@@ -6712,23 +6728,14 @@ export function ChatCanvasPage() {
 
   const ensureAgentSandboxReady = useCallback(async (): Promise<boolean> => {
     // R-007: agentic chat must still run without Docker. Sandbox tools degrade
-    // server-side; only warn here so non-sandbox agent work is not blocked.
-    try {
-      const readiness = await getAgentSandboxReadiness();
-      if (readiness.available) return true;
-      const notice = runtimeUnavailableNotice(readiness);
-      toast.message(notice.title, { description: notice.description });
-      return true;
-    } catch (error) {
-      toast.message(translateUi("无法检查智能体沙箱状态", "Unable to check agent sandbox status"), {
-        description:
-          error instanceof Error
-            ? translateUi("{v0} 将继续发送；沙箱工具可能不可用。", "{v0} Sending will continue; sandbox tools may be unavailable.", { v0: String(error.message) })
-            : translateUi("将继续发送；沙箱工具可能不可用。", "Sending will continue; sandbox tools may be unavailable."),
-      });
-      return true;
-    }
-  }, [ uiLocale()]);
+    // server-side; skip entirely when sandbox is disabled, and warn at most once
+    // per workspace/session when an enabled sandbox backend is unavailable.
+    return preflightAgentSandboxReadiness({
+      sandboxEnabled: deployment.data?.sandbox_enabled,
+      scopeKey: `${workspaceId || "global"}:${sessionId || "new"}`,
+      fetchReadiness: getAgentSandboxReadiness,
+    });
+  }, [deployment.data?.sandbox_enabled, sessionId, workspaceId]);
 
   const send = useCallback(
     async (
@@ -12313,7 +12320,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                            <MoreHorizontal aria-hidden="true" className="size-[18px]" />
                          </PromptInputButton>
                        </DropdownMenuTrigger>
-                       <DropdownMenuContent align="end" side="top" sideOffset={6}>
+                       <DropdownMenuContent align="end" className="ios-mobile-sheet" side="top" sideOffset={6}>
                          {foldModelIntoMore ? (
                            <DropdownMenuItem
                              disabled={modelTriggerDisabled}

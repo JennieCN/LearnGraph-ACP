@@ -1,0 +1,123 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { describe, expect, it, vi } from "vitest";
+import { MobileTabBar, useMobileKeyboardVisibility } from "./mobile-tab-bar";
+
+function LocationProbe() {
+  const { pathname } = useLocation();
+  return <div data-testid="current-path">{pathname}</div>;
+}
+
+function renderTabBar({
+  initialPath = "/w/ws-1/chat/new",
+  activeChatSessionId = "sess-42",
+  moreOpen = false,
+  hidden = false,
+  onToggleMore = vi.fn(),
+}: {
+  initialPath?: string;
+  activeChatSessionId?: string | null;
+  moreOpen?: boolean;
+  hidden?: boolean;
+  onToggleMore?: () => void;
+} = {}) {
+  const view = render(
+    <MemoryRouter initialEntries={[initialPath]}>
+      <LocationProbe />
+      <Routes>
+        <Route
+          path="*"
+          element={
+            <MobileTabBar
+              activeChatSessionId={activeChatSessionId}
+              hidden={hidden}
+              moreOpen={moreOpen}
+              onToggleMore={onToggleMore}
+              workspaceId="ws-1"
+            />
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+  return { ...view, onToggleMore };
+}
+
+describe("MobileTabBar", () => {
+  it("renders all 5 primary mobile entries and navigates between tabs", async () => {
+    const user = userEvent.setup();
+    const { onToggleMore } = renderTabBar({ initialPath: "/w/ws-1/chat/sess-42" });
+
+    expect(screen.getByRole("navigation", { name: "底部主导航" })).toBeInTheDocument();
+    const chatBtn = screen.getByRole("button", { name: "对话" });
+    const graphsBtn = screen.getByRole("button", { name: "图谱" });
+    const practiceBtn = screen.getByRole("button", { name: "练习" });
+    const sourcesBtn = screen.getByRole("button", { name: "资料" });
+    const moreBtn = screen.getByRole("button", { name: "更多" });
+
+    expect(chatBtn).toHaveAttribute("aria-current", "page");
+
+    await user.click(graphsBtn);
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/w/ws-1/graphs");
+    expect(graphsBtn).toHaveAttribute("aria-current", "page");
+
+    await user.click(practiceBtn);
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/w/ws-1/practice");
+    expect(practiceBtn).toHaveAttribute("aria-current", "page");
+
+    await user.click(sourcesBtn);
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/w/ws-1/sources");
+    expect(sourcesBtn).toHaveAttribute("aria-current", "page");
+
+    // Switching back to Chat restores the active chat session
+    await user.click(chatBtn);
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/w/ws-1/chat/sess-42");
+
+    // Tapping More toggles the drawer callback without navigating away
+    await user.click(moreBtn);
+    expect(onToggleMore).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/w/ws-1/chat/sess-42");
+  });
+
+  it("falls back to /chat/new when no active chat session is recorded", async () => {
+    const user = userEvent.setup();
+    renderTabBar({ initialPath: "/w/ws-1/graphs", activeChatSessionId: null });
+    await user.click(screen.getByRole("button", { name: "对话" }));
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/w/ws-1/chat/new");
+  });
+
+  it("hides cleanly when hidden is true (soft keyboard / modal state)", () => {
+    renderTabBar({ hidden: true });
+    const nav = document.querySelector(".mobile-tab-bar")!;
+    expect(nav).toHaveClass("is-hidden");
+    expect(nav).toHaveAttribute("aria-hidden", "true");
+    expect(nav).toHaveAttribute("data-mobile-tab-bar-state", "hidden");
+  });
+
+  it("tracks editable input focus in useMobileKeyboardVisibility", () => {
+    vi.useFakeTimers();
+    function Harness() {
+      const keyboardOpen = useMobileKeyboardVisibility();
+      return (
+        <div>
+          <textarea aria-label="输入消息" />
+          <span data-testid="kb">{keyboardOpen ? "open" : "closed"}</span>
+        </div>
+      );
+    }
+    render(<Harness />);
+    const textarea = screen.getByLabelText("输入消息");
+    expect(screen.getByTestId("kb")).toHaveTextContent("closed");
+
+    fireEvent.focusIn(textarea);
+    expect(screen.getByTestId("kb")).toHaveTextContent("open");
+
+    fireEvent.focusOut(textarea);
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
+    expect(screen.getByTestId("kb")).toHaveTextContent("closed");
+    vi.useRealTimers();
+  });
+});

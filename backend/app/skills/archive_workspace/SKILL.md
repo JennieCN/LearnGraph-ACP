@@ -5,6 +5,12 @@ description: 安全创建/解压归档并生成成员清单，防止 zip-slip �
 
 # 归档与解压
 
+> **免沙箱优先路径（重要）**：如果用户只是上传了 `.zip` 课件/笔记/真题压缩包让你查看、阅读或导入复习（或在 `sandbox_available=false` 的无 Docker 网页环境中），**请直接调用内置工具 `lg_file_search_and_read` / `read_session_file`**，无需启动沙箱或运行本 Skill 的 Python 脚本：
+> - 查看包内目录：`lg_file_search_and_read(action="inspect", file_id=...)` 或 `action="read"`
+> - 直接读取包内 PDF/PPTX/DOCX/XLSX/MD/TXT/代码/图片：`lg_file_search_and_read(action="read", file_id=..., locator="<包内路径>", page=..., page_end=...)`
+> - 安全批量解包导入工作区资料库：`lg_file_search_and_read(action="extract", file_id=...)`
+> 仅在沙箱/桌面终端可用且需要**新建打包 `.zip`** 或自定义脚本处理时再使用下列脚本。
+
 ## When to use
 
 - 需要把工作区文件/目录**打包成 zip**（交付、备份、转移）。

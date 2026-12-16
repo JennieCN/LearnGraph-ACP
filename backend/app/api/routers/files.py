@@ -405,6 +405,54 @@ def preview_archive(
     return archive_response(SessionFileObject(files.storage, record.object_key, record.size_bytes, record.sha256, record.original_name), entry, revision, settings)
 
 
+class FileExtractRequest(BaseModel):
+    paths: list[str] | None = Field(default=None, max_length=200)
+    folder_name: str | None = Field(default=None, max_length=120)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
+@router.post("/{file_id}/extract")
+def extract_archive(
+    file_id: str,
+    db: DB,
+    context: CurrentWorkspace,
+    settings: AppSettings,
+    payload: FileExtractRequest | None = None,
+) -> dict:
+    """Safely unpack a stored .zip archive into workspace materials without Docker sandbox."""
+    from app.services.zip_archive import extract_zip_to_workspace, is_zip_filename
+
+    _require_file_access(db, context, file_id, "write")
+    record = service(db, context, settings).content_record(file_id)
+    if not is_zip_filename(record.original_name, record.mime_type):
+        raise AppError(422, "not_a_zip_archive", "仅支持解压 .zip 格式的压缩包文件。")
+    req = payload or FileExtractRequest()
+    validated_session_id: str | None = None
+    if req.session_id:
+        session_row = db.scalar(
+            select(ChatSession).where(
+                ChatSession.workspace_id == context.workspace_id,
+                ChatSession.id == req.session_id,
+            )
+        )
+        if session_row is None or not AuthorizationService(db, context.principal).can_access_resource(
+            context.workspace, "session", session_row.id, "write"
+        ):
+            raise AppError(404, "session_not_found", "会话不存在或无权访问。")
+        validated_session_id = session_row.id
+    return extract_zip_to_workspace(
+        db,
+        workspace_id=context.workspace_id,
+        actor_id=context.principal.user_id,
+        settings=settings,
+        archive_record=record,
+        chat_session_id=validated_session_id,
+        paths=req.paths,
+        folder_name=req.folder_name,
+        commit=True,
+    )
+
+
 @router.get("/{file_id}/stream-ticket")
 def file_stream_ticket(file_id: str, db: DB, context: CurrentWorkspace, settings: AppSettings,
                        credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)]) -> dict:

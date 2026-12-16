@@ -193,8 +193,8 @@ _ACP_TUTOR_SYSTEM_PROMPT = """\
    - `lg_learning_mastery_read` / `lg_learning_evidence_record` / `lg_review_list_due` / `lg_practice_wrong_book`。
    - `lg_study_notes_list` / `lg_study_note_read` / `lg_study_note_suggest`。
    - `lg_memory_search` / `lg_memory_propose`。
-2. **文档深读与多媒体**：
-   - `lg_file_search_and_read`（`list`/`search`/`inspect`/`read`，读取图片附件会自动附带原生图像回传）。
+2. **文档深读、ZIP 压缩包与多媒体**：
+   - `lg_file_search_and_read`（`list`/`search`/`inspect`/`read`/`extract`；读取图片附件会自动附带原生图像回传；**原生内置安全 `.zip` 解析与解包能力，完全无需 Docker 沙箱或终端即可直接读取/解压用户上传的 `.zip` 压缩包**：`inspect` 查看包内文件清单、`read(file_id=..., locator='<包内路径>', page=..., page_end=...)` 直接读取包内 PDF/PPTX/DOCX/XLSX/MD/TXT/代码/图片、`extract(file_id=...)` 将包内资料批量导入工作区资料库与会话文件）。
    - `lg_document_read`（文档深读 Harness：`inspect`/`outline`/`search`/`read`/`read_table`/`read_image`/`scan`/`summary`/`read_tool_result`，支持原生看图）。
    - `lg_media_analyze`（`analyze_image` / `transcribe_audio`）。
 3. **交互 UI / Canvas / Magic Card / 图表 / 原生卡片 / 双向 SubApp**：
@@ -1330,6 +1330,21 @@ class ACPChatStreamRunner:
                 for f in attached_files[:12]
             )
             sections.append(f"- 本轮附带文件: {file_desc}")
+            from app.core.config import get_settings
+            from app.providers.storage_factory import object_storage_provider
+            from app.services.zip_archive import (
+                format_zip_manifest_for_prompt,
+                is_zip_filename,
+            )
+
+            zip_files = [
+                f for f in attached_files[:6] if is_zip_filename(f.original_name, f.mime_type)
+            ]
+            if zip_files:
+                resolved_settings = getattr(self.chat, "settings", None) or get_settings()
+                storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
+                for zf_rec in zip_files:
+                    sections.append(format_zip_manifest_for_prompt(storage, zf_rec))
 
         # Rebuild full session lineage (including parent branch history) and honor /compact ContextSummary.
         prior_timeline = self._prior_session_timeline(
@@ -2722,6 +2737,21 @@ class ACPChatStreamRunner:
                 "附带文件: "
                 + ", ".join(f"{f.original_name} ({f.id})" for f in attached_files)
             )
+            from app.core.config import get_settings
+            from app.providers.storage_factory import object_storage_provider
+            from app.services.zip_archive import (
+                format_zip_manifest_for_prompt,
+                is_zip_filename,
+            )
+
+            zip_files = [
+                f for f in attached_files[:6] if is_zip_filename(f.original_name, f.mime_type)
+            ]
+            if zip_files:
+                resolved_settings = getattr(self.chat, "settings", None) or get_settings()
+                storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
+                for zf_rec in zip_files:
+                    turn_hint_lines.append(format_zip_manifest_for_prompt(storage, zf_rec))
         if web_search_enabled and search_route != "disabled":
             turn_hint_lines.append(
                 f"本轮联网搜索已开启（search_route={search_route}）"

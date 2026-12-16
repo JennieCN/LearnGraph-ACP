@@ -59,6 +59,7 @@ import {
   Settings,
   ShieldCheck,
   Split,
+  SquarePen,
   X,
 } from "lucide-react";
 import { toast } from '@/lib/notifications';
@@ -105,6 +106,7 @@ import {
   type LearningNodeContext,
 } from "@/lib/session-graph-binding";
 import { SettingsModal } from "@/components/layout/settings-modal";
+import { MobileTabBar, useMobileKeyboardVisibility } from "@/components/layout/mobile-tab-bar";
 import { SidebarVersion } from "@/components/layout/sidebar-version";
 import { RouteMotion } from "@/components/shared/route-motion";
 import { NativeActions } from "@/features/mobile/NativeActions";
@@ -2309,14 +2311,53 @@ function MobileNavDrawer({
   );
 }
 
+function resolveMobileTopBarTitle(pathname: string): string {
+  if (pathname.includes("/graphs") || pathname.includes("/capabilities")) {
+    return translateUi("知识图谱", "Knowledge Graphs");
+  }
+  if (pathname.includes("/practice")) {
+    return translateUi("练习", "Practice");
+  }
+  if (pathname.includes("/sources")) {
+    return translateUi("资料库", "Sources");
+  }
+  if (pathname.includes("/artifacts")) {
+    return translateUi("产物", "Artifacts");
+  }
+  if (pathname.includes("/channels")) {
+    return translateUi("渠道", "Channels");
+  }
+  if (pathname.includes("/schedules")) {
+    return translateUi("定时任务", "Schedules");
+  }
+  if (pathname.includes("/reflections")) {
+    return translateUi("回顾", "Reflections");
+  }
+  if (pathname.includes("/memory")) {
+    return translateUi("记忆", "Memory");
+  }
+  if (pathname.includes("/companion")) {
+    return translateUi("TA 的一生", "Companion");
+  }
+  if (pathname.includes("/goals")) {
+    return translateUi("学习目标", "Goals");
+  }
+  if (pathname.includes("/settings")) {
+    return translateUi("设置", "Settings");
+  }
+  return "LearnGraph";
+}
+
 function TopBar({
   graphOpen,
+  onNewChat,
   onOpenNav,
   onToggleGraph,
   railCollapsed,
   onToggleRail,
 }: {
   graphOpen?: boolean;
+  onNewChat?: () => void;
   onOpenNav: () => void;
   onToggleGraph?: () => void;
   railCollapsed?: boolean;
@@ -2329,6 +2370,7 @@ function TopBar({
   // 页面预览的全局暂停只属于「产物」页，其它页面顶栏不再常驻该按钮。
   const isArtifacts = pathname.includes("/artifacts");
   const previewsPaused = useAllPreviewsPaused();
+  const mobilePageTitle = resolveMobileTopBarTitle(pathname);
   useEffect(() => {
     // 信息密度固定为「舒适」，不再提供切换：清掉旧偏好与残留样式。
     delete document.documentElement.dataset.density;
@@ -2338,12 +2380,28 @@ function TopBar({
     <header className="workspace-topbar">
       <div className="workspace-topbar__left">
         <MobileNavTrigger onOpen={onOpenNav} />
+      </div>
+      <div className="workspace-topbar__center">
         {isChat ? (
           // The chat page portals its model picker in here on phone widths.
           <div className="topbar-model-slot" id="topbar-model-slot" />
-        ) : null}
+        ) : (
+          <span className="workspace-topbar__title">{mobilePageTitle}</span>
+        )}
       </div>
       <div className="workspace-topbar__actions">
+        {isChat && onNewChat ? (
+          <Button
+            aria-label={translateUi("新建对话", "New chat")}
+            className="topbar-new-chat-btn shrink-0 md:hidden"
+            onClick={onNewChat}
+            size="icon-sm"
+            title={translateUi("新建对话", "New chat")}
+            variant="ghost"
+          >
+            <SquarePen className="size-4" />
+          </Button>
+        ) : null}
         {isArtifacts ? (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -3801,6 +3859,40 @@ function WorkspaceShellContent() {
   const isDocumentReader = pathname.includes("/documents/");
   const isSettings = pathname.includes("/settings/");
   const isMemory = pathname.includes("/memory");
+  const mobileKeyboardOpen = useMobileKeyboardVisibility();
+  const mobileTabBarHidden = isSettings || mobileKeyboardOpen;
+  const lastChatStorageKey = workspaceId
+    ? `learngraph:last-chat-session:${workspaceId}`
+    : null;
+  const [lastChatSessionId, setLastChatSessionId] = useState<string | null>(() => {
+    if (!lastChatStorageKey) return null;
+    try {
+      return window.sessionStorage.getItem(lastChatStorageKey);
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    if (!lastChatStorageKey) {
+      setLastChatSessionId(null);
+      return;
+    }
+    const matched = pathname.match(/\/chat\/([^/]+)/)?.[1];
+    if (matched && matched !== "new") {
+      setLastChatSessionId(matched);
+      try {
+        window.sessionStorage.setItem(lastChatStorageKey, matched);
+      } catch {
+        // Ignore storage access errors.
+      }
+      return;
+    }
+    try {
+      setLastChatSessionId(window.sessionStorage.getItem(lastChatStorageKey));
+    } catch {
+      // Ignore storage access errors.
+    }
+  }, [lastChatStorageKey, pathname]);
   // Remember the last non-settings location so closing the modal can restore it,
   // even across a full page refresh while the settings modal is open.
   const settingsOriginStorageKey = workspaceId
@@ -3978,6 +4070,7 @@ function WorkspaceShellContent() {
           "workspace-shell--rail-collapsed",
         showContextRail && graphDrawerOpen && "workspace-shell--graph-open",
       )}
+      data-mobile-tab-bar={mobileTabBarHidden ? "hidden" : "visible"}
       data-rail-state={railAvailable ? (railCollapsedEffective ? "collapsed" : "expanded") : "unavailable"}
       data-sidebar-state={collapsed ? "collapsed" : "expanded"}
       ref={shellRef}
@@ -3999,6 +4092,7 @@ function WorkspaceShellContent() {
           isGoalClarify && "workspace-main--goal",
           isChannels && "workspace-main--channels",
           isSources && "workspace-main--sources",
+          isDocumentReader && "workspace-main--document-reader",
         )}
       >
         {isSettings ? (
@@ -4015,13 +4109,18 @@ function WorkspaceShellContent() {
         ) : (
           <>
             {isDocumentReader ? (
-              <header className="sticky top-0 z-30 flex min-h-14 items-center gap-2 border-b bg-background/98 px-3 lg:hidden">
+              <header className="document-reader-mobile-topbar sticky top-0 z-30 flex min-h-14 items-center gap-2 border-b bg-background/85 px-3 pt-[env(safe-area-inset-top,0px)] backdrop-blur-xl lg:hidden">
                 <MobileNavTrigger onOpen={openNavDrawer} />
                 <span className="text-sm font-semibold">LearnGraph</span>
               </header>
             ) : isChannels || isSources ? null : (
               <TopBar
                 graphOpen={graphDrawerOpen}
+                onNewChat={
+                  workspaceId
+                    ? () => navigate(`/w/${workspaceId}/chat/new`)
+                    : undefined
+                }
                 onOpenNav={openNavDrawer}
                 onToggleGraph={
                   showContextRail
@@ -4036,6 +4135,13 @@ function WorkspaceShellContent() {
           </>
         )}
       </main>
+      <MobileTabBar
+        activeChatSessionId={lastChatSessionId}
+        hidden={mobileTabBarHidden}
+        moreOpen={navOpen}
+        onToggleMore={() => setNavOpen((current) => !current)}
+        workspaceId={workspaceId}
+      />
       {/* 左侧导航抽屉：常驻 DOM，位移由 --lg-left-drawer-progress 驱动 */}
       <MobileNavDrawer onOpenChange={setNavOpen} open={navOpen} />
       {railAvailable ? (

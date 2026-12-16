@@ -931,7 +931,7 @@ function SessionProjectsContent({
           </>}
           <DropdownMenu>
             <DropdownMenuTrigger asChild><Button aria-label={isProjects ? translateUi("管理项目分组", "Manage project groups") : translateUi("管理最近会话", "Manage recent conversations")} className="sidebar-section__more" size="icon-xs" variant="ghost"><MoreHorizontal className="size-3.5" /></Button></DropdownMenuTrigger>
-            <DropdownMenuContent align="end" side="right" className="w-48">
+            <DropdownMenuContent align="end" side="right" className="ios-mobile-sheet w-48">
               {isProjects && onChangeProjectSortMode ? <>
                 <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">{translateUi("排序方式", "Sort by")}</DropdownMenuLabel>
                 {PROJECT_SORT_OPTIONS.map((option) => (

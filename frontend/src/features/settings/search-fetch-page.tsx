@@ -119,8 +119,9 @@ function DecisionButtons({
 }
 
 /** 网页抓取通道设置（工作区级：沙箱开关 + 通道优先级）。 */
-function FetchChannelSettings({ nativeDesktop, settingsQuery }: {
+function FetchChannelSettings({ nativeDesktop, sandboxDisabled = false, settingsQuery }: {
   nativeDesktop: boolean;
+  sandboxDisabled?: boolean;
   settingsQuery: UseQueryResult<WebFetchRuntimeSettings, Error>;
 }) {
   useUiLocale();
@@ -151,7 +152,8 @@ function FetchChannelSettings({ nativeDesktop, settingsQuery }: {
     JSON.stringify(data.priority) !== JSON.stringify(priority);
   const withRank = (channel: WebFetchChannel, rank: number) => {
     if (rank < 0) return priority;
-    const others = priority.filter((item) => item !== channel);
+    const base = sandboxDisabled ? priority.filter((item) => item !== "sandbox") : priority;
+    const others = base.filter((item) => item !== channel);
     if (rank === 0) {
       if (others.length === 0) {
         toast.error("至少保留一个抓取通道");
@@ -163,9 +165,12 @@ function FetchChannelSettings({ nativeDesktop, settingsQuery }: {
     next.splice(Math.min(rank - 1, next.length), 0, channel);
     return next;
   };
+  const visibleChannels: readonly WebFetchChannel[] = sandboxDisabled
+    ? (["remote", "hosted"] as const)
+    : (["sandbox", "remote", "hosted"] as const);
   const effectiveLabel = data?.effective_channel === "native"
     ? translateUi("本机网络抓取", "Native host fetch")
-    : data?.sandbox_effective && data.effective_channel === "sandbox"
+    : !sandboxDisabled && data?.sandbox_effective && data.effective_channel === "sandbox"
     ? "沙箱隔离抓取"
     : data?.effective_channel === "remote"
       ? "远程抓取 Provider"
@@ -176,47 +181,51 @@ function FetchChannelSettings({ nativeDesktop, settingsQuery }: {
   if (settingsQuery.isError) return <ErrorState message={settingsQuery.error.message} />;
   const channelSettings = (
     <div className="space-y-5">
-      <div className="flex items-start justify-between gap-4">
-        <div className="space-y-1">
-          <p className="text-sm font-medium">沙箱隔离抓取</p>
-          <p className="text-xs text-muted-foreground">
-            优先在隔离容器中抓取网页，避免在主机进程解析不可信 HTML。
-          </p>
-          {data && !data.global_sandbox_gate ? (
-            nativeDesktop ? (
-              <p className="text-xs text-muted-foreground">
-                本机抓取使用此电脑的网络，不需要开启沙箱抓取开关；该开关只影响 Docker/Web 部署的沙箱通道。
-              </p>
-            ) : (
-              <p className="text-xs text-destructive" role="alert">
-                全局沙箱抓取开关（LEARNGRAPH_SANDBOX_WEB_FETCH_ENABLED）已关闭。
-              </p>
-            )
-          ) : null}
-          {data && data.sandbox_enabled && data.global_sandbox_gate && data.allowlist_count === 0 && !data.allow_all ? (
+      {!sandboxDisabled ? (
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-sm font-medium">沙箱隔离抓取</p>
             <p className="text-xs text-muted-foreground">
-              尚未配置白名单域名，沙箱通道暂不可用。
+              优先在隔离容器中抓取网页，避免在主机进程解析不可信 HTML。
             </p>
-          ) : null}
-          {data && data.sandbox_enabled && data.global_sandbox_gate && !data.egress_enabled ? (
-            <p className="text-xs text-destructive" role="alert">
-              沙箱网络出口（LEARNGRAPH_SANDBOX_EGRESS_ENABLED）已关闭。
-            </p>
-          ) : null}
-          {data && data.sandbox_enabled && data.global_sandbox_gate && !data.image_available ? (
-            <p className="text-xs text-destructive" role="alert">
-              沙箱抓取镜像尚未就绪，请检查 Sandbox 运行时。
-            </p>
-          ) : null}
+            {data && !data.global_sandbox_gate ? (
+              nativeDesktop ? (
+                <p className="text-xs text-muted-foreground">
+                  本机抓取使用此电脑的网络，不需要开启沙箱抓取开关；该开关只影响 Docker/Web 部署的沙箱通道。
+                </p>
+              ) : (
+                <p className="text-xs text-destructive" role="alert">
+                  全局沙箱抓取开关（LEARNGRAPH_SANDBOX_WEB_FETCH_ENABLED）已关闭。
+                </p>
+              )
+            ) : null}
+            {data && data.sandbox_enabled && data.global_sandbox_gate && data.allowlist_count === 0 && !data.allow_all ? (
+              <p className="text-xs text-muted-foreground">
+                尚未配置白名单域名，沙箱通道暂不可用。
+              </p>
+            ) : null}
+            {data && data.sandbox_enabled && data.global_sandbox_gate && !data.egress_enabled ? (
+              <p className="text-xs text-destructive" role="alert">
+                沙箱网络出口（LEARNGRAPH_SANDBOX_EGRESS_ENABLED）已关闭。
+              </p>
+            ) : null}
+            {data && data.sandbox_enabled && data.global_sandbox_gate && !data.image_available ? (
+              <p className="text-xs text-destructive" role="alert">
+                沙箱抓取镜像尚未就绪，请检查 Sandbox 运行时。
+              </p>
+            ) : null}
+          </div>
+          <Switch checked={sandboxEnabled} disabled={save.isPending} onCheckedChange={setSandboxEnabled} />
         </div>
-        <Switch checked={sandboxEnabled} disabled={save.isPending} onCheckedChange={setSandboxEnabled} />
-      </div>
+      ) : null}
       {data ? (
         <div className="flex flex-wrap gap-2">
-          <StatePill
-            label={data.sandbox_effective ? "沙箱抓取：就绪" : "沙箱抓取：未就绪"}
-            status={data.sandbox_effective ? "healthy" : "warning"}
-          />
+          {!sandboxDisabled ? (
+            <StatePill
+              label={data.sandbox_effective ? "沙箱抓取：就绪" : "沙箱抓取：未就绪"}
+              status={data.sandbox_effective ? "healthy" : "warning"}
+            />
+          ) : null}
           <StatePill
             label={data.remote_configured ? "远程 Provider：已配置" : "远程 Provider：未配置"}
             status={data.remote_configured ? "healthy" : "warning"}
@@ -229,8 +238,11 @@ function FetchChannelSettings({ nativeDesktop, settingsQuery }: {
       ) : null}
       <div className="space-y-3">
         <p className="text-sm font-medium">抓取优先级（自上而下，不可用时自动回退）</p>
-        {(["sandbox", "remote", "hosted"] as const).map((channel) => {
-          const rank = priority.indexOf(channel) + 1;
+        {visibleChannels.map((channel) => {
+          const effectivePriority = sandboxDisabled
+            ? priority.filter((item) => item !== "sandbox")
+            : priority;
+          const rank = effectivePriority.indexOf(channel) + 1;
           return (
             <div className="flex items-center justify-between gap-4 rounded-xl border border-muted bg-muted/20 px-4 py-3" key={channel}>
               <p className="text-sm font-medium">{FETCH_CHANNEL_LABELS[channel]}</p>
@@ -245,7 +257,7 @@ function FetchChannelSettings({ nativeDesktop, settingsQuery }: {
                 <SelectContent>
                   <SelectItem value="1">第 1 优先</SelectItem>
                   <SelectItem value="2">第 2 优先</SelectItem>
-                  <SelectItem value="3">第 3 优先</SelectItem>
+                  {!sandboxDisabled ? <SelectItem value="3">第 3 优先</SelectItem> : null}
                   <SelectItem value="0">不启用</SelectItem>
                 </SelectContent>
               </Select>
@@ -1235,7 +1247,11 @@ export function SearchFetchPage() {
           description="网页抓取走哪个通道（工作区级，对所有会话生效）。"
           title="网页抓取通道"
         />
-        <FetchChannelSettings nativeDesktop={nativeDesktop} settingsQuery={settingsQuery} />
+        <FetchChannelSettings
+          nativeDesktop={nativeDesktop}
+          sandboxDisabled={deployment.data?.sandbox_enabled === false}
+          settingsQuery={settingsQuery}
+        />
       </Surface>
       <BrowserProfilesSection />
       {!nativeDesktop ? <EgressApprovalQueue /> : null}

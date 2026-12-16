@@ -12,15 +12,23 @@
     <meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="LearnGraph" />
+    <style>
+      html, body { background-color: #f7f7f7; }
+      @media (prefers-color-scheme: dark) { html:not(.light), html:not(.light) body { background-color: #0b0d10; } }
+      html.dark, html.dark body { background-color: #0b0d10; }
+    </style>
     <script>
       try {
         var raw = localStorage.getItem('lg-appearance');
         var theme = raw ? (JSON.parse(raw) || {}).theme : localStorage.getItem('lg-theme');
-        var dark = theme === 'dark' || (theme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var prefersDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var dark = theme === 'dark' || (theme === 'system' && prefersDark);
         document.documentElement.classList.toggle('dark', dark);
+        document.documentElement.classList.toggle('light', !dark);
         var color = dark ? '#0b0d10' : '#f7f7f7';
+        document.documentElement.style.backgroundColor = color;
         document.querySelectorAll('meta[name="theme-color"]').forEach(function (el) { el.setAttribute('content', color); });
       } catch (e) {}
     </script>

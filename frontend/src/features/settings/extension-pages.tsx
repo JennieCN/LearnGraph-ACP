@@ -120,6 +120,7 @@ export function ExtensionsPage() {
   useUiLocale();
   const deployment = useDesktopDeployment();
   const isDesktop = isNativeDesktop(deployment.data);
+  const sandboxDisabled = deployment.data?.sandbox_enabled === false;
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = normalizeHubTab(searchParams.get("extensionTab"));
 
@@ -134,7 +135,11 @@ export function ExtensionsPage() {
   return (
     <PageFrame>
       <PageIntro
-        description={translateUi("MCP、Skills、插件、可信组件与沙箱的统一入口。安装、秘密、权限、扫描与沙箱执行均由后端完成。", "Manage MCP, skills, plugins, trusted components and the sandbox. Installation, secrets, permissions, scans and sandbox execution are handled by the server.")}
+        description={
+          sandboxDisabled
+            ? translateUi("MCP、Skills、插件、可信组件与子应用预览域名的统一入口。安装、秘密、权限与扫描均由后端完成。", "Manage MCP, skills, plugins, trusted components and SubApp preview settings. Installation, secrets, permissions and scans are handled by the server.")
+            : translateUi("MCP、Skills、插件、可信组件与沙箱的统一入口。安装、秘密、权限、扫描与沙箱执行均由后端完成。", "Manage MCP, skills, plugins, trusted components and the sandbox. Installation, secrets, permissions, scans and sandbox execution are handled by the server.")
+        }
         eyebrow="Extensions hub"
         title={translateUi("扩展中心", "Extensions")}
       />
@@ -145,7 +150,13 @@ export function ExtensionsPage() {
         >
           {HUB_TABS.map((item) => (
             <TabsTrigger key={item.value} value={item.value}>
-              {item.value === "sandbox" && isDesktop ? translateUi("运行环境", "Runtime") : item.label}
+              {item.value === "sandbox"
+                ? isDesktop
+                  ? translateUi("运行环境", "Runtime")
+                  : sandboxDisabled
+                    ? translateUi("子应用预览", "SubApp preview")
+                    : item.label
+                : item.label}
             </TabsTrigger>
           ))}
         </TabsList>

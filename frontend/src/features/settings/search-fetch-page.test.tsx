@@ -166,4 +166,36 @@ describe('desktop web fetch settings', () => {
     expect(screen.getAllByRole('combobox')).toHaveLength(3);
     expect(screen.queryByText('本机网络', { exact: true })).not.toBeInTheDocument();
   });
+
+  it('hides Docker sandbox fetch toggle and unready pill when deployment sandbox_enabled is false', async () => {
+    nativeRuntime = null;
+    delete runtime.native_effective;
+    delete runtime.native_browser_available;
+    delete runtime.native_browser_name;
+    runtime.effective_channel = 'hosted';
+    runtime.hosted_configured = true;
+    runtime.sandbox_effective = false;
+    vi.spyOn(apiClient, 'get').mockImplementation(async path => {
+      switch (path) {
+        case '/deployment/profile':
+          return { deployment_profile: 'self_hosted_team', native_runtime: null, sandbox_enabled: false };
+        case '/fetch-authorizations/settings': return structuredClone(runtime);
+        case '/settings': return [];
+        case '/browser-profiles': return { items: [] };
+        case '/fetch-authorizations/user-policy':
+          return { allowed_domains: [], allow_without_confirmation: false };
+        case '/egress-approvals':
+        case '/fetch-authorizations':
+        case '/sandbox-net/audit': return { items: [], total: 0, offset: 0, limit: 20 };
+        default: throw new Error(`Unexpected API GET ${path}`);
+      }
+    });
+    renderPage();
+    await screen.findByText('当前生效通道：Qwen 托管抓取');
+    expect(screen.queryByText('沙箱隔离抓取')).not.toBeInTheDocument();
+    expect(screen.queryByText('沙箱抓取：未就绪')).not.toBeInTheDocument();
+    expect(screen.queryByText(/全局沙箱抓取开关/)).not.toBeInTheDocument();
+    expect(screen.getByText('Qwen 托管：已配置')).toBeInTheDocument();
+    expect(screen.getAllByRole('combobox')).toHaveLength(2);
+  });
 });
