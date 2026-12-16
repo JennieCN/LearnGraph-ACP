@@ -736,13 +736,13 @@ def test_acp_rebuilt_summary_preserves_history_files_and_dedups_zip_and_redacts_
     # P2-12: agy internal .gemini/antigravity-cli path redaction.
     title, clean_in = _sanitize_acp_tool_display(
         "read_file",
-        "read_file /Users/cityu/.gemini/antigravity-cli/mcp/learngraph/lg_document_read.json",
-        {"Path": "/Users/cityu/.gemini/antigravity-cli/mcp/learngraph/lg_document_read.json"},
+        "read_file /Users/example/.gemini/antigravity-cli/mcp/learngraph/lg_document_read.json",
+        {"Path": "/Users/example/.gemini/antigravity-cli/mcp/learngraph/lg_document_read.json"},
     )
-    assert "/Users/cityu" not in title
+    assert "/Users/example" not in title
     assert ".gemini/antigravity-cli" not in title
     assert title == "读取内部工具定义"
-    assert "/Users/cityu" not in clean_in["Path"]
+    assert "/Users/example" not in clean_in["Path"]
     assert ".gemini/antigravity-cli" not in clean_in["Path"]
 
 

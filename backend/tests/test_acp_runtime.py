@@ -2071,6 +2071,6 @@ def test_acp_settings_tightened_defaults_and_home_binary_detection(
     assert acp_config.detect_acp_binary() == str(fake_bin)
 
     config_src = Path(acp_config.__file__).read_text(encoding="utf-8")
-    assert "/Users/cityu/" not in config_src
+    assert "/Users/" not in config_src
 
 

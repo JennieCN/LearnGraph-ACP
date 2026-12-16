@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-REMOTE="origin"
+REMOTE="upstream"
 UPSTREAM_BRANCH="main"
 APPLY_MODE="0"
 SKIP_TESTS="0"
@@ -19,13 +19,13 @@ usage() {
 
 默认模式（安全预演，不修改任何分支或文件）：
   1. 检查工作区是否干净（若存在未提交修改则直接退出保护）
-  2. 执行 git fetch origin main，展示上游新增提交与相对当前分支的变更统计
-  3. 使用 git merge-tree --write-tree HEAD origin/main 做无副作用冲突预演
+  2. 执行 git fetch upstream main，展示上游新增提交与相对当前分支的变更统计
+  3. 使用 git merge-tree --write-tree HEAD upstream/main 做无副作用冲突预演
 
 选项：
   --apply            执行真实同步：自动创建备份分支 backup/pre-sync-YYYYMMDD-HHMMSS，
-                     执行 git merge --no-edit origin/main，成功后自动运行 ACP 回归测试
-  --remote <NAME>    指定远端名（默认：origin）
+                     执行 git merge --no-edit upstream/main，成功后自动运行 ACP 回归测试
+  --remote <NAME>    指定远端名（默认：upstream）
   --branch <BRANCH>  指定上游分支名（默认：main）
   --skip-tests       配合 --apply 使用，跳过合并后的 pytest 回归（不推荐）
   -h, --help         显示本帮助

@@ -1,3 +1,7 @@
+> [!NOTE]
+> **LearnGraph-ACP (`feat/acp-runtime-personal`)** — Personal enhanced fork of [SunnyBoy-y/LearnGraph](https://github.com/SunnyBoy-y/LearnGraph) adding Antigravity ACP runtime (41 reverse MCP tools / 209 native tools), Docker-free ZIP & fast PDF review, and iPhone standalone PWA + secure remote Web mode.
+> See **[README-ACP.md](./README-ACP.md)** for setup, features, and upstream sync (`main` mirrors upstream).
+
 <p align="center">
   <img src=".github/assets/learngraph-readme-hero.png" alt="LearnGraph: an interactive knowledge roadmap that grows as you learn" width="100%">
 </p>
