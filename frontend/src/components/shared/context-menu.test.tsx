@@ -32,10 +32,14 @@ function touch(node: Element, type: string, options?: { x?: number; id?: number;
   fireEvent(node, event);
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  document.documentElement.removeAttribute("data-mobile-action-sheet-open");
+});
 
 describe("object context menu", () => {
-  it("uses the same actions for context click, the more button and keyboard; the child wins", () => {
+  it("uses the same actions for context click, the more button and keyboard; the child wins (desktop)", () => {
     const { file, action } = fixture();
     expect(fireEvent.contextMenu(file, { clientX: 120, clientY: 140 })).toBe(false);
     expect(screen.getAllByRole("menu")).toHaveLength(1);
@@ -63,7 +67,7 @@ describe("object context menu", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  it("opens the same anchored popover on long press without activating the file", () => {
+  it("opens the anchored popover on long press on desktop without activating the file", () => {
     vi.useFakeTimers();
     const { file, primary } = fixture();
     touch(file, "pointerdown");
@@ -82,29 +86,46 @@ describe("object context menu", () => {
     expect(primary).toHaveBeenCalledTimes(1);
   });
 
-  it("uses a non-modal popover on narrow screens and keeps the submenu in place", () => {
-    vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true })));
-    try {
-      const { action } = fixture();
-      const more = screen.getByRole("button", { name: "More" });
-      fireEvent.click(more);
-      const menu = screen.getByRole("menu");
-      expect(menu).toHaveClass("object-menu-popover");
-      expect(menu).not.toHaveAttribute("aria-modal", "true");
-      expect(document.body).not.toHaveAttribute("data-scroll-locked");
-      expect(screen.getAllByRole("separator")).toHaveLength(1);
-      expect(screen.getByRole("separator").nextElementSibling).toBe(screen.getByRole("menuitem", { name: "Delete" }));
-      fireEvent.click(screen.getByRole("menuitem", { name: /Move to/ }));
-      expect(screen.getByRole("menu")).toBe(menu);
-      fireEvent.click(screen.getByRole("menuitem", { name: /返回/ }));
-      fireEvent.click(screen.getByRole("menuitem", { name: /Move to/ }));
-      fireEvent.click(screen.getByRole("menuitem", { name: "Folder" }));
-      expect(action).toHaveBeenCalledOnce();
-      expect(action).toHaveBeenCalledWith("move");
-    } finally { vi.unstubAllGlobals(); }
+  it("renders native iOS Bottom Action Sheet on phone (< 768px) with cancel button, destructive separator, and submenu navigation", () => {
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: query === "(max-width: 767px)",
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })));
+    const { action } = fixture();
+    const more = screen.getByRole("button", { name: "More" });
+    fireEvent.click(more);
+
+    const menu = screen.getByRole("menu");
+    expect(menu).toHaveClass("mobile-action-sheet");
+    expect(document.querySelector(".mobile-action-sheet__backdrop")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "取消" })).toBeInTheDocument();
+
+    // Destructive item is separated and marked destructive
+    expect(screen.getAllByRole("separator")).toHaveLength(1);
+    const deleteItem = screen.getByRole("menuitem", { name: "Delete" });
+    expect(deleteItem).toHaveClass("mobile-action-sheet__item--destructive");
+    expect(screen.getByRole("separator").nextElementSibling).toBe(deleteItem);
+
+    // Submenu stays inside the Action Sheet
+    fireEvent.click(screen.getByRole("menuitem", { name: /Move to/ }));
+    expect(screen.getByRole("menu")).toBe(menu);
+    fireEvent.click(screen.getByRole("menuitem", { name: /返回/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Move to/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Folder" }));
+    expect(action).toHaveBeenCalledOnce();
+    expect(action).toHaveBeenCalledWith("move");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    // Cancel button closes the Action Sheet
+    fireEvent.click(more);
+    expect(screen.getByRole("menu")).toHaveClass("mobile-action-sheet");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  it("keeps the menu open during internal scrolling and closes when the view scrolls", () => {
+  it("keeps desktop menu open during internal scrolling and closes when the view scrolls", () => {
     const { file } = fixture();
     const more = screen.getByRole("button", { name: "More" });
     fireEvent.click(more);
@@ -131,14 +152,25 @@ describe("object context menu", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  it("cancels long press past the 5px threshold and while an ancestor canvas is panning", () => {
+  it("tolerates minor finger jitter up to 12px and cancels past 12px or while panning", () => {
     vi.useFakeTimers();
     const { file } = fixture();
+
+    // 8px jitter is within 12px tolerance -> long press succeeds
     touch(file, "pointerdown", { x: 40 });
-    touch(file, "pointermove", { x: 46 });
+    touch(file, "pointermove", { x: 48 });
+    act(() => vi.advanceTimersByTime(520));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    act(() => window.dispatchEvent(new PopStateEvent("popstate")));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    // 14px movement exceeds 12px tolerance -> cancels
+    touch(file, "pointerdown", { x: 40 });
+    touch(file, "pointermove", { x: 54 });
     act(() => vi.advanceTimersByTime(600));
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 
+    // Ancestor canvas panning -> cancels
     file.parentElement!.setAttribute("data-panning", "true");
     touch(file, "pointerdown", { x: 40 });
     act(() => vi.advanceTimersByTime(600));

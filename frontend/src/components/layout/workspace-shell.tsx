@@ -14,6 +14,7 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type RefObject,
 } from "react"
 import { lazy, memo, Suspense } from "react";
 import { applyAppearance } from "@/lib/appearance";
@@ -110,25 +111,34 @@ import {
   type LearningNodeContext,
 } from "@/lib/session-graph-binding";
 import { SettingsModal } from "@/components/layout/settings-modal";
+import { MobileMoreSheet } from "@/components/layout/mobile-more-sheet";
 import {
   MobileTabBar,
   shouldHideMobileTabBar,
   useMobileKeyboardVisibility,
 } from "@/components/layout/mobile-tab-bar";
 import { SidebarVersion } from "@/components/layout/sidebar-version";
+import { MobileBottomSheet } from "@/components/shared/mobile-bottom-sheet";
 import { RouteMotion } from "@/components/shared/route-motion";
 import { NativeActions } from "@/features/mobile/NativeActions";
 import { PendingShareConsumer } from "@/features/mobile/PendingShareConsumer";
 import {
+  getMobileParentTabPath,
+  isMobilePrimaryTabPath,
   isSecondaryDetailRoute,
+  markMobileBackNavigation,
+  MOBILE_MORE_SHEET_OPEN_EVENT,
   resolveDetailParentRoute,
   setDrawerLayerOpen,
   setDrawerProgress,
   setDrawerScrollLock,
   useDraggingDrawer,
+  useIsPhoneViewport,
   useMobileDrawerDrag,
+  useMobilePullToRefresh,
   type DrawerSide,
 } from "@/lib/mobile-shell";
+import { haptic } from "@/lib/native-bridge";
 import {
   pauseAllPreviews,
   resumeAllPreviews,
@@ -2264,7 +2274,7 @@ function UserMenu({
   );
 }
 
-/** 顶栏 / 阅读页头的导航按钮：只负责请求打开抽屉，状态由外壳持有。 */
+/** 顶栏 / 阅读页头的导航按钮：仅平板/桌面窄宽模式使用，手机端由范式 A 底部 Tab + 账号更多 Sheet 替代。 */
 function MobileNavTrigger({ onOpen }: { onOpen: () => void }) {
   const { tx } = useI18n();
   return (
@@ -2276,6 +2286,57 @@ function MobileNavTrigger({ onOpen }: { onOpen: () => void }) {
       variant="ghost"
     >
       <Menu className="size-5" />
+    </Button>
+  );
+}
+
+/** 范式 A 手机端二级详情页统一左上角 iOS `< 返回` 按钮。 */
+function MobileBackButton({ onBack }: { onBack: () => void }) {
+  const { tx } = useI18n();
+  return (
+    <Button
+      aria-label={tx("返回", "Back")}
+      className="topbar-back-button md:hidden"
+      onClick={onBack}
+      size="sm"
+      variant="ghost"
+    >
+      <ChevronLeft aria-hidden="true" className="size-5 -ml-1" />
+      <span>{tx("返回", "Back")}</span>
+    </Button>
+  );
+}
+
+/** 范式 A 手机端一级 Tab 顶栏右侧统一「账号/更多」头像按钮。 */
+function MobileAccountTrigger({ onOpen }: { onOpen: () => void }) {
+  const { tx } = useI18n();
+  const { username, avatarUrl } = useAuth();
+  const defaultAvatar = defaultUserAvatar(username);
+  return (
+    <Button
+      aria-label={tx("账号与更多", "Account and more")}
+      className="topbar-account-trigger shrink-0 md:hidden"
+      onClick={() => {
+        haptic(1);
+        onOpen();
+      }}
+      size="icon-sm"
+      variant="ghost"
+    >
+      <Avatar className="size-7">
+        {avatarUrl ? (
+          <AvatarImage
+            alt={translateUi("{v0}的头像", "{v0}'s avatar", { v0: String(username) })}
+            src={avatarUrl}
+          />
+        ) : null}
+        <AvatarFallback
+          className="sidebar-user-avatar text-[11px] font-semibold"
+          data-avatar-tone={defaultAvatar.tone}
+        >
+          {defaultAvatar.initial}
+        </AvatarFallback>
+      </Avatar>
     </Button>
   );
 }
@@ -2357,6 +2418,9 @@ function MobileNavDrawer({
 }
 
 function resolveMobileTopBarTitle(pathname: string): string {
+  if (/\/chats\/?$/.test(pathname)) {
+    return translateUi("对话", "Chats");
+  }
   if (pathname.includes("/graphs") || pathname.includes("/capabilities")) {
     return translateUi("知识图谱", "Knowledge Graphs");
   }
@@ -2395,14 +2459,22 @@ function resolveMobileTopBarTitle(pathname: string): string {
 
 function TopBar({
   graphOpen,
+  isPhone = false,
+  isPrimaryTab = false,
+  onBack,
   onNewChat,
+  onOpenMore,
   onOpenNav,
   onToggleGraph,
   railCollapsed,
   onToggleRail,
 }: {
   graphOpen?: boolean;
+  isPhone?: boolean;
+  isPrimaryTab?: boolean;
+  onBack?: () => void;
   onNewChat?: () => void;
+  onOpenMore?: () => void;
   onOpenNav: () => void;
   onToggleGraph?: () => void;
   railCollapsed?: boolean;
@@ -2422,9 +2494,13 @@ function TopBar({
     window.localStorage.removeItem("lg-information-density");
   }, []);
   return (
-    <header className="workspace-topbar">
+    <header className="workspace-topbar" data-ios-lock-touch="true">
       <div className="workspace-topbar__left">
-        <MobileNavTrigger onOpen={onOpenNav} />
+        {isPhone ? (
+          !isPrimaryTab && onBack ? <MobileBackButton onBack={onBack} /> : null
+        ) : (
+          <MobileNavTrigger onOpen={onOpenNav} />
+        )}
       </div>
       <div className="workspace-topbar__center">
         {isChat ? (
@@ -2435,6 +2511,9 @@ function TopBar({
         )}
       </div>
       <div className="workspace-topbar__actions">
+        {isPhone && isPrimaryTab && onOpenMore ? (
+          <MobileAccountTrigger onOpen={onOpenMore} />
+        ) : null}
         {isChat && onNewChat ? (
           <Button
             aria-label={translateUi("新建对话", "New chat")}
@@ -3877,9 +3956,13 @@ function ShellOutletFallback() {
   );
 }
 
-const ShellOutlet = memo(function ShellOutlet() {
+const ShellOutlet = memo(function ShellOutlet({
+  contentRef,
+}: {
+  contentRef?: RefObject<HTMLDivElement | null>;
+}) {
   return (
-    <RouteMotion>
+    <RouteMotion contentRef={contentRef}>
       <Suspense fallback={<ShellOutletFallback />}>
         <Outlet />
       </Suspense>
@@ -3940,10 +4023,15 @@ function WorkspaceShellContent() {
     () => window.localStorage.getItem("lg-rail-collapsed") === "true",
   );
   const [railWidth, setRailWidth] = useState(360);
-  // Narrow screens hide the context rail; this re-opens it as a right drawer.
+  const isPhone = useIsPhoneViewport();
+  // Narrow screens hide the context rail; tablet uses right drawer, phone uses Bottom Sheet.
   const [graphDrawerOpen, setGraphDrawerOpen] = useState(false);
-  // 窄屏左侧导航抽屉：常驻 DOM，位移由 CSS 进度变量驱动。
+  // 窄屏左侧导航抽屉（仅平板使用；手机端 < 768px 走范式 A 底部 Tab + MobileMoreSheet）。
   const [navOpen, setNavOpen] = useState(false);
+  const [moreSheetOpen, setMoreSheetOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const isChatsTab = /\/chats\/?$/.test(pathname);
+  const isPrimaryTab = isMobilePrimaryTabPath(pathname);
   const isChat = pathname.includes("/chat/");
   const isChannels = pathname.includes("/channels");
   const isSources = /\/sources\/?$/.test(pathname);
@@ -3962,182 +4050,30 @@ function WorkspaceShellContent() {
   });
   const queryClient = useQueryClient();
   const mainScrollRef = useRef<HTMLElement>(null);
-  const pullPillRef = useRef<HTMLDivElement>(null);
-  const pullRefreshingRef = useRef(false);
-  const [pullPhase, setPullPhase] = useState<"idle" | "pulling" | "ready" | "refreshing">("idle");
+  const mainPullContentRef = useRef<HTMLDivElement>(null);
   const supportsMainPullRefresh =
+    !isChatsTab &&
     !isChat &&
     !isChannels &&
     !isSources &&
     !isDocumentReader &&
     !isSettings &&
     !isPracticeSession &&
-    !pathname.includes("/graphs") &&
+    !pathname.includes("/graphs/") &&
     !pathname.includes("/capabilities") &&
     !pathname.includes("/graph-review");
-  useEffect(() => {
-    const main = mainScrollRef.current;
-    if (!main || !supportsMainPullRefresh) {
-      pullRefreshingRef.current = false;
-      setPullPhase("idle");
-      return;
-    }
-    let startY: number | null = null;
-    let startX = 0;
-    let activePull = 0;
-    let currentPhase: "idle" | "pulling" | "ready" | "refreshing" = "idle";
-    let finishTimer: number | null = null;
-    const PULL_THRESHOLD = 64;
-
-    const isPullViewportEligible = () => {
-      if (typeof window.matchMedia !== "function") return false;
-      if (window.matchMedia("(max-width: 767px)").matches) return true;
-      return (
-        window.matchMedia("(max-width: 1023px)").matches &&
-        document.documentElement.classList.contains("is-pwa-standalone")
-      );
-    };
-
-    const hasBlockingPullAncestor = (target: EventTarget | null) => {
-      if (document.body.hasAttribute("data-scroll-locked")) return true;
-      if (!(target instanceof Element)) return false;
-      let node: Element | null = target;
-      while (node && node !== main && node !== document.documentElement) {
-        if (
-          node.matches(
-            '.react-flow, .stream-ui__graph, textarea, input, select, [contenteditable="true"], [contenteditable=""]',
-          )
-        ) {
-          return true;
-        }
-        const style = window.getComputedStyle(node);
-        if (style.touchAction === "none") return true;
-        const overflowY = style.overflowY;
-        if (
-          (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
-          node.scrollTop > 0
-        ) {
-          return true;
-        }
-        node = node.parentElement;
-      }
-      return false;
-    };
-
-    const applyPillVisual = (distance: number, refreshing: boolean) => {
-      const pill = pullPillRef.current;
-      if (!pill) return;
-      const visible = refreshing || distance > 10;
-      const translateY = refreshing ? 8 : Math.max(-24, distance - 48);
-      pill.style.transform = `translate3d(-50%, ${translateY}px, 0)`;
-      pill.style.opacity = visible
-        ? refreshing
-          ? "1"
-          : String(Math.min(1, Math.max(0, (distance - 10) / 36)))
-        : "0";
-      pill.style.visibility = visible ? "visible" : "hidden";
-    };
-
-    const syncPhase = (next: "idle" | "pulling" | "ready" | "refreshing") => {
-      if (currentPhase === next) return;
-      currentPhase = next;
-      setPullPhase(next);
-    };
-
-    const resetPullVisual = () => {
-      activePull = 0;
-      applyPillVisual(0, false);
-      syncPhase("idle");
-    };
-
-    const onTouchStart = (event: TouchEvent) => {
-      if (pullRefreshingRef.current) {
-        startY = null;
-        return;
-      }
-      if (
-        event.touches.length !== 1 ||
-        main.scrollTop > 0 ||
-        window.scrollY > 0 ||
-        !isPullViewportEligible() ||
-        hasBlockingPullAncestor(event.target)
-      ) {
-        startY = null;
-        return;
-      }
-      startY = event.touches[0].clientY;
-      startX = event.touches[0].clientX;
-      activePull = 0;
-    };
-
-    const onTouchMove = (event: TouchEvent) => {
-      if (pullRefreshingRef.current || startY === null || event.touches.length !== 1) return;
-      if (main.scrollTop > 0 || window.scrollY > 0) {
-        startY = null;
-        if (activePull > 0) resetPullVisual();
-        return;
-      }
-      const dy = event.touches[0].clientY - startY;
-      const dx = Math.abs(event.touches[0].clientX - startX);
-      if (dy <= 0 || dx > dy) {
-        if (activePull > 0) resetPullVisual();
-        return;
-      }
-      activePull = Math.min(84, Math.round(dy * 0.45));
-      applyPillVisual(activePull, false);
-      if (activePull >= PULL_THRESHOLD) {
-        syncPhase("ready");
-      } else if (activePull > 10) {
-        syncPhase("pulling");
-      } else {
-        syncPhase("idle");
-      }
-    };
-
-    const onTouchEnd = () => {
-      if (pullRefreshingRef.current || startY === null) return;
-      startY = null;
-      const shouldRefresh = activePull >= PULL_THRESHOLD;
-      activePull = 0;
-      if (shouldRefresh) {
-        pullRefreshingRef.current = true;
-        applyPillVisual(PULL_THRESHOLD, true);
-        syncPhase("refreshing");
-        void queryClient
-          .invalidateQueries({
-            predicate: (query) =>
-              query.queryKey[0] === "workspace" && query.queryKey[1] === workspaceId,
-          })
-          .finally(() => {
-            finishTimer = window.setTimeout(() => {
-              finishTimer = null;
-              pullRefreshingRef.current = false;
-              applyPillVisual(0, false);
-              syncPhase("idle");
-            }, 450);
-          });
-      } else {
-        applyPillVisual(0, false);
-        syncPhase("idle");
-      }
-    };
-
-    applyPillVisual(0, false);
-    main.addEventListener("touchstart", onTouchStart, { passive: true });
-    main.addEventListener("touchmove", onTouchMove, { passive: true });
-    main.addEventListener("touchend", onTouchEnd, { passive: true });
-    main.addEventListener("touchcancel", onTouchEnd, { passive: true });
-    return () => {
-      if (finishTimer !== null) window.clearTimeout(finishTimer);
-      pullRefreshingRef.current = false;
-      main.removeEventListener("touchstart", onTouchStart);
-      main.removeEventListener("touchmove", onTouchMove);
-      main.removeEventListener("touchend", onTouchEnd);
-      main.removeEventListener("touchcancel", onTouchEnd);
-      applyPillVisual(0, false);
-      setPullPhase("idle");
-    };
-  }, [queryClient, supportsMainPullRefresh, workspaceId]);
+  const handleMainPullRefresh = useCallback(async () => {
+    await queryClient.invalidateQueries({
+      predicate: (query) =>
+        query.queryKey[0] === "workspace" && query.queryKey[1] === workspaceId,
+    });
+  }, [queryClient, workspaceId]);
+  const pullState = useMobilePullToRefresh({
+    containerRef: mainScrollRef,
+    contentRef: mainPullContentRef,
+    enabled: supportsMainPullRefresh,
+    onRefresh: handleMainPullRefresh,
+  });
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute("data-mobile-tab-bar", mobileTabBarHidden ? "hidden" : "visible");
@@ -4145,38 +4081,9 @@ function WorkspaceShellContent() {
       root.removeAttribute("data-mobile-tab-bar");
     };
   }, [mobileTabBarHidden]);
-  const lastChatStorageKey = workspaceId
-    ? `learngraph:last-chat-session:${workspaceId}`
-    : null;
-  const [lastChatSessionId, setLastChatSessionId] = useState<string | null>(() => {
-    if (!lastChatStorageKey) return null;
-    try {
-      return window.sessionStorage.getItem(lastChatStorageKey);
-    } catch {
-      return null;
-    }
-  });
   useEffect(() => {
-    if (!lastChatStorageKey) {
-      setLastChatSessionId(null);
-      return;
-    }
-    const matched = pathname.match(/\/chat\/([^/]+)/)?.[1];
-    if (matched && matched !== "new") {
-      setLastChatSessionId(matched);
-      try {
-        window.sessionStorage.setItem(lastChatStorageKey, matched);
-      } catch {
-        // Ignore storage access errors.
-      }
-      return;
-    }
-    try {
-      setLastChatSessionId(window.sessionStorage.getItem(lastChatStorageKey));
-    } catch {
-      // Ignore storage access errors.
-    }
-  }, [lastChatStorageKey, pathname]);
+    setMoreSheetOpen(false);
+  }, [pathname]);
   // Remember the last non-settings location so closing the modal can restore it,
   // even across a full page refresh while the settings modal is open.
   const settingsOriginStorageKey = workspaceId
@@ -4303,33 +4210,44 @@ function WorkspaceShellContent() {
   const railAvailable = showContextRail && !isSettings;
   const closeGraphDrawer = useCallback(() => setGraphDrawerOpen(false), []);
   const openNavDrawer = useCallback(() => setNavOpen(true), []);
+  const openMoreSheet = useCallback(() => setMoreSheetOpen(true), []);
   useEffect(() => {
-    const onOpenMobileNav = () => openNavDrawer();
+    const onOpenMobileNav = () => {
+      if (isPhone) {
+        setMoreSheetOpen(true);
+      } else {
+        openNavDrawer();
+      }
+    };
+    const onOpenMoreSheet = () => setMoreSheetOpen(true);
     window.addEventListener("learngraph:open-mobile-nav", onOpenMobileNav);
-    return () => window.removeEventListener("learngraph:open-mobile-nav", onOpenMobileNav);
-  }, [openNavDrawer]);
-  // 抽屉位移统一由 CSS 变量承载：展开/收起补间、跟手拖拽、遮罩浓度共用一个进度。
+    window.addEventListener(MOBILE_MORE_SHEET_OPEN_EVENT, onOpenMoreSheet);
+    return () => {
+      window.removeEventListener("learngraph:open-mobile-nav", onOpenMobileNav);
+      window.removeEventListener(MOBILE_MORE_SHEET_OPEN_EVENT, onOpenMoreSheet);
+    };
+  }, [isPhone, openNavDrawer]);
+  // 抽屉位移统一由 CSS 变量承载：展开/收起补间、跟手拖拽、遮罩浓度共用一个进度（仅平板启用）。
   useEffect(() => {
+    if (isPhone) return;
     setDrawerProgress("left", navOpen ? 1 : 0);
-  }, [navOpen]);
+  }, [isPhone, navOpen]);
   useEffect(() => {
+    if (isPhone) return;
     setDrawerProgress("right", graphDrawerOpen ? 1 : 0);
-  }, [graphDrawerOpen]);
+  }, [graphDrawerOpen, isPhone]);
   useEffect(() => {
-    setDrawerScrollLock(navOpen);
+    setDrawerScrollLock(!isPhone && navOpen);
     return () => setDrawerScrollLock(false);
-  }, [navOpen]);
-  // 抽屉展开期间把 Radix 的 portal 弹层抬到抽屉之上：抽屉面板是 z-index
-  // 74/70，而弹层（头像菜单、「更多」、会话操作、确认弹窗）都 portal 到 body
-  // 且层级写死 z-50，不标记就会被抽屉整个盖住，看起来就是「点了没反应」。
+  }, [isPhone, navOpen]);
   useEffect(() => {
-    setDrawerLayerOpen("left", navOpen);
+    setDrawerLayerOpen("left", !isPhone && navOpen);
     return () => setDrawerLayerOpen("left", false);
-  }, [navOpen]);
+  }, [isPhone, navOpen]);
   useEffect(() => {
-    setDrawerLayerOpen("right", graphDrawerOpen);
+    setDrawerLayerOpen("right", !isPhone && graphDrawerOpen);
     return () => setDrawerLayerOpen("right", false);
-  }, [graphDrawerOpen]);
+  }, [graphDrawerOpen, isPhone]);
   const commitDrawerDrag = useCallback((side: DrawerSide, open: boolean) => {
     if (side === "left") {
       setNavOpen(open);
@@ -4337,7 +4255,7 @@ function WorkspaceShellContent() {
     }
     setGraphDrawerOpen(open);
   }, []);
-  const edgeBackEnabled = isSecondaryDetailRoute(pathname);
+  const edgeBackEnabled = isSecondaryDetailRoute(pathname) && !isSettings;
   const handleEdgeBack = useCallback(() => {
     const historyIdx =
       (window.history.state as { idx?: number } | null)?.idx ?? 0;
@@ -4345,15 +4263,23 @@ function WorkspaceShellContent() {
       navigate(-1);
       return;
     }
-    navigate(resolveDetailParentRoute(workspaceId, pathname));
+    navigate(
+      getMobileParentTabPath(pathname) ??
+        resolveDetailParentRoute(workspaceId, pathname),
+    );
   }, [navigate, pathname, workspaceId]);
-  // 全屏手势：右滑拉出左侧导航，左滑拉出右侧图谱抽屉；二级详情页左边缘右滑返回上一页。
+  const handleTopBarBack = useCallback(() => {
+    haptic(1);
+    markMobileBackNavigation();
+    handleEdgeBack();
+  }, [handleEdgeBack]);
+  // 手机端彻底禁用全屏抽屉拖拽，仅启用所有二级详情页左缘整页跟手右滑返回；平板端保留收紧后的边缘抽屉。
   useMobileDrawerDrag({
     edgeBackEnabled,
-    leftAvailable: true,
+    leftAvailable: !isPhone,
     onCommit: commitDrawerDrag,
     onEdgeBack: handleEdgeBack,
-    rightAvailable: railAvailable,
+    rightAvailable: !isPhone && railAvailable,
   });
   return (
     <div
@@ -4364,7 +4290,7 @@ function WorkspaceShellContent() {
         railAvailable &&
           railCollapsedEffective &&
           "workspace-shell--rail-collapsed",
-        showContextRail && graphDrawerOpen && "workspace-shell--graph-open",
+        !isPhone && showContextRail && graphDrawerOpen && "workspace-shell--graph-open",
       )}
       data-mobile-tab-bar={mobileTabBarHidden ? "hidden" : "visible"}
       data-rail-state={railAvailable ? (railCollapsedEffective ? "collapsed" : "expanded") : "unavailable"}
@@ -4372,6 +4298,7 @@ function WorkspaceShellContent() {
       ref={shellRef}
       style={shellStyle}
     >
+      <div aria-hidden="true" className="mobile-edge-back-scrim lg:hidden" />
       <aside
         aria-label={translateUi("主导航", "Primary navigation")}
         className="workspace-sidebar min-h-svh overflow-hidden bg-sidebar"
@@ -4384,6 +4311,7 @@ function WorkspaceShellContent() {
       <main
         className={cn(
           "workspace-main relative min-h-svh",
+          isChatsTab && "workspace-main--chats",
           isChat && "workspace-main--chat",
           isGoalClarify && "workspace-main--goal",
           isChannels && "workspace-main--channels",
@@ -4392,27 +4320,23 @@ function WorkspaceShellContent() {
         )}
         ref={mainScrollRef}
       >
-        {supportsMainPullRefresh ? (
+        {supportsMainPullRefresh && pullState.phase !== "idle" ? (
           <div
-            aria-hidden={pullPhase === "idle"}
             aria-live="polite"
             className="mobile-pull-refresh-pill lg:hidden"
-            ref={pullPillRef}
             role="status"
-            style={{
-              opacity: 0,
-              transform: "translate3d(-50%, -24px, 0)",
-              visibility: "hidden",
-            }}
           >
             <RefreshCw
               aria-hidden="true"
-              className={cn("size-3.5", pullPhase === "refreshing" && "animate-spin")}
+              className={cn(
+                "size-3.5",
+                pullState.phase === "refreshing" && "animate-spin",
+              )}
             />
             <span>
-              {pullPhase === "refreshing"
+              {pullState.phase === "refreshing"
                 ? translateUi("正在刷新…", "Refreshing…")
-                : pullPhase === "ready"
+                : pullState.phase === "ready"
                   ? translateUi("松手刷新", "Release to refresh")
                   : translateUi("下拉刷新", "Pull to refresh")}
             </span>
@@ -4423,7 +4347,8 @@ function WorkspaceShellContent() {
             open
             onClose={() => {
               navigate(
-                settingsOriginRef.current || `/w/${workspaceId}/home`,
+                settingsOriginRef.current ||
+                  (isPhone ? `/w/${workspaceId}/chats` : `/w/${workspaceId}/home`),
               );
             }}
           >
@@ -4431,14 +4356,18 @@ function WorkspaceShellContent() {
           </SettingsModal>
         ) : (
           <>
-            {isDocumentReader || isChannels || isSources ? null : (
+            {isDocumentReader || isChannels || isSources || (isPhone && isChatsTab) ? null : (
               <TopBar
                 graphOpen={graphDrawerOpen}
+                isPhone={isPhone}
+                isPrimaryTab={isPrimaryTab}
+                onBack={handleTopBarBack}
                 onNewChat={
                   workspaceId
                     ? () => navigate(`/w/${workspaceId}/chat/new`)
                     : undefined
                 }
+                onOpenMore={openMoreSheet}
                 onOpenNav={openNavDrawer}
                 onToggleGraph={
                   showContextRail
@@ -4449,61 +4378,96 @@ function WorkspaceShellContent() {
                 railCollapsed={showRailToggle ? railCollapsed : undefined}
               />
             )}
-            <ShellOutlet />
+            <ShellOutlet contentRef={mainPullContentRef} />
           </>
         )}
       </main>
-      <div aria-hidden="true" className="mobile-edge-back-indicator lg:hidden">
-        <ChevronLeft className="size-4" />
-      </div>
       <MobileTabBar
-        activeChatSessionId={lastChatSessionId}
         hidden={mobileTabBarHidden}
-        moreOpen={navOpen}
-        onToggleMore={() => setNavOpen((current) => !current)}
         workspaceId={workspaceId}
       />
-      {/* 左侧导航抽屉：常驻 DOM，位移由 --lg-left-drawer-progress 驱动 */}
-      <MobileNavDrawer onOpenChange={setNavOpen} open={navOpen} />
-      {railAvailable ? (
+      {isPhone ? (
         <>
-          <div
-            aria-hidden={railCollapsedEffective || undefined}
-            aria-label={isMemory ? translateUi("调整 AI 导师过程栏宽度", "Resize AI tutor activity panel") : translateUi("调整图谱栏宽度", "Resize graph panel")}
-            aria-orientation="vertical"
-            className="workspace-resizer"
-            onPointerDown={railResize.begin}
-            onKeyDown={railResize.onKeyDown}
-            ref={resizerRef}
-            tabIndex={railCollapsedEffective ? -1 : 0}
-            aria-valuemin={railResize.minimum}
-            aria-valuemax={railResize.maximum}
-            aria-valuenow={railResize.value}
-            aria-valuetext={translateUi("{v0} 像素", "{v0} pixels", { v0: String(railResize.value) })}
-            role="separator"
+          <MobileMoreSheet
+            onOpenChange={setMoreSheetOpen}
+            onOpenSearch={() => setMobileSearchOpen(true)}
+            open={moreSheetOpen}
+            workspaceId={workspaceId}
           />
-          {/* Backdrop / close stay mounted so narrow layouts can fade them out. */}
-          <div
-            aria-hidden="true"
-            className="graph-drawer-backdrop"
-            data-drawer-surface="graph"
-            onClick={closeGraphDrawer}
-          />
-          <MemoContextRail
-            // Desktop fold, or narrow drawer closed: keep mounted for CSS but not interactive.
-            collapsed={railCollapsedEffective && !graphDrawerOpen}
-            onBack={closeGraphDrawer}
-          />
-          <Button
-            aria-label={isMemory ? translateUi("收起 AI 导师过程面板", "Collapse AI tutor activity") : translateUi("收起图谱面板", "Collapse graph panel")}
-            className="graph-drawer-close"
-            onClick={closeGraphDrawer}
-            size="icon-sm"
-            variant="secondary"
-          >
-            <X className="size-4" />
-          </Button>
+          {mobileSearchOpen ? (
+            <Suspense fallback={null}>
+              <WorkspaceSearchDialog
+                onOpenChange={setMobileSearchOpen}
+                open
+                workspaceId={workspaceId}
+              />
+            </Suspense>
+          ) : null}
         </>
+      ) : (
+        /* 平板端保留左侧导航抽屉 */
+        <MobileNavDrawer onOpenChange={setNavOpen} open={navOpen} />
+      )}
+      {railAvailable ? (
+        isPhone ? (
+          <MobileBottomSheet
+            bodyClassName="mobile-context-rail-sheet__body"
+            className="mobile-context-rail-sheet"
+            initialSnapIndex={0}
+            onOpenChange={setGraphDrawerOpen}
+            open={graphDrawerOpen}
+            snapPoints={[0.55, 0.9]}
+            title={
+              isMemory
+                ? translateUi("AI 导师过程", "AI tutor activity")
+                : translateUi("上下文工作台", "Context workspace")
+            }
+          >
+            <MemoContextRail
+              collapsed={!graphDrawerOpen}
+              onBack={closeGraphDrawer}
+            />
+          </MobileBottomSheet>
+        ) : (
+          <>
+            <div
+              aria-hidden={railCollapsedEffective || undefined}
+              aria-label={isMemory ? translateUi("调整 AI 导师过程栏宽度", "Resize AI tutor activity panel") : translateUi("调整图谱栏宽度", "Resize graph panel")}
+              aria-orientation="vertical"
+              className="workspace-resizer"
+              onPointerDown={railResize.begin}
+              onKeyDown={railResize.onKeyDown}
+              ref={resizerRef}
+              tabIndex={railCollapsedEffective ? -1 : 0}
+              aria-valuemin={railResize.minimum}
+              aria-valuemax={railResize.maximum}
+              aria-valuenow={railResize.value}
+              aria-valuetext={translateUi("{v0} 像素", "{v0} pixels", { v0: String(railResize.value) })}
+              role="separator"
+            />
+            {/* Backdrop / close stay mounted so narrow layouts can fade them out. */}
+            <div
+              aria-hidden="true"
+              className="graph-drawer-backdrop"
+              data-drawer-surface="graph"
+              onClick={closeGraphDrawer}
+            />
+            <MemoContextRail
+              // Desktop fold, or narrow drawer closed: keep mounted for CSS but not interactive.
+              collapsed={railCollapsedEffective && !graphDrawerOpen}
+              onBack={closeGraphDrawer}
+            />
+            <Button
+              aria-label={isMemory ? translateUi("收起 AI 导师过程面板", "Collapse AI tutor activity") : translateUi("收起图谱面板", "Collapse graph panel")}
+              className="graph-drawer-close"
+              onClick={closeGraphDrawer}
+              size="icon-sm"
+              variant="secondary"
+            >
+              <X className="size-4" />
+            </Button>
+          </>
+        )
       ) : null}
       <PendingShareConsumer />
       <NativeActions />

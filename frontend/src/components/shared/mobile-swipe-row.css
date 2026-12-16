@@ -1,0 +1,68 @@
+.mobile-swipe-row {
+  position: relative;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+
+.mobile-swipe-row__actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: stretch;
+  z-index: 0;
+}
+
+.mobile-swipe-row__action {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border: 0;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: #ffffff;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: filter 120ms ease;
+}
+
+.mobile-swipe-row__action:active {
+  filter: brightness(0.9);
+}
+
+.mobile-swipe-row__action--default {
+  background: #6b7280;
+}
+
+.mobile-swipe-row__action--primary {
+  background: #2563eb;
+}
+
+.mobile-swipe-row__action--danger {
+  background: var(--destructive, #ef4444);
+}
+
+.mobile-swipe-row__content {
+  position: relative;
+  z-index: 1;
+  background: var(--background);
+  will-change: transform;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mobile-swipe-row__content.is-dragging {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-swipe-row__content {
+    transition: none !important;
+  }
+}

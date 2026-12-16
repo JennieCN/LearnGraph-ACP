@@ -84,6 +84,7 @@ import { DeleteImpactDialog } from "@/components/shared/delete-impact-dialog";
 import { ResearchDomainAllowlistEditor } from "@/components/shared/domain-allowlist-editor";
 import { useActionConfirmation } from "@/components/shared/use-action-confirmation";
 import { applyRangeSelection, useEscapeKey, useListSelection } from "@/lib/list-selection";
+import { isPhoneViewport, openMobileMoreSheet, useIsPhoneViewport } from "@/lib/mobile-shell";
 import { downloadViaNative, nativeDownloadSupported, nativeLargeDownloadSupported, NATIVE_EXPORT_MAX_BYTES, saveBlobViaNative, toAbsoluteApiUrl } from "@/lib/native-download";
 import { workspaceQueryKey } from "@/lib/query-keys";
 import { resolveFilePreviewKind } from "@/lib/file-preview";
@@ -477,21 +478,12 @@ function SourcesPageContent() {
   // Keep in-progress IME text in the input until the composition commits.
   const [fileSearchDraft, setFileSearchDraft] = useState<string | null>(null);
   const fileSearchComposing = useRef(false);
-  const [isNarrowViewport, setIsNarrowViewport] = useState(
-    () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 767px)").matches),
-  );
-  useEffect(() => {
-    const mq = window.matchMedia?.("(max-width: 767px)");
-    if (!mq) return;
-    const onChange = (event: MediaQueryListEvent) => setIsNarrowViewport(event.matches);
-    mq.addEventListener?.("change", onChange);
-    return () => mq.removeEventListener?.("change", onChange);
-  }, []);
+  const isPhone = useIsPhoneViewport();
   const viewParam = params.get("view");
   const viewMode: "list" | "grid" =
     viewParam === "list" || viewParam === "grid"
       ? viewParam
-      : isNarrowViewport
+      : isPhone
         ? "list"
         : "grid";
   const pageParam = params.get("page");
@@ -854,7 +846,11 @@ function SourcesPageContent() {
 
   const openDocument = (fileId: string, panel?: "chat" | "graph") => {
     const returnParams = new URLSearchParams(search);
-    if (panel !== "graph") returnParams.set("preview", fileId);
+    if (isPhoneViewport()) {
+      returnParams.delete("preview");
+    } else if (panel !== "graph") {
+      returnParams.set("preview", fileId);
+    }
     const returnSearch = returnParams.size ? `?${returnParams}` : "";
     pendingLibraryReturn = {
       url: pathname + returnSearch,
@@ -1153,6 +1149,10 @@ function SourcesPageContent() {
   const infoFile = infoId ? fileById.get(infoId) : undefined;
   const chatFiles = chatFileIds.flatMap((id) => fileById.get(id) ?? []);
   const openFileChat = (items: FileRecord[], targetSessionId?: string) => {
+    if (isPhoneViewport() && items.length === 1 && !targetSessionId) {
+      openDocument(items[0].id, "chat");
+      return;
+    }
     if (resultsScrollRef.current && !inspectedFile && !chatOpen) {
       savedListScrollTopRef.current = resultsScrollRef.current.scrollTop;
     }
@@ -1191,8 +1191,8 @@ function SourcesPageContent() {
           disabled: removeBatch.isPending || batchFileIds.length > MAX_BATCH_DELETE_FILES || selectedFiles.some(item => activeFileIds.has(item.id)), run: () => setBatchDeleteOpen(true) },
       ];
       return [
-        { id: "preview", label: preview ? translateUi("完整阅读", "Read full document") : translateUi("预览", "Preview"), icon: <Maximize2 />, run: () => preview ? openDocument(file.id) : (setWorkspaceView("preview"), updateParams({ preview: file.id }, true)) },
-        { id: "ask", label: "围绕此文件提问", icon: <Sparkles />, run: () => openFileChat([file]) },
+        { id: "preview", label: preview || isPhoneViewport() ? translateUi("完整阅读", "Read full document") : translateUi("预览", "Preview"), icon: <Maximize2 />, run: () => (preview || isPhoneViewport()) ? openDocument(file.id) : (setWorkspaceView("preview"), updateParams({ preview: file.id }, true)) },
+        { id: "ask", label: "围绕此文件提问", icon: <Sparkles />, run: () => isPhoneViewport() ? openDocument(file.id, "chat") : openFileChat([file]) },
         { id: "attach", label: "添加到会话", icon: <Paperclip />, run: () => pickSession([file]) },
         ...(!preview ? [{ id: "select", label: "选择多个文件", icon: <SquareCheck />, run: () => { setMultiSelect(true); toggleFileSelected(file.id, true, false); } }] : []),
         { id: "download", label: translateUi("下载文件", "Download file"), icon: <Download />, disabled: download.isPending || batchDownload.isPending, run: () => download.mutate(file) },
@@ -1299,6 +1299,10 @@ function SourcesPageContent() {
       if (clickCount < 2) toggleFileSelected(file.id, shiftKey || !selectedFileIds.has(file.id), shiftKey);
       return;
     }
+    if (isPhoneViewport()) {
+      openDocument(file.id);
+      return;
+    }
     if (clickCount > 1) return;
     inspectorTrigger.current = trigger.matches("button") ? trigger : trigger.querySelector("button");
     const show = () => {
@@ -1397,16 +1401,18 @@ function SourcesPageContent() {
               )}
             </Button>
           ) : null}
-          <Button
-            aria-label="打开导航菜单"
-            className="lg:hidden"
-            onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
-            size="icon-sm"
-            type="button"
-            variant="ghost"
-          >
-            <Menu className="size-5" />
-          </Button>
+          {!isPhone ? (
+            <Button
+              aria-label="打开导航菜单"
+              className="hidden md:inline-flex lg:hidden"
+              onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
+              size="icon-sm"
+              type="button"
+              variant="ghost"
+            >
+              <Menu className="size-5" />
+            </Button>
+          ) : null}
           <h1 data-page-title className="truncate text-lg font-semibold tracking-tight sm:text-xl">
             资料库
           </h1>
@@ -1419,6 +1425,17 @@ function SourcesPageContent() {
           {upload.isPending ? <LoaderCircle className="size-4 animate-spin" /> : <UploadCloud className="size-4" />}
           {upload.isPending ? "上传中…" : "上传资料"}
         </Button>
+        {isPhone ? (
+          <Button
+            aria-label={translateUi("更多与账号", "More and account")}
+            onClick={openMobileMoreSheet}
+            size="icon-sm"
+            type="button"
+            variant="ghost"
+          >
+            <MoreHorizontal className="size-4" />
+          </Button>
+        ) : null}
         </div>
       </header>
 
@@ -1441,7 +1458,7 @@ function SourcesPageContent() {
         data-workspace-open={workspaceActive}
         ref={bodyRef}
       >
-        <div className="file-library-results min-w-0" ref={resultsScrollRef}>
+        <div className="file-library-results file-library-scroll min-w-0" ref={resultsScrollRef}>
           <div className="file-library-results__inner">
             {/* 文件来源：横向可滑动，不强制换行，豁免侧栏手势避免冲突。 */}
             <nav aria-label="文件来源" className="file-library-origin" data-drawer-swipe="ignore">

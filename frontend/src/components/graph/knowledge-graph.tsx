@@ -58,7 +58,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { useIsPhoneViewport } from "@/lib/mobile-shell";
 import { motionDuration } from "@/lib/motion-preferences";
+import "./knowledge-graph-mobile.css";
 import { graphRelationKey, useGraphRelationFeedback } from "./graph-motion";
 import { toast } from '@/lib/notifications';
 import {
@@ -205,6 +207,12 @@ export interface KnowledgeGraphProps {
   /** Persist collapse across remounts (e.g. workbench). */
   collapsedIds?: string[];
   onCollapsedIdsChange?: (ids: string[]) => void;
+  /**
+   * Mobile minimal canvas mode (< 768px): hides MiniMap & bottom-left legend,
+   * widens touch click thresholds, and enlarges touch targets. Defaults to
+   * `useIsPhoneViewport()`.
+   */
+  mobileMinimal?: boolean;
 }
 
 export type KnowledgeGraphCanvasApi = {
@@ -667,8 +675,11 @@ export function KnowledgeGraph({
   nodePositions,
   collapsedIds: collapsedIdsProp,
   onCollapsedIdsChange,
+  mobileMinimal,
 }: KnowledgeGraphProps) {
   useUiLocale();
+  const isPhoneViewport = useIsPhoneViewport();
+  const isMobileMinimal = mobileMinimal ?? isPhoneViewport;
   const relationFeedback = useGraphRelationFeedback(nodes, edges);
   const [view, setView] = useState<KnowledgeGraphLayout>(layout);
   const [showAllCrossRelations, setShowAllCrossRelations] = useState(false);
@@ -1767,9 +1778,11 @@ export function KnowledgeGraph({
         compact && "graph-canvas--compact",
         view === "tree" && "graph-canvas--tree",
         neighborhoodHighlight && "graph-canvas--highlighting",
+        isMobileMinimal && "graph-canvas--mobile",
         className,
       )}
       data-drag-mode={view === "tree" ? "pan" : dragMode}
+      data-mobile-minimal={isMobileMinimal ? "true" : undefined}
       data-zoom-level={zoomLevel}
       onKeyDown={handleCanvasKeyDown}
       ref={canvasRef}
@@ -1808,7 +1821,10 @@ export function KnowledgeGraph({
                 <DropdownMenuTrigger asChild>
                   <Button
                     aria-label={translateUi("图谱操作", "Graph actions")}
-                    className="touch-manipulation"
+                    className={cn(
+                      "touch-manipulation",
+                      isMobileMinimal && "graph-canvas__mobile-toolbar-trigger",
+                    )}
                     onClick={(event) => event.stopPropagation()}
                     onPointerDown={(event) => event.stopPropagation()}
                     onTouchStart={(event) => event.stopPropagation()}
@@ -2130,7 +2146,7 @@ export function KnowledgeGraph({
         }}
         maxZoom={maximumZoom}
         minZoom={minimumZoom}
-        nodeClickDistance={6}
+        nodeClickDistance={isMobileMinimal ? 14 : 6}
         nodeDragThreshold={5}
         nodes={renderedNodes}
         nodesConnectable={false}
@@ -2150,7 +2166,7 @@ export function KnowledgeGraph({
         }
         onNodesChange={handleNodesChange}
         onlyRenderVisibleElements={renderedNodes.length > 24}
-        paneClickDistance={6}
+        paneClickDistance={isMobileMinimal ? 10 : 6}
         panOnDrag={interactive}
         // Trackpad two-finger swipe pans freely like Figma / Freeform; pinch or Ctrl/⌘ + wheel zooms.
         panOnScroll={interactive}
@@ -2170,10 +2186,10 @@ export function KnowledgeGraph({
           size={2.25}
           variant={BackgroundVariant.Dots}
         />
-        {interactive && !showZoomControls && (
+        {interactive && !showZoomControls && !isMobileMinimal && (
           <Controls position="bottom-left" showInteractive={false} />
         )}
-        {!compact && interactive && (
+        {!compact && interactive && !isMobileMinimal && (
           <MiniMap
             pannable
             zoomable
@@ -2183,7 +2199,7 @@ export function KnowledgeGraph({
           />
         )}
       </ReactFlow>
-      {legend ? (
+      {legend && !isMobileMinimal ? (
         <div className="pointer-events-auto absolute bottom-3 left-3 z-10">
           {legend}
         </div>

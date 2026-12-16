@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChartNoAxesColumn, Sparkles } from "lucide-react";
 
 import { MessageAction, MessageActions } from "@/components/ai-elements/message";
+import { MobileBottomSheet } from "@/components/shared/mobile-bottom-sheet";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   estimateStreamTokens,
@@ -377,6 +378,107 @@ export function StreamStatsAction({
   }
 
   return control;
+}
+
+export function useMessageStreamStatsAvailable({
+  messageId,
+  status,
+  providerTrace,
+}: StreamStatsProps): boolean {
+  const [enabled] = useShowStreamStats();
+  const [showCacheHit] = useShowCacheHit();
+  if (!enabled || status === "pending" || status === "submitted" || status === "streaming") {
+    return false;
+  }
+  return computeTerminalMetrics({ messageId, providerTrace, showCacheHit }).hasTerminalMetrics;
+}
+
+export function StreamStatsSheet({
+  open,
+  onOpenChange,
+  messageId,
+  status,
+  providerTrace,
+}: StreamStatsProps & {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  useUiLocale();
+  const [showCacheHit] = useShowCacheHit();
+  const metrics = computeTerminalMetrics({
+    messageId,
+    providerTrace,
+    showCacheHit,
+  });
+  const latency = splitLatency(metrics.ttftMs);
+  const speed = splitSpeed(metrics.tokensPerSecond);
+  const hasSecondaryRows =
+    metrics.totalTokens !== undefined || metrics.cacheHitPercent !== undefined;
+
+  if (!metrics.hasTerminalMetrics || status === "pending" || status === "submitted" || status === "streaming") {
+    return null;
+  }
+
+  return (
+    <MobileBottomSheet
+      ariaLabel={translateUi("生成详情", "Generation details")}
+      bodyClassName="px-4 pb-5 pt-3"
+      onOpenChange={onOpenChange}
+      open={open}
+      title={translateUi("生成详情", "Generation details")}
+    >
+      <div className="message-stream-popover__hero">
+        <div className="message-stream-popover__metric">
+          <span className="message-stream-popover__metric-label">{translateUi("首字延迟", "Time to first token")}</span>
+          <div className="message-stream-popover__metric-value">
+            <strong>{latency.value}</strong>
+            {latency.unit ? <span>{latency.unit}</span> : null}
+          </div>
+        </div>
+        <div className="message-stream-popover__metric">
+          <span className="message-stream-popover__metric-label">{translateUi("生成速度", "Generation speed")}</span>
+          <div className="message-stream-popover__metric-value">
+            <strong>{speed.value}</strong>
+            {speed.unit ? <span>{speed.unit}</span> : null}
+          </div>
+        </div>
+      </div>
+      {hasSecondaryRows ? (
+        <div className="message-stream-popover__rows mt-3">
+          {metrics.totalTokens !== undefined ? (
+            <div className="message-stream-popover__row">
+              <span className="message-stream-popover__row-label">
+                {translateUi("输出 Token", "Output tokens")}
+              </span>
+              <span className="message-stream-popover__row-value">
+                {Math.round(metrics.totalTokens).toLocaleString("en-US")}
+              </span>
+            </div>
+          ) : null}
+          {metrics.cacheHitPercent !== undefined ? (
+            <div className="message-stream-popover__cache">
+              <div className="message-stream-popover__row">
+                <span className="message-stream-popover__row-label">
+                  {translateUi("缓存命中率", "Cache hit rate")}
+                </span>
+                <span className="message-stream-popover__row-value">
+                  {metrics.cacheHitPercent}%
+                </span>
+              </div>
+              <div aria-hidden="true" className="message-stream-popover__bar">
+                <div
+                  className="message-stream-popover__bar-fill"
+                  style={{
+                    transform: `scaleX(${Math.max(0, Math.min(100, metrics.cacheHitPercent)) / 100})`,
+                  }}
+                />
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </MobileBottomSheet>
+  );
 }
 
 export function StreamStatsBadge({

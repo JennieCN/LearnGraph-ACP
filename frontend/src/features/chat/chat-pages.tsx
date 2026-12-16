@@ -57,6 +57,7 @@ import {
   ArrowUp,
   Bot,
   CalendarDays,
+  ChartNoAxesColumn,
   Check,
   ChevronLeft,
   ChevronDown,
@@ -69,6 +70,7 @@ import {
   History,
   LayoutDashboard,
   ImageIcon,
+  ImagePlus,
   Languages,
   ListChecks,
   LoaderCircle,
@@ -81,6 +83,7 @@ import {
   Network,
   Paperclip,
   Pencil,
+  Phone,
   RefreshCcw,
   Search,
   Send,
@@ -90,6 +93,8 @@ import {
   Square,
   Target,
   TerminalSquare,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
@@ -97,7 +102,21 @@ import { type SandboxAuthRequest } from "@/components/chat/sandbox-auth-dialog";
 import { ToolApprovalBar } from "@/components/chat/tool-approval-bar";
 import { CheckpointRewindDialog } from "@/components/chat/checkpoint-rewind-dialog";
 import { SandboxBuildProgress } from "@/components/shared/sandbox-build-progress";
-import { StreamStatsAction, StreamStatsBadge } from "@/components/chat/stream-stats-badge";
+import {
+  StreamStatsAction,
+  StreamStatsBadge,
+  StreamStatsSheet,
+  useMessageStreamStatsAvailable,
+} from "@/components/chat/stream-stats-badge";
+import { useMessageReadAloud } from "@/components/chat/message-read-aloud";
+import { useContextMenu } from "@/components/shared/context-menu";
+import type { ContextTarget, MenuAction } from "@/components/shared/context-actions";
+import { useIsPhoneViewport } from "@/lib/mobile-shell";
+import {
+  MobileComposerActionSheet,
+  MobileGenerationConfigSheet,
+  type MobileComposerActionSection,
+} from "./mobile-composer-sheet";
 import { RetryAnswerMenu, RetryMenuSettings } from "@/components/chat/retry-answer-menu";
 import { NativeModelSettingsContext } from "@/features/chat/native-widget-context";
 import {
@@ -2005,6 +2024,8 @@ function UserMessage({
   onRetryVoice?: () => void;
 }) {
   useUiLocale();
+  const isPhoneViewport = useIsPhoneViewport();
+  const contextMenu = useContextMenu();
   const userTextRef = useRef<HTMLParagraphElement | null>(null);
   const stickerText = message.parts.filter(part => part.type === "sticker").map(part => translateUi("[表情：{v0}]", "[Sticker: {v0}]", { v0: String(String(part.data?.alt ?? translateUi("表情包", "Stickers"))) })).join("\n");
   const copyText = [message.content === "[表情]" ? "" : message.content, stickerText].filter(Boolean).join("\n");
@@ -2012,6 +2033,45 @@ function UserMessage({
     message.parts.some((part) => part.type === "sticker") &&
     !message.parts.some((part) => part.type === "text");
   const hasUserText = Boolean(message.content.trim()) && !hasStickerOnly;
+  const userContextTarget: ContextTarget | undefined =
+    isPhoneViewport && !editing && message.provider_trace?.voice_segment !== true
+      ? {
+          kind: "session",
+          id: message.id,
+          title: translateUi("消息操作", "Message actions"),
+          actions: () => {
+            const items: MenuAction[] = [];
+            if (message.provider_trace?.retryable === true && onRetryVoice) {
+              items.push({
+                id: "retry-voice",
+                label: translateUi("重试发送", "Retry sending"),
+                icon: <RefreshCcw className="size-4" />,
+                run: onRetryVoice,
+              });
+            }
+            items.push({
+              id: "copy",
+              label: translateUi("复制全文", "Copy full text"),
+              icon: <Copy className="size-4" />,
+              disabled: !copyText.trim(),
+              run: () => {
+                void navigator.clipboard
+                  .writeText(copyText)
+                  .then(() => toast.success(translateUi("已复制", "Copied")))
+                  .catch(() => toast.error(translateUi("复制失败", "Copy failed")));
+              },
+            });
+            items.push({
+              id: "edit",
+              label: translateUi("编辑消息", "Edit message"),
+              icon: <Pencil className="size-4" />,
+              disabled,
+              run: onStartEdit,
+            });
+            return items;
+          },
+        }
+      : undefined;
 
   const markedSegments = useMemo(() => {
     const marks = selectionMarks
@@ -2051,6 +2111,7 @@ function UserMessage({
       data-message-id={message.id}
       from="user"
       id={`conversation-jump-${message.id}`}
+      {...contextMenu.bind(userContextTarget)}
     >
       {!editing ? (
         <div className="user-message-parts-stack">
@@ -2138,7 +2199,7 @@ function UserMessage({
           )}
         </MessageContent>
       ) : null}
-      {!editing && message.provider_trace?.voice_segment !== true ? (
+      {!editing && !isPhoneViewport && message.provider_trace?.voice_segment !== true ? (
         <MessageActions className="chat-message-actions--user min-h-8 justify-end opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
           {message.provider_trace?.retryable === true && onRetryVoice ? (
             <MessageAction label={translateUi("重试发送", "Retry sending")} onClick={onRetryVoice} tooltip={translateUi("重试发送", "Retry sending")}>
@@ -2305,6 +2366,9 @@ function AssistantMessageInner({
   thinkingChainDefaultOpen?: boolean;
 }) {
   useUiLocale();
+  const isPhoneViewport = useIsPhoneViewport();
+  const contextMenu = useContextMenu();
+  const [statsSheetOpen, setStatsSheetOpen] = useState(false);
   const messageContentRef = useRef<HTMLDivElement | null>(null);
   const persisted =
     !message.id.startsWith("temp") && message.id !== "welcome-local";
@@ -2512,6 +2576,113 @@ function AssistantMessageInner({
       ? `${message.id.slice(0, 7)}…${message.id.slice(-4)}`
       : message.id;
 
+  const readAloud = useMessageReadAloud(shown.id);
+  const streamStatsAvailable = useMessageStreamStatsAvailable({
+    messageId: shown.id,
+    status: shown.status,
+    providerTrace: shown.provider_trace,
+  });
+
+  const assistantContextTarget: ContextTarget | undefined =
+    isPhoneViewport && voiceActionsVisible(shown)
+      ? {
+          kind: "session",
+          id: shown.id,
+          title: translateUi("回答操作", "Response actions"),
+          actions: () => {
+            const items: MenuAction[] = [
+              {
+                id: "copy",
+                label: translateUi("复制全文", "Copy full text"),
+                icon: <Copy className="size-4" />,
+                disabled: !fullText.trim(),
+                run: () => {
+                  void navigator.clipboard
+                    .writeText(fullText)
+                    .then(() => toast.success(translateUi("已复制", "Copied")))
+                    .catch(() => toast.error(translateUi("复制失败", "Copy failed")));
+                },
+              },
+              {
+                id: "retry",
+                label: retryPending
+                  ? translateUi("正在生成新版本", "Generating a new version")
+                  : translateUi("重新生成", "Regenerate"),
+                icon: <RefreshCcw className="size-4" />,
+                disabled: retryDisabled,
+                run: () => onRetry(shown),
+              },
+              {
+                id: "branch",
+                label: translateUi("从此创建分支", "Branch from here"),
+                icon: <GitBranch className="size-4" />,
+                disabled: branchDisabled,
+                run: onBranch,
+              },
+            ];
+            if (fullText.trim()) {
+              items.push({
+                id: "read-aloud",
+                label: readAloud.speaking
+                  ? translateUi("停止朗读", "Stop reading aloud")
+                  : translateUi("朗读", "Read aloud"),
+                icon: readAloud.speaking ? (
+                  <VolumeX className="size-4" />
+                ) : (
+                  <Volume2 className="size-4" />
+                ),
+                run: () => {
+                  const ok = readAloud.toggle(fullText);
+                  if (!ok) {
+                    toast.message(
+                      translateUi("当前浏览器不支持朗读功能", "Read aloud is not supported in this browser"),
+                    );
+                  }
+                },
+              });
+            }
+            if (
+              sessionId &&
+              shown.session_id === sessionId &&
+              shown.status === "completed" &&
+              fullText.trim()
+            ) {
+              items.push({
+                id: "continue-workspace",
+                label: translateUi("在工作台继续讨论", "Continue in workspace"),
+                icon: <GitBranch className="size-4" />,
+                run: () =>
+                  openSelectionExplanation({
+                    parentSessionId: sessionId,
+                    sourceMessageId: shown.id,
+                    selectedText: fullText.trim().slice(0, 3000),
+                    action: "explain",
+                  }),
+              });
+            }
+            if (onRewindCheckpoint && checkpointFileCount > 0) {
+              items.push({
+                id: "rewind-checkpoint",
+                label: `${translateUi("回退沙箱文件（", "Rewind sandbox files (")}${checkpointFileCount}）`,
+                icon: <History className="size-4" />,
+                disabled: branchDisabled,
+                run: onRewindCheckpoint,
+              });
+            }
+            if (!isVoiceTrace(shown.provider_trace) && streamStatsAvailable) {
+              items.push({
+                id: "stream-stats",
+                label: translateUi("查看统计", "View stats"),
+                icon: <ChartNoAxesColumn className="size-4" />,
+                run: () => setStatsSheetOpen(true),
+              });
+            }
+            // Note: Developer-facing actions (e.g. Copy message ID) are intentionally omitted on phone (< 768px).
+            return items;
+          },
+        }
+      : undefined;
+
   return (
     <AiMessage
       className="max-w-none"
@@ -2528,6 +2699,7 @@ function AssistantMessageInner({
       // Lazy versions trigger — see `versionsRequested` above.
       onMouseEnter={() => setVersionsRequested(true)}
       onFocus={() => setVersionsRequested(true)}
+      {...contextMenu.bind(assistantContextTarget)}
     >
       {versions.data && versions.data.length > 1 ? (
         <div className="chat-message-version-row mb-2 flex items-center gap-1 text-xs text-muted-foreground">
@@ -2641,7 +2813,36 @@ function AssistantMessageInner({
           />
         )
       }
-      {!voiceActionsVisible(shown) ? null : (
+      {!voiceActionsVisible(shown) ? null : isPhoneViewport ? (
+        <>
+          <MessageActions className="chat-message-actions--phone-minimal">
+            <CopyMessageAction label={translateUi("复制全文", "Copy full text")} text={fullText} scope={shown.id + ':' + shown.version} />
+            <MessageAction
+              label={translateUi("更多操作", "More actions")}
+              title={translateUi("更多操作", "More actions")}
+              {...(assistantContextTarget ? contextMenu.trigger(assistantContextTarget) : {})}
+            >
+              <MoreHorizontal className="size-3.5" />
+            </MessageAction>
+          </MessageActions>
+          {retryMenuContent !== undefined ? (
+            <RetryAnswerMenu
+              open={retryMenuOpen}
+              onOpenChange={(open) => (open ? onRetry(shown) : onRetryClose())}
+              content={retryMenuContent?.(shown)}
+            />
+          ) : null}
+          {!isVoiceTrace(shown.provider_trace) ? (
+            <StreamStatsSheet
+              messageId={shown.id}
+              onOpenChange={setStatsSheetOpen}
+              open={statsSheetOpen}
+              providerTrace={shown.provider_trace}
+              status={shown.status}
+            />
+          ) : null}
+        </>
+      ) : (
         <MessageActions className="opacity-60 transition-opacity focus-within:opacity-100 hover:opacity-100 has-[[data-state=open]]:opacity-100">
           <CopyMessageAction label={translateUi("复制全文", "Copy full text")} text={fullText} scope={shown.id + ':' + shown.version} />
         {retryMenuContent === undefined ? (
@@ -2999,6 +3200,7 @@ export function ChatCanvasPage() {
   const promotingDraftSessionIdRef = useRef<string | null>(null);
   const mentionMenuId = useId();
   const isPhoneLayout = usePhoneLayout();
+  const isPhoneViewport = useIsPhoneViewport();
   const chatCanvasRef = useRef<HTMLDivElement>(null);
   useMobileChatViewport(chatCanvasRef, isPhoneLayout);
   const [chatPaneTier, setChatPaneTier] = useState<"wide" | "compact" | "narrow" | "minimal">("wide");
@@ -3029,9 +3231,10 @@ export function ChatCanvasPage() {
   const [topbarModelSlot, setTopbarModelSlot] = useState<HTMLElement | null>(
     null,
   );
-  useEffect(() => {
-    setTopbarModelSlot(document.getElementById("topbar-model-slot"));
-  }, []);
+  useLayoutEffect(() => {
+    const slot = document.getElementById("topbar-model-slot");
+    setTopbarModelSlot((current) => (current === slot ? current : slot));
+  }, [isPhoneLayout, isPhoneViewport, sessionId]);
   const [localMessages, setLocalMessages] = useLiveChatMessages(workspaceId);
   // Keep the mounted row when SSE hands its temporary id over to history.
   const optimisticRowKeys = useRef(new Map<string, string>());
@@ -11017,6 +11220,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
   }, [focusComposer, setPendingFiles, uiLocale()]);
 
   const cameraSolveInputRef = useRef<HTMLInputElement | null>(null);
+  const albumImageInputRef = useRef<HTMLInputElement | null>(null);
   const appendCompressedFilesToComposer = useCallback(
     async (incomingFiles: File[]) => {
       if (!incomingFiles.length) return;
@@ -11049,6 +11253,12 @@ ${detail.text!.trim()}` : detail.text!.trim(),
   );
   const openCameraSolvePicker = useCallback(() => {
     const input = cameraSolveInputRef.current;
+    if (!input) return;
+    input.value = "";
+    input.click();
+  }, []);
+  const openAlbumImagePicker = useCallback(() => {
+    const input = albumImageInputRef.current;
     if (!input) return;
     input.value = "";
     input.click();
@@ -11340,7 +11550,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
   const showNewChatWelcome = isEmptySession && !roundTasks.length && !longGoal.data && !voiceModeOpen && !goalSetupStarted;
 
   return (
-    <div ref={chatCanvasRef} className={cn("chat-canvas-page relative flex h-full min-h-0 flex-col bg-background", isPhoneLayout && "is-phone-chat", showNewChatWelcome && "is-new-chat-welcome")} data-chat-pane-tier={chatPaneTier} data-session-id={sessionId}>
+    <div ref={chatCanvasRef} className={cn("chat-canvas-page relative flex h-full min-h-0 flex-col bg-background", isPhoneLayout && "is-phone-chat", isPhoneViewport && "is-phone-viewport", showNewChatWelcome && "is-new-chat-welcome")} data-chat-pane-tier={chatPaneTier} data-phone-viewport={isPhoneViewport ? "true" : undefined} data-session-id={sessionId}>
       {currentSession?.session_kind === "agent" && currentSession.parent_session_id ? <ManagedChildSessionControls sessionId={sessionId} parentId={currentSession.parent_session_id} /> : null}
       {imChannel ? (
         <ImChannelSessionBanner
@@ -12224,42 +12434,104 @@ ${detail.text!.trim()}` : detail.text!.trim(),
           <WorkspaceContextBar />
           <ComposerStickers onRemove={id => setPendingStickers(current => current.filter(sticker => sticker.id !== id))} stickers={pendingStickers} />
         </div>
-        <ConversationQuickActions
-          attachDisabled={sessionIsClosed || goalFlow.busy || voiceBlocksComposer}
-          onPhoto={handleNativePhoto}
-          goalActive={goalMode}
-          goalDisabled={voiceBlocksComposer || goalFlow.busy || (!goalMode && sessionIsClosed)}
-          graphActive={graphAction !== "none"}
-          graphDisabled={
-            sessionIsClosed || voiceBlocksComposer ||
-            goalMode ||
-            goalFlow.busy ||
-            !graphCommandAvailable
+        {!isPhoneViewport || showNewChatWelcome ? (
+          <ConversationQuickActions
+            attachDisabled={sessionIsClosed || goalFlow.busy || voiceBlocksComposer}
+            onPhoto={handleNativePhoto}
+            goalActive={goalMode}
+            goalDisabled={voiceBlocksComposer || goalFlow.busy || (!goalMode && sessionIsClosed)}
+            graphActive={graphAction !== "none"}
+            graphDisabled={
+              sessionIsClosed || voiceBlocksComposer ||
+              goalMode ||
+              goalFlow.busy ||
+              !graphCommandAvailable
+            }
+            imageActive={generationMode === "image"}
+            imageDisabled={
+              sessionIsClosed || voiceBlocksComposer ||
+              goalMode ||
+              goalFlow.busy ||
+              !activeImageProvider ||
+              !selectedImageModel
+            }
+            onAttach={openAttachmentPicker}
+            onGoal={toggleGoalMode}
+            onGraph={setGraphProposal}
+            onImage={toggleImageMode}
+            onPractice={() => activateComposerCommand("practice")}
+            onSearch={toggleNetworkSearch}
+            practiceDisabled={
+              sessionIsClosed || voiceBlocksComposer || goalMode || goalFlow.busy || !activeModelProvider
+            }
+            searchActive={searchRoute !== "disabled"}
+            searchDisabled={
+              sessionIsClosed ||
+              goalFlow.busy ||
+              !canUseNetworkSearch
+            }
+          />
+        ) : (() => {
+          const activeChips: Array<{ id: string; label: string; icon: ReactNode; onClear: () => void }> = [];
+          if (goalMode) {
+            activeChips.push({
+              id: "goal",
+              label: translateUi("目标模式", "Goal mode"),
+              icon: <Target aria-hidden="true" />,
+              onClear: toggleGoalMode,
+            });
           }
-          imageActive={generationMode === "image"}
-          imageDisabled={
-            sessionIsClosed || voiceBlocksComposer ||
-            goalMode ||
-            goalFlow.busy ||
-            !activeImageProvider ||
-            !selectedImageModel
+          if (searchRoute !== "disabled") {
+            activeChips.push({
+              id: "search",
+              label: translateUi("联网中", "Web search"),
+              icon: <Search aria-hidden="true" />,
+              onClear: toggleNetworkSearch,
+            });
           }
-          onAttach={openAttachmentPicker}
-          onGoal={toggleGoalMode}
-          onGraph={setGraphProposal}
-          onImage={toggleImageMode}
-          onPractice={() => activateComposerCommand("practice")}
-          onSearch={toggleNetworkSearch}
-          practiceDisabled={
-            sessionIsClosed || voiceBlocksComposer || goalMode || goalFlow.busy || !activeModelProvider
+          if (generationMode === "image") {
+            activeChips.push({
+              id: "image",
+              label: translateUi("绘图中", "Image mode"),
+              icon: <ImageIcon aria-hidden="true" />,
+              onClear: toggleImageMode,
+            });
           }
-          searchActive={searchRoute !== "disabled"}
-          searchDisabled={
-            sessionIsClosed ||
-            goalFlow.busy ||
-            !canUseNetworkSearch
+          if (graphAction !== "none") {
+            activeChips.push({
+              id: "graph",
+              label: translateUi("图谱变更", "Graph changes"),
+              icon: <Network aria-hidden="true" />,
+              onClear: setGraphProposal,
+            });
           }
-        />
+          if (requireStreamSvg && generationMode === "text") {
+            activeChips.push({
+              id: "detailed",
+              label: translateUi("精致解答", "Detailed answers"),
+              icon: <Sparkles aria-hidden="true" />,
+              onClear: () => setRequireStreamSvg(false),
+            });
+          }
+          if (!activeChips.length) return null;
+          return (
+            <div aria-label={translateUi("已开启模式", "Active modes")} className="mobile-active-mode-chips" data-testid="mobile-active-mode-chips">
+              {activeChips.map((chip) => (
+                <button
+                  aria-label={translateUi("关闭{v0}", "Disable {v0}", { v0: chip.label })}
+                  className="mobile-active-mode-chip"
+                  key={chip.id}
+                  onClick={chip.onClear}
+                  type="button"
+                >
+                  {chip.icon}
+                  <span>{chip.label}</span>
+                  <X aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          );
+        })()}
         <div className={cn("chat-composer-anchor", (voiceBarActive || isListening || dictationFinalizing === "transcribing") && "is-dictating")}>
         {pendingApprovals.length > 0 ? (
           <ToolApprovalBar
@@ -12439,7 +12711,270 @@ ${detail.text!.trim()}` : detail.text!.trim(),
               tabIndex={-1}
               type="file"
             />
-            <ComposerActionMenu>
+            <input
+              accept="image/*"
+              aria-hidden="true"
+              className="hidden"
+              data-testid="album-image-input"
+              multiple
+              onChange={(event) => {
+                const picked = event.currentTarget.files
+                  ? [...event.currentTarget.files]
+                  : [];
+                event.currentTarget.value = "";
+                if (picked.length > 0) {
+                  void appendCompressedFilesToComposer(picked);
+                }
+              }}
+              ref={albumImageInputRef}
+              tabIndex={-1}
+              type="file"
+            />
+            <ComposerActionMenu
+              mobileSheet={({ open, onOpenChange }) => {
+                const attachmentDisabled =
+                  sessionIsClosed ||
+                  voiceBlocksComposer ||
+                  goalFlow.busy ||
+                  (generationMode === "image" && !imageEditEnabled);
+                const commandById = (id: ComposerCommandId) =>
+                  composerCommands.find((item) => item.id === id);
+                const stickerDisabled =
+                  voiceModeOpen ||
+                  generationMode !== "text" ||
+                  sessionIsClosed ||
+                  closeSessionMutation.isPending ||
+                  goalFlow.busy ||
+                  (goalMode && !effectiveAgentMode);
+                const mobileThinkingEffort =
+                  supportsThinkingMode && effectiveThinkingMode !== "off"
+                    ? getThinkingLabel(effectiveThinkingMode)
+                    : "";
+                const mobileBaseModeLabel = effectiveAgentMode
+                  ? tx("智能", "Agent")
+                  : activeModelProvider?.provider_type === "antigravity_acp"
+                    ? "Neon"
+                    : tx("思考", "Think");
+                const mobileModelPillLabel =
+                  generationMode === "image"
+                    ? tx("绘图", "Image")
+                    : responseMode === "fast"
+                      ? tx("极速", "Fast")
+                      : mobileThinkingEffort
+                        ? `${mobileBaseModeLabel} · ${mobileThinkingEffort}`
+                        : mobileBaseModeLabel;
+
+                const searchCmd = commandById("search");
+                const goalCmd = commandById("goal");
+                const imageCmd = commandById("image");
+                const graphCmd = commandById("graph");
+                const longGoalCmd = commandById("long-goal");
+                const practiceCmd = commandById("practice");
+                const roadmapCmd = commandById("roadmap");
+                const scheduleCmd = commandById("schedule");
+                const progressCmd = commandById("progress");
+                const usageCmd = commandById("usage");
+
+                const sections: MobileComposerActionSection[] = [
+                  {
+                    id: "primary",
+                    items: [
+                      {
+                        id: "camera-solve",
+                        label: translateUi("拍照解题", "Take photo"),
+                        icon: <Camera />,
+                        disabled: attachmentDisabled,
+                        onSelect: () => {
+                          if (isNativeApp()) handleNativePhoto();
+                          else openCameraSolvePicker();
+                        },
+                      },
+                      {
+                        id: "album-image",
+                        label: translateUi("相册图片", "Photo album"),
+                        icon: <ImagePlus />,
+                        disabled: attachmentDisabled,
+                        onSelect: openAlbumImagePicker,
+                      },
+                      {
+                        id: "upload-file",
+                        label:
+                          generationMode === "image"
+                            ? translateUi("参考图片", "Reference")
+                            : translateUi("上传文件", "Upload file"),
+                        icon: <FilePlus2 />,
+                        disabled: attachmentDisabled,
+                        onSelect: openAttachmentPicker,
+                      },
+                      {
+                        id: "search",
+                        label: translateUi("联网搜索", "Web search"),
+                        icon: <Search />,
+                        active: searchRoute !== "disabled",
+                        disabled: Boolean(searchCmd?.disabled || goalFlow.busy),
+                        onSelect: () => selectComposerMenuCommand("search"),
+                      },
+                      {
+                        id: "goal",
+                        label: goalMode
+                          ? translateUi("退出目标", "Exit goal")
+                          : translateUi("目标模式", "Goal mode"),
+                        icon: <Target />,
+                        active: goalMode,
+                        disabled: Boolean(goalCmd?.disabled || goalFlow.busy),
+                        onSelect: () => selectComposerMenuCommand("goal"),
+                      },
+                      {
+                        id: "image",
+                        label: translateUi("绘图", "Image"),
+                        icon: <ImageIcon />,
+                        active: generationMode === "image",
+                        disabled: Boolean(imageCmd?.disabled || goalFlow.busy),
+                        onSelect: () => selectComposerMenuCommand("image"),
+                      },
+                      {
+                        id: "sticker",
+                        label: translateUi("表情贴纸", "Stickers"),
+                        icon: <Smile />,
+                        disabled: stickerDisabled,
+                        onSelect: () => setStickerPickerOpen(true),
+                      },
+                      {
+                        id: "voice",
+                        label: voiceModeOpen
+                          ? translateUi("结束语音", "End voice")
+                          : translateUi("语音通话", "Voice call"),
+                        icon: <Phone />,
+                        active: voiceModeOpen,
+                        disabled: !voiceModeOpen && voiceDialBlocked,
+                        onSelect: () => setVoiceModeOpen((current) => !current),
+                      },
+                      {
+                        id: "graph",
+                        label: graphCmd?.label ?? translateUi("图谱变更", "Graph"),
+                        icon: <Network />,
+                        active: graphAction !== "none",
+                        disabled: Boolean(graphCmd?.disabled || goalFlow.busy),
+                        onSelect: () => selectComposerMenuCommand("graph"),
+                      },
+                    ],
+                  },
+                  {
+                    id: "workflows",
+                    title: translateUi("工具与学习工作流", "Tools & workflows"),
+                    items: [
+                      {
+                        id: "detailed",
+                        label: translateUi("精致解答", "Detailed"),
+                        icon: <Sparkles />,
+                        active: requireStreamSvg && generationMode === "text",
+                        disabled:
+                          sessionIsClosed ||
+                          goalMode ||
+                          goalFlow.busy ||
+                          voiceBlocksComposer,
+                        onSelect: () => {
+                          const next = !(requireStreamSvg && generationMode === "text");
+                          if (next) setGenerationMode("text");
+                          setRequireStreamSvg(next);
+                        },
+                      },
+                      ...(longGoalCmd
+                        ? [
+                            {
+                              id: "long-goal",
+                              label: longGoalCmd.label,
+                              icon: <ListChecks />,
+                              disabled: longGoalCmd.disabled || goalFlow.busy,
+                              onSelect: () => selectComposerMenuCommand("long-goal"),
+                            },
+                          ]
+                        : []),
+                      ...(practiceCmd
+                        ? [
+                            {
+                              id: "practice",
+                              label: practiceCmd.label,
+                              icon: <Sparkles />,
+                              disabled: practiceCmd.disabled || goalFlow.busy,
+                              onSelect: () => selectComposerMenuCommand("practice"),
+                            },
+                          ]
+                        : []),
+                      ...(roadmapCmd
+                        ? [
+                            {
+                              id: "roadmap",
+                              label: roadmapCmd.label,
+                              icon: <GitBranch />,
+                              disabled: roadmapCmd.disabled || goalFlow.busy,
+                              onSelect: () => selectComposerMenuCommand("roadmap"),
+                            },
+                          ]
+                        : []),
+                      ...(scheduleCmd
+                        ? [
+                            {
+                              id: "schedule",
+                              label: scheduleCmd.label,
+                              icon: <CalendarDays />,
+                              disabled: scheduleCmd.disabled || goalFlow.busy,
+                              onSelect: () => selectComposerMenuCommand("schedule"),
+                            },
+                          ]
+                        : []),
+                      ...(progressCmd
+                        ? [
+                            {
+                              id: "progress",
+                              label: progressCmd.label,
+                              icon: <Check />,
+                              disabled: progressCmd.disabled || goalFlow.busy,
+                              onSelect: () => selectComposerMenuCommand("progress"),
+                            },
+                          ]
+                        : []),
+                      ...(usageCmd
+                        ? [
+                            {
+                              id: "usage",
+                              label: usageCmd.label,
+                              icon: <LayoutDashboard />,
+                              disabled: usageCmd.disabled || goalFlow.busy,
+                              onSelect: () => selectComposerMenuCommand("usage"),
+                            },
+                          ]
+                        : []),
+                    ],
+                  },
+                ];
+
+                return (
+                  <MobileComposerActionSheet
+                    headerRight={
+                      <Button
+                        aria-label={translateUi("切换模型与思考强度", "Switch model and thinking effort")}
+                        className="h-7 rounded-full px-2.5 text-xs"
+                        disabled={modelTriggerDisabled}
+                        onClick={() => {
+                          onOpenChange(false);
+                          setModelMenuOpen(true);
+                        }}
+                        size="xs"
+                        type="button"
+                        variant="outline"
+                      >
+                        <span>{mobileModelPillLabel}</span>
+                        <ChevronDown aria-hidden="true" className="ml-0.5 size-3" />
+                      </Button>
+                    }
+                    onOpenChange={onOpenChange}
+                    open={open}
+                    sections={sections}
+                  />
+                );
+              }}
+            >
                 <DropdownMenuLabel>{translateUi("上下文", "Context")}</DropdownMenuLabel>
                 <PromptInputActionAddAttachments
                   disabled={
@@ -12729,11 +13264,13 @@ ${detail.text!.trim()}` : detail.text!.trim(),
            <ChatComposerEnd>
              {(() => {
                const foldStickerIntoMore =
-                 !isPhoneLayout && (chatPaneTier === "narrow" || chatPaneTier === "minimal");
+                 isPhoneViewport ||
+                 (!isPhoneLayout && (chatPaneTier === "narrow" || chatPaneTier === "minimal"));
                const foldModelIntoMore = !isPhoneLayout && chatPaneTier === "minimal";
                const canShowSticker = !voiceModeOpen && generationMode === "text";
                const showMoreMenu =
-                 foldModelIntoMore || (foldStickerIntoMore && canShowSticker);
+                 !isPhoneViewport &&
+                 (foldModelIntoMore || (foldStickerIntoMore && canShowSticker));
                const modelTriggerAriaLabel =
                  generationMode === "image"
                   ? tx("选择绘图模型", "Select image model")
@@ -12763,16 +13300,20 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                      : phoneThinkingEffort
                        ? `${phoneBaseModeLabel} · ${phoneThinkingEffort}`
                        : phoneBaseModeLabel;
-               const modelTriggerButton = isPhoneLayout ? (
+               const modelTriggerButton = isPhoneLayout || isPhoneViewport ? (
                  <Button
+                   aria-expanded={isPhoneViewport ? modelMenuOpen : undefined}
+                   aria-haspopup={isPhoneViewport ? "dialog" : undefined}
                    aria-label={modelTriggerAriaLabel}
                    className="topbar-model-trigger"
                    disabled={modelTriggerDisabled}
+                   onClick={isPhoneViewport ? () => setModelMenuOpen(true) : undefined}
                    size="xs"
                    type="button"
                    variant="outline"
                  >
                    <span>{phoneModelTriggerLabel}</span>
+                   {isPhoneViewport ? <ChevronDown aria-hidden="true" className="ml-0.5 size-3 opacity-70" /> : null}
                  </Button>
                ) : (
                  <PromptInputButton
@@ -12797,7 +13338,71 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                    <ChevronDown aria-hidden="true" className="size-4" />
                  </PromptInputButton>
                );
-               const modelMenu = generationMode === "image" ? (
+               const modelMenuExtraContent =
+                 voiceModeOpen || shouldShowProviderQuotaCard(activeModelProvider) ? (
+                   <div className="space-y-1">
+                     {shouldShowProviderQuotaCard(activeModelProvider) ? (
+                       <ProviderQuotaCard
+                         open={modelMenuOpen}
+                         provider={activeModelProvider}
+                         workspaceId={workspaceId}
+                       />
+                     ) : null}
+                     {voiceModeOpen ? (
+                       <VoiceLowLatencyToggle
+                         enabled={Boolean(voiceSnapshotForGating.lowLatencyMode)}
+                         pending={voiceSnapshotForGating.lowLatencySaving}
+                         onCheckedChange={(enabled) =>
+                           void voiceSessionController.setLowLatencyMode(enabled)
+                         }
+                       />
+                     ) : null}
+                   </div>
+                 ) : undefined;
+               const modelMenu = isPhoneViewport ? (
+                 <>
+                   {modelTriggerButton}
+                   <MobileGenerationConfigSheet
+                     extraContent={modelMenuExtraContent}
+                     generationMode={generationMode}
+                     groups={textModelGroups}
+                     imageGroups={imageModelGroups}
+                     imageModelId={selectedImageModel?.id ?? ""}
+                     imageProviderId={activeImageProvider?.id ?? ""}
+                     modelError={Boolean(discoveredModels?.isError)}
+                     modelId={selectedModelId}
+                     modelSearch={modelSearch}
+                     onImageModelChange={(providerId, modelId) => {
+                       setSelectedImageProviderId(providerId);
+                       setSelectedImageModelId(modelId);
+                     }}
+                     onManageModels={() => {
+                       setModelMenuOpen(false);
+                       navigate(`/w/${workspaceId}/settings/providers`);
+                     }}
+                     onModeChange={handleComposerModeChange}
+                     onModelChange={(providerId, modelId) => {
+                       setSelectedProviderId(providerId);
+                       setSelectedModelId(modelId);
+                       syncImChannelModel(providerId, modelId);
+                     }}
+                     onModelSearchChange={setModelSearch}
+                     onOpenChange={setModelMenuOpen}
+                     onRefreshModels={() => void discoveredModels?.refetch()}
+                     onThinkingChange={(mode) => {
+                       setGenerationMode("text");
+                       setThinkingMode(mode);
+                     }}
+                     open={modelMenuOpen}
+                     providerId={activeModelProvider?.id ?? ""}
+                     responseMode={responseMode}
+                     supportsAgent={supportsAgentMode}
+                     thinkingMode={effectiveThinkingMode}
+                     thinkingModes={thinkingModes}
+                     thinkingRequired={thinkingRequired}
+                   />
+                 </>
+               ) : generationMode === "image" ? (
                  <DropdownMenu
                    open={modelMenuOpen}
                    onOpenChange={(open) => {
@@ -12871,33 +13476,12 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                    onRefreshModels={() => void discoveredModels?.refetch()}
                    modelSearch={modelSearch}
                    onModelSearchChange={setModelSearch}
-                   extraContent={
-                     voiceModeOpen || shouldShowProviderQuotaCard(activeModelProvider) ? (
-                       <div className="space-y-1">
-                         {shouldShowProviderQuotaCard(activeModelProvider) ? (
-                           <ProviderQuotaCard
-                             open={modelMenuOpen}
-                             provider={activeModelProvider}
-                             workspaceId={workspaceId}
-                           />
-                         ) : null}
-                         {voiceModeOpen ? (
-                           <VoiceLowLatencyToggle
-                             enabled={Boolean(voiceSnapshotForGating.lowLatencyMode)}
-                             pending={voiceSnapshotForGating.lowLatencySaving}
-                             onCheckedChange={(enabled) =>
-                               void voiceSessionController.setLowLatencyMode(enabled)
-                             }
-                           />
-                         ) : null}
-                       </div>
-                     ) : undefined
-                   }
+                   extraContent={modelMenuExtraContent}
                  />
                );
                // Portal keeps composer state/context while the trigger lives
                // in the top bar on phone widths.
-               const renderedModelMenu = isPhoneLayout && topbarModelSlot
+               const renderedModelMenu = (isPhoneLayout || isPhoneViewport) && topbarModelSlot
                  ? createPortal(modelMenu, topbarModelSlot)
                  : modelMenu;
                return (

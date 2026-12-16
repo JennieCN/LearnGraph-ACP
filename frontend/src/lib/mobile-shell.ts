@@ -1,44 +1,174 @@
 /**
- * 移动端抽屉手势控制器（左：导航抽屉；右：图谱抽屉）。
+ * 移动端统一手势仲裁器与路由层级模型（L1 手势物理层）。
  *
- * 现状与职责：
- *  - 左侧导航抽屉与右侧图谱抽屉都是常驻 DOM，位移由 CSS 变量
- *    `--lg-left-drawer-progress` / `--lg-right-drawer-progress`（0 = 收起，
- *    1 = 展开，写在使用者元素自身而非根节点）驱动；抽屉的开合状态仍由 React
- *    持有，本模块只搬运「手指进度」。
- *  - 全屏任意位置起手都能拖拽：监听装在 window 上（capture 阶段），
- *    手指滑多少就拉出多少，松手时进度 > 0.5 视为展开，否则收起。
- *  - 不做逐帧 React 更新：touchmove 只写 CSS 变量，React 仅在拖拽开始/结束时
- *    被唤醒一次（用于按需挂载抽屉内容、保持可见性）。松手时的状态提交会推到
- *    下一个宏任务，避免整棵工作区的重渲染顶住松手那一帧。
- *  - touchstart 只登记坐标，方向锁定之后才做排除判定（祖先样式查询会强制布局，
- *    放在起手阶段会让手指动起来的前几帧变慢）。
- *
- * 不判定条件（方向锁定、确认是横向抽屉手势后，起手点满足任一条即放弃）：
- *  - 祖先带 `data-drawer-swipe="ignore"`（显式豁免；`"allow"` 则显式放行并终止向上查找）；
- *  - 祖先横向可滚动（overflow-x: auto/scroll 且确实溢出）：表格、代码块、Tab 条、
- *    热力图、概念分支条等控件内左右滑动不该唤起侧栏；
- *  - 祖先 touch-action 为 none / pan-x：画布拖拽、滑块这类控件自己处置横向手势；
- *  - 表单控件与可编辑区域（input/textarea/select/contenteditable 等）。
+ * 职责：
+ *  1. 范式 A 路由层级分类与父级推导（供 workspace-shell / route-motion / mobile-tab-bar / Phase 2 复用）；
+ *  2. 手机端（< 768px）彻底关闭全屏左/右抽屉拖拽，仅保留所有二级页的真·整页跟手左缘右滑返回；
+ *  3. 平板端（>= 768px）如仍启用抽屉拖拽，收紧为边缘起手 + LOCK_SLOPE >= 1.8 + 甩动速度 > 0.35 px/ms
+ *     + 不插值面板本体 opacity + transitionend 后提交状态；
+ *  4. 真实体阻尼下拉刷新 Hook（useMobilePullToRefresh），驱动列表容器跟手下移并在松手后弹性回弹；
+ *  5. 边缘返回完成标记，供 route-motion 跳过重复退场动画。
  */
 
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { haptic } from "@/lib/native-bridge";
 
 export type DrawerSide = "left" | "right";
-
-/** 起手点所在表面：两侧抽屉面板/遮罩，或默认的页面画布。 */
 export type DrawerSurface = "nav" | "graph" | "canvas";
+export type MobileTabId = "chats" | "graphs" | "practice" | "sources";
+
+const PHONE_MEDIA_QUERY = "(max-width: 767px)";
+
+export function isPhoneViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+
+export function useIsPhoneViewport(): boolean {
+  const [isPhone, setIsPhone] = useState<boolean>(() => isPhoneViewport());
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const media = window.matchMedia(PHONE_MEDIA_QUERY);
+    const update = () => setIsPhone(media.matches);
+    update();
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update);
+      return () => media.removeEventListener("change", update);
+    }
+    media.addListener(update);
+    return () => media.removeListener(update);
+  }, []);
+
+  return isPhone;
+}
+
+/* -------------------------------------------------------------------------- *
+ * 范式 A 路由层级分类与父级推导（纯函数）
+ * -------------------------------------------------------------------------- */
+
+const PRIMARY_TAB_PATTERN = /^\/w\/([^/]+)\/(chats|graphs|practice|sources)\/?$/;
+const WORKSPACE_PATH_PATTERN = /^(\/w\/[^/]+)(?:\/(.*))?$/;
+
+/** 识别范式 A 四个一级 Tab：/w/:wid/chats, /graphs, /practice, /sources。 */
+export function isMobilePrimaryTabPath(pathname: string): boolean {
+  return PRIMARY_TAB_PATTERN.test(pathname);
+}
+
+/** 返回一级 Tab ID；非一级 Tab 路径返回 null。 */
+export function getMobileTabId(pathname: string): MobileTabId | null {
+  const match = PRIMARY_TAB_PATTERN.exec(pathname);
+  if (!match) return null;
+  return match[2] as MobileTabId;
+}
+
+/**
+ * 推导任意工作区二级页的父级 Tab 路径（用于无站内历史时的 `< 返回` 兜底目标）。
+ * 若当前路径本身是一级 Tab 或不属于工作区路径，返回 null。
+ */
+export function getMobileParentTabPath(pathname: string): string | null {
+  if (isMobilePrimaryTabPath(pathname)) return null;
+  const match = WORKSPACE_PATH_PATTERN.exec(pathname);
+  if (!match) return null;
+  const base = match[1];
+  const rest = (match[2] ?? "").replace(/\/+$/, "");
+  if (!rest) return null;
+
+  const firstSegment = rest.split("/")[0] ?? "";
+  if (firstSegment === "chat") return `${base}/chats`;
+  if (
+    firstSegment === "graphs" ||
+    firstSegment === "capabilities" ||
+    firstSegment === "goals" ||
+    firstSegment === "learn"
+  ) {
+    return `${base}/graphs`;
+  }
+  if (firstSegment === "practice" || firstSegment === "evidence") {
+    return `${base}/practice`;
+  }
+  if (firstSegment === "documents") {
+    return `${base}/sources`;
+  }
+  // settings/*, artifacts, channels/*, memory, reflections/*, schedules,
+  // home, learning-*, companion 等二级页统一归属「对话」根 Tab
+  return `${base}/chats`;
+}
+
+/**
+ * 判断当前路由是否属于移动端二级详情页：
+ * 在范式 A 下，除四个一级 Tab 之外的所有工作区页面均为二级页，支持左边缘右滑返回与 `< 返回`。
+ */
+export function isSecondaryDetailRoute(pathname: string): boolean {
+  return getMobileParentTabPath(pathname) !== null;
+}
+
+/** 二级详情页缺少浏览器历史时，返回应回到的父级 Tab 路由。 */
+export function resolveDetailParentRoute(
+  workspaceId: string,
+  pathname: string,
+): string {
+  const derived = getMobileParentTabPath(pathname);
+  if (derived) return derived;
+  const base = workspaceId ? `/w/${workspaceId}` : "";
+  if (/\/documents\/[^/]+/.test(pathname)) return `${base}/sources`;
+  if (/\/graphs\/[^/]+/.test(pathname)) return `${base}/graphs`;
+  if (/\/practice\//.test(pathname)) return `${base}/practice`;
+  return `${base}/chats`;
+}
+
+/* -------------------------------------------------------------------------- *
+ * 路由转场协作标记（edge-back 手势完成 / 点击 `< 返回`）
+ * -------------------------------------------------------------------------- */
+
+let edgeBackGestureCompleted = false;
+let mobileBackNavigationPending = false;
+
+/** 告知 route-motion 本次退栈已由左缘手势整页滑出完成，跳过重复 CSS 退场动画。 */
+export function markEdgeBackGestureCompleted(): void {
+  edgeBackGestureCompleted = true;
+}
+
+/** 读取并重置手势退栈完成标记。 */
+export function consumeEdgeBackGestureCompleted(): boolean {
+  const value = edgeBackGestureCompleted;
+  edgeBackGestureCompleted = false;
+  return value;
+}
+
+/** 告知 route-motion 下一次路由切换为点击 `< 返回` 触发的退栈。 */
+export function markMobileBackNavigation(): void {
+  mobileBackNavigationPending = true;
+}
+
+/** 读取并重置 `< 返回` 退栈标记。 */
+export function consumeMobileBackNavigation(): boolean {
+  const value = mobileBackNavigationPending;
+  mobileBackNavigationPending = false;
+  return value;
+}
+
+/** 跨组件打开手机端「更多/账号」Bottom Sheet 的全局事件。 */
+export const MOBILE_MORE_SHEET_OPEN_EVENT = "learngraph:open-mobile-more-sheet";
+
+export function openMobileMoreSheet(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(MOBILE_MORE_SHEET_OPEN_EVENT));
+}
+
+/* -------------------------------------------------------------------------- *
+ * 抽屉进度与状态变量（保留给平板端 >= 768px 兼容）
+ * -------------------------------------------------------------------------- */
 
 const PROGRESS_VAR: Record<DrawerSide, string> = {
   left: "--lg-left-drawer-progress",
   right: "--lg-right-drawer-progress",
 };
 
-/**
- * 进度变量写在使用者自己身上（抽屉 + 它的遮罩），不写 `<html>`：
- * 自定义属性是继承属性，写在根节点上意味着每一帧都让整篇文档的样式失效，
- * 手机上的重页面（几百上千个节点）会因此掉帧；写在这两个盒子上只影响它们。
- */
 const PROGRESS_TARGETS: Record<DrawerSide, string[]> = {
   left: [".mobile-nav-drawer", ".mobile-nav-drawer-overlay"],
   right: [".context-rail", ".graph-drawer-backdrop"],
@@ -61,79 +191,47 @@ function progressTargets(side: DrawerSide): HTMLElement[] {
   return found;
 }
 
-/** 量不到抽屉实际宽度时的兜底（左：导航 286px；右：min(420px, 94vw)）。 */
 function fallbackDrawerWidth(side: DrawerSide): number {
   return side === "left"
     ? 286
     : Math.min(420, Math.max(240, Math.round(window.innerWidth * 0.94)));
 }
 
-/** 抽屉元素选择器，用于量取跟手行程。 */
 const DRAWER_SELECTOR: Record<DrawerSide, string> = {
   left: ".mobile-nav-drawer",
   right: ".context-rail",
 };
 
-/** 起手后横向位移超过该值才认定是抽屉拖拽（px）。 */
-const LOCK_DISTANCE = 8;
-/** 方向锁：|dx| 必须明显大于 |dy|，否则让位给纵向滚动。 */
-const LOCK_SLOPE = 1.2;
-/** 松手判定：拉出超过一半即展开。 */
-const COMMIT_RATIO = 0.5;
-/** 抽屉打开时锁页面滚动用的根节点类名（区别于 Radix 的 data-scroll-locked）。 */
+/** 水平方向锁定最小位移（px）。 */
+export const GESTURE_LOCK_DISTANCE_PX = 10;
+/** 严格方向锁斜率阈值：|dx| / max(1, |dy|) >= 1.8。 */
+export const GESTURE_LOCK_SLOPE = 1.8;
+/** 甩动速度阈值（px/ms）。 */
+export const GESTURE_FLICK_VELOCITY_PX_MS = 0.35;
+/** 速度采样窗口（ms）。 */
+const VELOCITY_WINDOW_MS = 80;
+/** 抽屉拖拽超过一半即吸附展开。 */
+const DRAWER_COMMIT_RATIO = 0.5;
+/** 边缘起手最大 X 坐标（px）。 */
+export const EDGE_BACK_START_MAX_X = 28;
+/** 整页左缘右滑返回提交位移比例。 */
+export const EDGE_BACK_COMMIT_RATIO = 0.34;
+/** 甩动触发返回的最小位移（px）。 */
+const EDGE_BACK_FLICK_MIN_DX = 40;
+/** 整页滑出过渡时长（ms）及 transitionend 兜底时长（ms）。 */
+const EDGE_BACK_EXIT_DURATION_MS = 240;
+const EDGE_BACK_EXIT_FALLBACK_MS = 280;
+const EDGE_BACK_CANCEL_DURATION_MS = 220;
+const EDGE_BACK_CANCEL_FALLBACK_MS = 260;
+const EDGE_BACK_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+const DRAWER_COMMIT_FALLBACK_MS = 320;
+
 const SCROLL_LOCK_CLASS = "has-mobile-drawer";
 const DRAGGING_ATTR = "data-drawer-dragging";
 const EDGE_BACK_DRAGGING_ATTR = "data-edge-back-dragging";
 const EDGE_BACK_PROGRESS_VAR = "--lg-edge-back-progress";
-const EDGE_BACK_START_MAX_X = 28;
-const EDGE_BACK_TRAVEL_PX = 120;
-const EDGE_BACK_COMMIT_RATIO = 0.45;
 const SURFACE_ATTR = "data-drawer-surface";
 const SWIPE_HOOK_ATTR = "data-drawer-swipe";
-
-/**
- * 判断当前路由是否属于移动端二级详情页：
- * 在这些页面上，左边缘（<= 28px）右滑应执行「返回上一页」而非拉出主导航抽屉。
- */
-export function isSecondaryDetailRoute(pathname: string): boolean {
-  return (
-    /\/documents\/[^/]+/.test(pathname) ||
-    /\/graphs\/[^/]+/.test(pathname) ||
-    /\/practice\/session\/[^/]+/.test(pathname)
-  );
-}
-
-/** 二级详情页缺少浏览器历史时，左滑返回应回到的父列表路由。 */
-export function resolveDetailParentRoute(
-  workspaceId: string,
-  pathname: string,
-): string {
-  const base = workspaceId ? `/w/${workspaceId}` : "";
-  if (/\/documents\/[^/]+/.test(pathname)) return `${base}/sources`;
-  if (/\/graphs\/[^/]+/.test(pathname)) return `${base}/graphs`;
-  if (/\/practice\/session\/[^/]+/.test(pathname)) return `${base}/practice`;
-  return `${base}/home`;
-}
-
-function setEdgeBackProgress(progress: number): void {
-  const value = String(clamp01(progress));
-  document.documentElement.style.setProperty(EDGE_BACK_PROGRESS_VAR, value);
-}
-
-function beginEdgeBackDrag(): void {
-  document.documentElement.setAttribute(EDGE_BACK_DRAGGING_ATTR, "true");
-}
-
-function endEdgeBackDrag(): void {
-  document.documentElement.removeAttribute(EDGE_BACK_DRAGGING_ATTR);
-  setEdgeBackProgress(0);
-}
-/**
- * 展开中的抽屉（`left` / `right`，可同时存在）写在 `<html>` 上：
- * Radix 的弹层一律 portal 到 `<body>`，层级写死在组件里（z-50），而抽屉是
- * z-index 73/74 —— 抽屉里的二级菜单必须靠这个标记才能被 CSS 抬到抽屉之上，
- * 否则「点了没反应」（菜单其实已经打开，只是被抽屉盖住）。
- */
 const OPEN_LAYERS_ATTR = "data-drawer-open";
 
 function clamp01(value: number): number {
@@ -141,19 +239,16 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-/** 写入抽屉进度（0 = 完全收起，1 = 完全展开）。 */
 export function setDrawerProgress(side: DrawerSide, progress: number): void {
   const value = String(clamp01(progress));
   const targets = progressTargets(side);
   if (!targets.length) {
-    // 抽屉还没挂载（例如别的路由）：退回根节点，保证读得到同一个值。
     document.documentElement.style.setProperty(PROGRESS_VAR[side], value);
     return;
   }
   for (const node of targets) node.style.setProperty(PROGRESS_VAR[side], value);
 }
 
-/** 读取当前抽屉进度（跟手过程中即为手指位置）。 */
 export function readDrawerProgress(side: DrawerSide): number {
   const [node] = progressTargets(side);
   const raw = (
@@ -165,17 +260,12 @@ export function readDrawerProgress(side: DrawerSide): number {
   return Number.isFinite(value) ? clamp01(value) : 0;
 }
 
-/** 抽屉打开时锁住页面滚动（遮罩已挡住交互，避免背景跟着滚）。 */
 export function setDrawerScrollLock(locked: boolean): void {
   document.documentElement.classList.toggle(SCROLL_LOCK_CLASS, locked);
 }
 
 const openLayerSides = new Set<DrawerSide>();
 
-/**
- * 登记/注销展开中的抽屉（见 OPEN_LAYERS_ATTR）。标记只用于 CSS 层级，
- * 与滚动锁相互独立：两侧抽屉可以同时展开。
- */
 export function setDrawerLayerOpen(side: DrawerSide, open: boolean): void {
   if (open) openLayerSides.add(side);
   else openLayerSides.delete(side);
@@ -186,11 +276,6 @@ export function setDrawerLayerOpen(side: DrawerSide, open: boolean): void {
   }
   root.removeAttribute(OPEN_LAYERS_ATTR);
 }
-
-/* -------------------------------------------------------------------------- *
- * 拖拽阶段：React 只需要知道「哪一侧正被手指拖着」——用于按需挂载抽屉内容、
- * 在收起动画播完前保持内容挂载。逐帧进度不进 React，只走 CSS 变量。
- * -------------------------------------------------------------------------- */
 
 let draggingSide: DrawerSide | null = null;
 const dragListeners = new Set<() => void>();
@@ -210,7 +295,6 @@ function readDraggingDrawer(): DrawerSide | null {
   return draggingSide;
 }
 
-/** 该侧抽屉是否正被手指拖拽。 */
 export function useDraggingDrawer(side: DrawerSide): boolean {
   return (
     useSyncExternalStore(
@@ -236,7 +320,35 @@ function endDrawerDrag(): void {
 }
 
 /* -------------------------------------------------------------------------- *
- * 不判定条件
+ * 速度采样工具（近 80ms 滑动窗口）
+ * -------------------------------------------------------------------------- */
+
+type VelocitySample = { pos: number; time: number };
+
+function recordVelocitySample(
+  samples: VelocitySample[],
+  pos: number,
+  now: number,
+): void {
+  samples.push({ pos, time: now });
+  const cutoff = now - VELOCITY_WINDOW_MS;
+  while (samples.length > 2 && samples[0]!.time < cutoff) {
+    samples.shift();
+  }
+}
+
+/** 计算窗口内平均速度（px/ms）。 */
+export function computeVelocityPxPerMs(samples: VelocitySample[]): number {
+  if (samples.length < 2) return 0;
+  const first = samples[0]!;
+  const last = samples[samples.length - 1]!;
+  const dt = last.time - first.time;
+  if (dt <= 0) return 0;
+  return (last.pos - first.pos) / dt;
+}
+
+/* -------------------------------------------------------------------------- *
+ * 不判定条件（用于平板抽屉手势）
  * -------------------------------------------------------------------------- */
 
 const INTERACTIVE_TAGS = new Set([
@@ -255,16 +367,10 @@ const INTERACTIVE_ROLES = new Set([
   "searchbox",
 ]);
 
-/**
- * 永远不识别抽屉手势的区域：表格（含 streamdown 的表格外框）内部左右滑动
- * 另有含义，即使当前没有实际横向溢出也不唤起侧栏。
- */
 const BLOCKING_SELECTOR =
-  'table,[role="table"],[role="grid"],[data-streamdown="table-wrapper"]';
+  'table,[role="table"],[role="grid"],[data-streamdown="table-wrapper"],[data-mobile-swipe-row="true"]';
 
 const HORIZONTAL_SCROLL_VALUES = new Set(["auto", "scroll", "overlay"]);
-
-/** 横向溢出的阈值：小于 8px 认为是布局取整噪声。 */
 const HORIZONTAL_OVERFLOW_SLOP = 8;
 
 function blocksDrawerSwipe(element: Element): boolean {
@@ -277,13 +383,10 @@ function blocksDrawerSwipe(element: Element): boolean {
   const style = window.getComputedStyle(element);
   const touchAction = style.touchAction ?? "";
   if (touchAction === "none" || touchAction.includes("pan-x")) return true;
-  // 先看 overflow-x 再看是否真的溢出：读 scrollWidth/clientWidth 会强制布局，
-  // 放在后面可以让绝大多数（overflow-x: visible）祖先完全不触发重排。
   if (!HORIZONTAL_SCROLL_VALUES.has(style.overflowX)) return false;
   return element.scrollWidth - element.clientWidth > HORIZONTAL_OVERFLOW_SLOP;
 }
 
-/** 起手点是否落在「不该唤起侧栏」的区域里。 */
 export function shouldIgnoreDrawerSwipe(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   let node: Element | null = target;
@@ -298,7 +401,86 @@ export function shouldIgnoreDrawerSwipe(target: EventTarget | null): boolean {
 }
 
 /* -------------------------------------------------------------------------- *
- * 全屏手势
+ * 真·整页跟手左缘右滑返回辅助函数
+ * -------------------------------------------------------------------------- */
+
+function getEdgeBackScrim(): HTMLElement | null {
+  return document.querySelector<HTMLElement>(".mobile-edge-back-scrim");
+}
+
+function getEdgeBackTarget(selector = ".workspace-main"): HTMLElement | null {
+  return document.querySelector<HTMLElement>(selector);
+}
+
+function setEdgeBackVisual(
+  target: HTMLElement | null,
+  dx: number,
+  width: number,
+): void {
+  const clampedDx = Math.max(0, Math.min(width, dx));
+  const progress = clamp01(clampedDx / Math.max(1, width));
+  if (target) {
+    target.style.transition = "none";
+    target.style.willChange = "transform";
+    target.style.transform = `translate3d(${Math.round(clampedDx)}px, 0, 0)`;
+  }
+  const scrim = getEdgeBackScrim();
+  if (scrim) {
+    scrim.style.transition = "none";
+    scrim.style.setProperty(EDGE_BACK_PROGRESS_VAR, String(progress));
+  }
+}
+
+function clearEdgeBackVisual(target: HTMLElement | null): void {
+  document.documentElement.removeAttribute(EDGE_BACK_DRAGGING_ATTR);
+  if (target) {
+    target.style.removeProperty("transform");
+    target.style.removeProperty("transition");
+    target.style.removeProperty("will-change");
+  }
+  const scrim = getEdgeBackScrim();
+  if (scrim) {
+    scrim.style.removeProperty("transition");
+    scrim.style.setProperty(EDGE_BACK_PROGRESS_VAR, "0");
+  }
+}
+
+function waitForTransformTransitionEnd(
+  element: HTMLElement | null,
+  fallbackMs: number,
+  onDone: () => void,
+): () => void {
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (element) {
+      element.removeEventListener("transitionend", onTransitionEnd);
+    }
+    window.clearTimeout(timer);
+    onDone();
+  };
+  const onTransitionEnd = (event: TransitionEvent) => {
+    if (event.target === element && event.propertyName === "transform") {
+      finish();
+    }
+  };
+  if (element) {
+    element.addEventListener("transitionend", onTransitionEnd);
+  }
+  const timer = window.setTimeout(finish, fallbackMs);
+  return () => {
+    if (finished) return;
+    finished = true;
+    if (element) {
+      element.removeEventListener("transitionend", onTransitionEnd);
+    }
+    window.clearTimeout(timer);
+  };
+}
+
+/* -------------------------------------------------------------------------- *
+ * 统一手势仲裁 Hook：useMobileDrawerDrag
  * -------------------------------------------------------------------------- */
 
 type DrawerDragResolution = { side: DrawerSide; base: number };
@@ -307,39 +489,36 @@ type GestureTrack = {
   identifier: number;
   startX: number;
   startY: number;
-  /** 起手元素：方向锁定后才用它判排除（touchstart 阶段一律不做样式查询）。 */
   target: Element;
   axis: "pending" | "horizontal" | "edge-back" | "dead";
   side: DrawerSide;
   base: number;
   width: number;
   progress: number;
+  lastDx: number;
+  samples: VelocitySample[];
+  pageTarget: HTMLElement | null;
 };
 
 export type MobileDrawerDragOptions = {
-  /** 左侧导航抽屉是否可用（当前恒为 true，保留给后续按页面收敛）。 */
+  /** 左侧导航抽屉是否可用（手机端 < 768px 自动禁用）。 */
   leftAvailable: boolean;
-  /** 右侧图谱抽屉是否可用（只有存在 context rail 的页面才可拖出）。 */
+  /** 右侧图谱抽屉是否可用（手机端 < 768px 自动禁用，改用 Bottom Sheet）。 */
   rightAvailable: boolean;
-  /** 松手吸附结果：open=true 展开，false 收起。 */
+  /** 平板端松手吸附结果：open=true 展开，false 收起。 */
   onCommit: (side: DrawerSide, open: boolean) => void;
-  /** 二级详情页启用左边缘（<= 28px）右滑返回上一页，替代拉出左侧导航抽屉。 */
+  /** 所有二级详情页启用左边缘（<= 28px）整页跟手右滑返回。 */
   edgeBackEnabled?: boolean;
-  /** 左边缘右滑达到阈值时触发返回上一页。 */
+  /** 左边缘右滑达到阈值并完成滑出动画后触发返回。 */
   onEdgeBack?: () => void;
+  /** 可选自定义整页跟随容器选择器，默认为 `.workspace-main`。 */
+  edgeBackTargetSelector?: string;
 };
-
-/* -------------------------------------------------------------------------- *
- * 松手提交：React 的开合状态变化会重渲染整棵工作区（含当前页面），首页图表 /
- * 会话列表这一下要 100~150ms。吸附补间跑在合成器上，把这笔开销推到补间开始
- * 之后（下一个宏任务）就看不见了；同步做则会顶住松手那一帧 —— 表现就是
- * 「手指抬起来后抽屉先僵住，再补间」。
- * -------------------------------------------------------------------------- */
 
 type PendingCommit = {
   side: DrawerSide;
   open: boolean;
-  timer: number;
+  cancel: () => void;
   commit: (side: DrawerSide, open: boolean) => void;
 };
 
@@ -348,11 +527,10 @@ let pendingCommit: PendingCommit | null = null;
 function takePendingCommit(): PendingCommit | null {
   const pending = pendingCommit;
   pendingCommit = null;
-  if (pending) window.clearTimeout(pending.timer);
+  if (pending) pending.cancel();
   return pending;
 }
 
-/** 立刻执行尚未落地的提交（新手势起手时保证状态顺序）。 */
 function flushPendingCommit(): void {
   const pending = takePendingCommit();
   if (pending) pending.commit(pending.side, pending.open);
@@ -362,26 +540,24 @@ function cancelPendingCommit(): void {
   void takePendingCommit();
 }
 
-/** 把提交排到下一个宏任务，并保证同一时刻只有一个待执行提交。 */
-function scheduleCommit(
+function scheduleDrawerCommit(
   side: DrawerSide,
   open: boolean,
   commit: (side: DrawerSide, open: boolean) => void,
 ): void {
   flushPendingCommit();
-  const timer = window.setTimeout(() => {
-    const pending = takePendingCommit();
-    if (pending) pending.commit(pending.side, pending.open);
-  }, 0);
-  pendingCommit = { side, open, timer, commit };
+  const drawerEl = document.querySelector<HTMLElement>(DRAWER_SELECTOR[side]);
+  const cancel = waitForTransformTransitionEnd(
+    drawerEl,
+    DRAWER_COMMIT_FALLBACK_MS,
+    () => {
+      const pending = takePendingCommit();
+      if (pending) pending.commit(pending.side, pending.open);
+    },
+  );
+  pendingCommit = { side, open, cancel, commit };
 }
 
-/**
- * 在 window 上装一次抽屉拖拽手势。
- *
- * 手势期间只在同一帧里改 CSS 变量；锁定横向后对可取消的 touchmove 调
- * preventDefault，避免页面跟着一起纵向滚。
- */
 export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
   const latest = useRef(options);
   useEffect(() => {
@@ -390,6 +566,7 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
 
   useEffect(() => {
     let track: GestureTrack | null = null;
+    let cancelEdgeBackSettle: (() => void) | null = null;
 
     const findTouch = (list: TouchList, identifier: number) => {
       for (let index = 0; index < list.length; index += 1) {
@@ -405,35 +582,58 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       return width > 40 ? width : fallbackDrawerWidth(side);
     };
 
-    const resolveDrag = (
+    const measurePageWidth = (target: HTMLElement | null) => {
+      const rectWidth = target ? target.getBoundingClientRect().width : 0;
+      if (rectWidth > 120) return rectWidth;
+      return Math.max(240, window.innerWidth || 375);
+    };
+
+    const resolveTabletDrawerDrag = (
       surface: DrawerSurface,
       dx: number,
+      startX: number,
     ): DrawerDragResolution | null => {
+      // 范式 A：手机端 (< 768px) 彻底禁用全屏左/右抽屉拖拽。
+      if (isPhoneViewport()) return null;
       const { leftAvailable, rightAvailable } = latest.current;
-      // 面板 / 遮罩上的拖拽只用于把已拉出的抽屉推回去（base = 1）。
       if (surface === "nav") return leftAvailable ? { side: "left", base: 1 } : null;
       if (surface === "graph") {
         return rightAvailable ? { side: "right", base: 1 } : null;
       }
-      // 画布上按方向决定唤起哪一侧，且只负责「拉出」。
-      if (dx > 0) return leftAvailable ? { side: "left", base: 0 } : null;
-      return rightAvailable ? { side: "right", base: 0 } : null;
+      // 平板端收紧为左缘起手（<= 28px）才可拉出左侧导航；右侧抽屉同理收紧为右缘起手。
+      if (dx > 0) {
+        return leftAvailable && startX <= EDGE_BACK_START_MAX_X
+          ? { side: "left", base: 0 }
+          : null;
+      }
+      const viewportW = window.innerWidth || 0;
+      const fromRightEdge = viewportW > 0 && viewportW - startX <= EDGE_BACK_START_MAX_X;
+      return rightAvailable && fromRightEdge ? { side: "right", base: 0 } : null;
+    };
+
+    const isBlockedByOverlayOrSelection = (): boolean => {
+      if (document.body.hasAttribute("data-scroll-locked")) return true;
+      if (document.documentElement.hasAttribute("data-mobile-sheet-open")) return true;
+      if (document.documentElement.hasAttribute("data-mobile-action-sheet-open")) return true;
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed) return true;
+      return false;
     };
 
     const onTouchStart = (event: TouchEvent) => {
-      // 双指（缩放）不参与抽屉手势。
       if (event.touches.length !== 1) return;
+      if (cancelEdgeBackSettle) {
+        return;
+      }
       if (track) {
-        // 同一手势里的额外手指：沿用原手势；否则是上一次没收到的结束事件，重置。
         if (findTouch(event.touches, track.identifier)) return;
         track = null;
       }
       const target = event.target;
       const touch = event.touches[0];
       if (!touch || !(target instanceof Element)) return;
-      // 起手只登记坐标，不做任何样式/排除查询：touchstart 阶段越干净，手指动起来
-      // 的第一帧就越顺。排除判定放到方向锁定那一刻（见 onTouchMove）。
       flushPendingCommit();
+      const now = performance.now();
       track = {
         identifier: touch.identifier,
         startX: touch.clientX,
@@ -444,17 +644,10 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
         base: 0,
         width: 0,
         progress: 0,
+        lastDx: 0,
+        samples: [{ pos: touch.clientX, time: now }],
+        pageTarget: null,
       };
-    };
-
-    /** 弹层与选区保护（对边缘返回与抽屉拖拽均生效）。 */
-    const isBlockedByOverlayOrSelection = (): boolean => {
-      // 其它 Radix 弹层（设置、活动抽屉、附件诊断…）打开时让位。
-      if (document.body.hasAttribute("data-scroll-locked")) return true;
-      // 正在调整已选中的文本（拖选 / 拖拽选择手柄）时不抢手势。
-      const selection = window.getSelection();
-      if (selection && !selection.isCollapsed) return true;
-      return false;
     };
 
     const onTouchMove = (event: TouchEvent) => {
@@ -463,27 +656,37 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       if (!touch) return;
       const dx = touch.clientX - track.startX;
       const dy = touch.clientY - track.startY;
+      const now = performance.now();
 
       if (track.axis === "pending") {
-        // 纵向先动：让位给页面滚动，本次手势作废。
+        // 纵向先动：让位给原生垂直滚动，立即作废。
         if (
-          Math.abs(dy) >= LOCK_DISTANCE &&
+          Math.abs(dy) >= GESTURE_LOCK_DISTANCE_PX &&
           Math.abs(dy) >= Math.abs(dx)
         ) {
           track.axis = "dead";
           return;
         }
-        if (Math.abs(dx) < LOCK_DISTANCE) return;
-        if (Math.abs(dx) < Math.abs(dy) * LOCK_SLOPE) return;
+        if (Math.abs(dx) <= GESTURE_LOCK_DISTANCE_PX) return;
+        const slope = Math.abs(dx) / Math.max(1, Math.abs(dy));
+        if (slope < GESTURE_LOCK_SLOPE) return;
+
         if (isBlockedByOverlayOrSelection()) {
           track.axis = "dead";
           return;
         }
+
         const surfaceElement = track.target.closest(`[${SURFACE_ATTR}]`);
         const surface = (surfaceElement?.getAttribute(SURFACE_ATTR) ??
           "canvas") as DrawerSurface;
-        // 二级详情页左边缘（<= 28px）右滑返回优先于画布 touch-action: none 与横向滚动容器拦截，
-        // 确保图谱画布和缩放后的 PDF/图片左边缘都能返回上一页。
+
+        // 非模态 MobileBottomSheet（如 PDF AI 伴读）内操作不得误触发整页边缘返回
+        if (track.target.closest(".mobile-bottom-sheet__panel")) {
+          track.axis = "dead";
+          return;
+        }
+
+        // 二级详情页左缘（<= 28px）右滑返回：优先于画布 touch-action: none 与横向滚动拦截
         if (
           surface === "canvas" &&
           dx > 0 &&
@@ -491,40 +694,51 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
           latest.current.edgeBackEnabled &&
           latest.current.onEdgeBack
         ) {
+          const pageTarget = getEdgeBackTarget(latest.current.edgeBackTargetSelector);
           track.axis = "edge-back";
-          track.progress = 0;
-          setEdgeBackProgress(0);
-          beginEdgeBackDrag();
-        } else {
-          if (shouldIgnoreDrawerSwipe(track.target)) {
-            // 判定为不抢手势：直接作废，也不 preventDefault，让原生滚动/拖选照常。
-            track.axis = "dead";
-            return;
-          }
-          const resolved = resolveDrag(surface, dx);
-          if (!resolved) {
-            track.axis = "dead";
-            return;
-          }
-          track.axis = "horizontal";
-          track.side = resolved.side;
-          track.base = resolved.base;
-          track.width = measureWidth(resolved.side);
-          track.progress = resolved.base;
-          setDrawerProgress(track.side, resolved.base);
-          beginDrawerDrag(track.side);
+          track.pageTarget = pageTarget;
+          track.width = measurePageWidth(pageTarget);
+          track.lastDx = dx;
+          track.progress = clamp01(dx / track.width);
+          document.documentElement.setAttribute(EDGE_BACK_DRAGGING_ATTR, "true");
+          setEdgeBackVisual(pageTarget, dx, track.width);
+          recordVelocitySample(track.samples, touch.clientX, now);
+          if (event.cancelable) event.preventDefault();
+          return;
         }
+
+        if (shouldIgnoreDrawerSwipe(track.target)) {
+          track.axis = "dead";
+          return;
+        }
+
+        const resolved = resolveTabletDrawerDrag(surface, dx, track.startX);
+        if (!resolved) {
+          track.axis = "dead";
+          return;
+        }
+        track.axis = "horizontal";
+        track.side = resolved.side;
+        track.base = resolved.base;
+        track.width = measureWidth(resolved.side);
+        track.progress = resolved.base;
+        setDrawerProgress(track.side, resolved.base);
+        beginDrawerDrag(track.side);
       }
+
       if (track.axis === "edge-back") {
-        const progress = clamp01(dx / EDGE_BACK_TRAVEL_PX);
-        track.progress = progress;
-        setEdgeBackProgress(progress);
+        const clampedDx = Math.max(0, dx);
+        track.lastDx = clampedDx;
+        track.progress = clamp01(clampedDx / Math.max(1, track.width));
+        recordVelocitySample(track.samples, touch.clientX, now);
+        setEdgeBackVisual(track.pageTarget, clampedDx, track.width);
         if (event.cancelable) event.preventDefault();
         return;
       }
+
       if (track.axis !== "horizontal") return;
 
-      // 手指滑多少就拉出多少：左抽屉以 +dx 拉开，右抽屉以 -dx 拉开。
+      recordVelocitySample(track.samples, touch.clientX, now);
       const travel = track.side === "left" ? dx : -dx;
       const progress = clamp01(track.base + travel / track.width);
       track.progress = progress;
@@ -534,26 +748,82 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
 
     const onTouchFinish = (event: TouchEvent) => {
       if (!track) return;
-      // 结束的不是起手那根手指：手势继续。
       if (findTouch(event.touches, track.identifier)) return;
       const gesture = track;
       track = null;
+
       if (gesture.axis === "edge-back") {
+        const vx = computeVelocityPxPerMs(gesture.samples);
+        const width = Math.max(1, gesture.width);
+        const dx = gesture.lastDx;
         const shouldGoBack =
-          event.type === "touchend" && gesture.progress >= EDGE_BACK_COMMIT_RATIO;
-        endEdgeBackDrag();
+          event.type === "touchend" &&
+          (dx > width * EDGE_BACK_COMMIT_RATIO ||
+            (dx > EDGE_BACK_FLICK_MIN_DX && vx > GESTURE_FLICK_VELOCITY_PX_MS));
+
+        const target = gesture.pageTarget;
+        const scrim = getEdgeBackScrim();
+
         if (shouldGoBack) {
-          latest.current.onEdgeBack?.();
+          if (target) {
+            target.style.transition = `transform ${EDGE_BACK_EXIT_DURATION_MS}ms ${EDGE_BACK_EASING}`;
+            target.style.transform = `translate3d(${Math.round(width)}px, 0, 0)`;
+          }
+          if (scrim) {
+            scrim.style.transition = `opacity ${EDGE_BACK_EXIT_DURATION_MS}ms ease-out`;
+            scrim.style.setProperty(EDGE_BACK_PROGRESS_VAR, "1");
+          }
+          cancelEdgeBackSettle = waitForTransformTransitionEnd(
+            target,
+            EDGE_BACK_EXIT_FALLBACK_MS,
+            () => {
+              cancelEdgeBackSettle = null;
+              clearEdgeBackVisual(target);
+              markEdgeBackGestureCompleted();
+              haptic(1);
+              latest.current.onEdgeBack?.();
+            },
+          );
+        } else {
+          if (target) {
+            target.style.transition = `transform ${EDGE_BACK_CANCEL_DURATION_MS}ms ${EDGE_BACK_EASING}`;
+            target.style.transform = "translate3d(0px, 0, 0)";
+          }
+          if (scrim) {
+            scrim.style.transition = `opacity ${EDGE_BACK_CANCEL_DURATION_MS}ms ease-out`;
+            scrim.style.setProperty(EDGE_BACK_PROGRESS_VAR, "0");
+          }
+          cancelEdgeBackSettle = waitForTransformTransitionEnd(
+            target,
+            EDGE_BACK_CANCEL_FALLBACK_MS,
+            () => {
+              cancelEdgeBackSettle = null;
+              clearEdgeBackVisual(target);
+            },
+          );
         }
         return;
       }
+
       if (gesture.axis !== "horizontal") return;
-      const open = gesture.progress > COMMIT_RATIO;
-      // 先解除「跟手免过渡」，再落到吸附位置：CSS 会从当前位置补间过去。
+
+      const rawVx = computeVelocityPxPerMs(gesture.samples);
+      // 沿抽屉展开方向的速度（正值 = 展开方向，负值 = 收起方向）
+      const openVx = gesture.side === "left" ? rawVx : -rawVx;
+      let open: boolean;
+      if (gesture.base === 0) {
+        open =
+          gesture.progress > DRAWER_COMMIT_RATIO ||
+          (gesture.progress > 0.12 && openVx > GESTURE_FLICK_VELOCITY_PX_MS);
+      } else {
+        open =
+          gesture.progress > DRAWER_COMMIT_RATIO &&
+          !(gesture.progress < 0.88 && openVx < -GESTURE_FLICK_VELOCITY_PX_MS);
+      }
+
       endDrawerDrag();
       setDrawerProgress(gesture.side, open ? 1 : 0);
-      // 状态提交推到下一个宏任务：补间期间做重渲染，松手那一帧才不卡。
-      scheduleCommit(gesture.side, open, (side, nextOpen) =>
+      scheduleDrawerCommit(gesture.side, open, (side, nextOpen) =>
         latest.current.onCommit(side, nextOpen),
       );
     };
@@ -575,21 +845,286 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       passive: true,
     });
     return () => {
-      window.removeEventListener("touchstart", onTouchStart, {
-        capture: true,
-      });
-      window.removeEventListener("touchmove", onTouchMove, {
-        capture: true,
-      });
-      window.removeEventListener("touchend", onTouchFinish, {
-        capture: true,
-      });
-      window.removeEventListener("touchcancel", onTouchFinish, {
-        capture: true,
-      });
+      window.removeEventListener("touchstart", onTouchStart, { capture: true });
+      window.removeEventListener("touchmove", onTouchMove, { capture: true });
+      window.removeEventListener("touchend", onTouchFinish, { capture: true });
+      window.removeEventListener("touchcancel", onTouchFinish, { capture: true });
+      if (cancelEdgeBackSettle) {
+        cancelEdgeBackSettle();
+        cancelEdgeBackSettle = null;
+      }
+      clearEdgeBackVisual(
+        getEdgeBackTarget(latest.current.edgeBackTargetSelector),
+      );
       endDrawerDrag();
-      endEdgeBackDrag();
       cancelPendingCommit();
     };
   }, []);
+}
+
+/* -------------------------------------------------------------------------- *
+ * 真实体阻尼下拉刷新 Hook（用于四个一级 Tab 列表页）
+ * -------------------------------------------------------------------------- */
+
+export type MobilePullToRefreshPhase = "idle" | "pulling" | "ready" | "refreshing";
+
+export interface MobilePullToRefreshOptions {
+  /** 可滚动容器（用于判断 scrollTop === 0 与绑定触摸事件）。 */
+  containerRef: RefObject<HTMLElement | null>;
+  /** 实际跟随下移的内容容器（若省略则平移 containerRef 自身的首个可平移子节点或自身）。 */
+  contentRef?: RefObject<HTMLElement | null>;
+  /** 是否启用下拉刷新。 */
+  enabled: boolean;
+  /** 触发刷新回调，可返回 Promise。 */
+  onRefresh: () => Promise<unknown> | void;
+  /** 触发刷新的阻尼后距离阈值（px），默认 60。 */
+  thresholdPx?: number;
+  /** 最大下拉阻尼位移（px），默认 104。 */
+  maxPullPx?: number;
+  /** 强制启用（跳过 viewport 媒体查询检查，便于测试）。 */
+  forceEligible?: boolean;
+}
+
+export interface MobilePullToRefreshState {
+  phase: MobilePullToRefreshPhase;
+  pullDistance: number;
+}
+
+const PULL_HOLD_PX = 48;
+const PULL_MIN_REFRESH_MS = 320;
+
+/** 阻尼物理曲线：平滑递增并渐近趋近 maxPullPx。 */
+export function applyPullDamping(rawDy: number, maxPullPx = 104): number {
+  if (rawDy <= 0) return 0;
+  return Math.round(maxPullPx * (1 - Math.exp(-rawDy / (maxPullPx * 1.65))));
+}
+
+function hasBlockingPullAncestor(
+  target: EventTarget | null,
+  container: HTMLElement,
+): boolean {
+  if (document.body.hasAttribute("data-scroll-locked")) return true;
+  if (document.documentElement.hasAttribute("data-mobile-sheet-open")) return true;
+  if (document.documentElement.hasAttribute("data-mobile-action-sheet-open")) return true;
+  if (!(target instanceof Element)) return false;
+  if (
+    target.closest(
+      '.react-flow, .stream-ui__graph, textarea, input, select, [contenteditable="true"], [contenteditable=""], [data-pull-refresh="ignore"]',
+    )
+  ) {
+    return true;
+  }
+  let node: Element | null = target;
+  while (node && node !== container && node !== document.documentElement) {
+    if (node.scrollTop > 0 && node.scrollHeight > node.clientHeight + 1) {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+export function useMobilePullToRefresh(
+  options: MobilePullToRefreshOptions,
+): MobilePullToRefreshState {
+  const {
+    containerRef,
+    contentRef,
+    enabled,
+    onRefresh,
+    thresholdPx = 60,
+    maxPullPx = 104,
+    forceEligible = false,
+  } = options;
+
+  const [state, setState] = useState<MobilePullToRefreshState>({
+    phase: "idle",
+    pullDistance: 0,
+  });
+  const onRefreshRef = useRef(onRefresh);
+  useEffect(() => {
+    onRefreshRef.current = onRefresh;
+  });
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !enabled) {
+      setState({ phase: "idle", pullDistance: 0 });
+      return;
+    }
+
+    let startY: number | null = null;
+    let startX = 0;
+    let activePull = 0;
+    let lockedPull = false;
+    let refreshing = false;
+    let currentPhase: MobilePullToRefreshPhase = "idle";
+    let finishTimer: number | null = null;
+    let cleanupTimer: number | null = null;
+
+    const getMovingEl = () => contentRef?.current ?? container;
+
+    const isEligible = () => {
+      if (forceEligible) return true;
+      if (typeof window.matchMedia !== "function") return false;
+      if (window.matchMedia(PHONE_MEDIA_QUERY).matches) return true;
+      return (
+        window.matchMedia("(max-width: 1023px)").matches &&
+        document.documentElement.classList.contains("is-pwa-standalone")
+      );
+    };
+
+    const setTransform = (y: number, animate: boolean) => {
+      const target = getMovingEl();
+      if (!target) return;
+      if (cleanupTimer !== null) {
+        window.clearTimeout(cleanupTimer);
+        cleanupTimer = null;
+      }
+      if (animate) {
+        target.style.transition = `transform 240ms ${EDGE_BACK_EASING}`;
+      } else {
+        target.style.transition = "none";
+      }
+      if (y > 0) {
+        target.style.willChange = "transform";
+        target.style.transform = `translate3d(0, ${y}px, 0)`;
+      } else if (animate) {
+        target.style.transform = "translate3d(0, 0, 0)";
+        cleanupTimer = window.setTimeout(() => {
+          cleanupTimer = null;
+          target.style.removeProperty("transform");
+          target.style.removeProperty("transition");
+          target.style.removeProperty("will-change");
+        }, 260);
+      } else {
+        target.style.removeProperty("transform");
+        target.style.removeProperty("transition");
+        target.style.removeProperty("will-change");
+      }
+    };
+
+    const updatePhase = (phase: MobilePullToRefreshPhase, distance: number) => {
+      if (currentPhase !== phase && phase === "ready") {
+        haptic(1);
+      }
+      currentPhase = phase;
+      setState({ phase, pullDistance: distance });
+    };
+
+    const reset = (animate: boolean) => {
+      activePull = 0;
+      lockedPull = false;
+      setTransform(0, animate);
+      updatePhase("idle", 0);
+    };
+
+    const onTouchStart = (event: TouchEvent) => {
+      if (refreshing) {
+        startY = null;
+        return;
+      }
+      if (
+        event.touches.length !== 1 ||
+        container.scrollTop > 0 ||
+        window.scrollY > 0 ||
+        !isEligible() ||
+        hasBlockingPullAncestor(event.target, container)
+      ) {
+        startY = null;
+        return;
+      }
+      const touch = event.touches[0];
+      if (!touch) return;
+      startY = touch.clientY;
+      startX = touch.clientX;
+      activePull = 0;
+      lockedPull = false;
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (refreshing || startY === null || event.touches.length !== 1) return;
+      if (container.scrollTop > 0 || window.scrollY > 0) {
+        startY = null;
+        if (activePull > 0) reset(true);
+        return;
+      }
+      const touch = event.touches[0];
+      if (!touch) return;
+      const rawDy = touch.clientY - startY;
+      const rawDx = Math.abs(touch.clientX - startX);
+      if (!lockedPull) {
+        if (rawDy <= 6) return;
+        if (rawDx > rawDy) {
+          startY = null;
+          return;
+        }
+        lockedPull = true;
+      }
+      if (rawDy <= 0) {
+        if (activePull > 0) reset(false);
+        return;
+      }
+      activePull = applyPullDamping(rawDy, maxPullPx);
+      setTransform(activePull, false);
+      updatePhase(activePull >= thresholdPx ? "ready" : "pulling", activePull);
+    };
+
+    const onTouchEnd = () => {
+      if (refreshing || startY === null) return;
+      startY = null;
+      const shouldRefresh = lockedPull && activePull >= thresholdPx;
+      lockedPull = false;
+      activePull = 0;
+
+      if (!shouldRefresh) {
+        reset(true);
+        return;
+      }
+
+      refreshing = true;
+      setTransform(PULL_HOLD_PX, true);
+      updatePhase("refreshing", PULL_HOLD_PX);
+      const startedAt = Date.now();
+      let refreshPromise: Promise<unknown>;
+      try {
+        refreshPromise = Promise.resolve(onRefreshRef.current());
+      } catch {
+        refreshPromise = Promise.resolve();
+      }
+      void refreshPromise
+        .catch(() => undefined)
+        .finally(() => {
+          const remaining = Math.max(0, PULL_MIN_REFRESH_MS - (Date.now() - startedAt));
+          finishTimer = window.setTimeout(() => {
+            finishTimer = null;
+            refreshing = false;
+            reset(true);
+          }, remaining);
+        });
+    };
+
+    container.addEventListener("touchstart", onTouchStart, { passive: true });
+    container.addEventListener("touchmove", onTouchMove, { passive: true });
+    container.addEventListener("touchend", onTouchEnd, { passive: true });
+    container.addEventListener("touchcancel", onTouchEnd, { passive: true });
+
+    return () => {
+      if (finishTimer !== null) window.clearTimeout(finishTimer);
+      if (cleanupTimer !== null) window.clearTimeout(cleanupTimer);
+      refreshing = false;
+      container.removeEventListener("touchstart", onTouchStart);
+      container.removeEventListener("touchmove", onTouchMove);
+      container.removeEventListener("touchend", onTouchEnd);
+      container.removeEventListener("touchcancel", onTouchEnd);
+      const target = getMovingEl();
+      if (target) {
+        target.style.removeProperty("transform");
+        target.style.removeProperty("transition");
+        target.style.removeProperty("will-change");
+      }
+    };
+  }, [containerRef, contentRef, enabled, forceEligible, maxPullPx, thresholdPx]);
+
+  return state;
 }

@@ -197,4 +197,10 @@
   margin-inline: 0;
 }
 .message-outline[hidden] { display: none; }
+@media (max-width: 767px) {
+  .conversation-reply-outline .message-outline,
+  .message-outline-track {
+    display: none !important;
+  }
+}
 @media print { .message-outline-track, .conversation-reply-outline { display: none; } }

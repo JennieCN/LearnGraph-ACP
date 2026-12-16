@@ -7,6 +7,11 @@
   gap: clamp(0.75rem, 3cqi, 1.75rem);
   overflow-x: auto;
   border-bottom: 1px solid var(--border);
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.practice-tabs::-webkit-scrollbar {
+  display: none;
 }
 .practice-tabs a {
   flex: none;

@@ -79,11 +79,13 @@ import {
 import defaultGraphCover from "@/assets/graph-cover-default.webp";
 import { findCurrentLearningNode, rememberLastLearnedNode } from "@/lib/current-learning-node";
 import { cn } from "@/lib/utils";
+import { useIsPhoneViewport } from "@/lib/mobile-shell";
 import { workspaceQueryKey } from "@/lib/query-keys";
 import { isOfflineOrNetworkError, offlineOutbox } from "@/lib/offline-outbox";
 import { saveBlobViaNative } from "@/lib/native-download";
 import { ClearableSearchInput } from "@/components/shared/clearable-search-input";
 import { DeleteImpactDialog } from "@/components/shared/delete-impact-dialog";
+import { MobileBottomSheet } from "@/components/shared/mobile-bottom-sheet";
 import { Pagination } from "@/components/shared/pagination";
 import { useActionConfirmation } from "@/components/shared/use-action-confirmation";
 import { useEscapeKey, useListSelection } from "@/lib/list-selection";
@@ -188,7 +190,15 @@ import type {
   MultiNodeStudyResponse,
 } from "@/types/graphs";
 import type { DeleteImpact } from "@/types/workflow";
+import {
+  MobileGraphNodeSheet,
+  MobileGraphOutline,
+  MobileGraphViewToggle,
+  type MobileGraphViewMode,
+} from "./mobile-graph-outline";
 import "./graph-bookshelf.css";
+
+const MOBILE_GRAPH_VIEW_STORAGE_KEY = "learngraph:mobile-graph-view-mode";
 
 function downloadJsonFile(name: string, value: unknown) {
   const blob = new Blob([JSON.stringify(value, null, 2)], {
@@ -594,9 +604,11 @@ export function GraphBookshelf({
   onStartLearning: (book: ShelfBook) => void;
 }) {
   useUiLocale();
+  const isPhoneViewport = useIsPhoneViewport();
   const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
-  const view: "shelf" | "list" = searchParams.get("view") === "list" ? "list" : "shelf";
+  const view: "shelf" | "list" =
+    isPhoneViewport ? "shelf" : searchParams.get("view") === "list" ? "list" : "shelf";
   const search = searchParams.get("q") ?? "";
   const status = searchParams.get("status") || "all";
   const sort = searchParams.get("sort") === "recent" ? "recent" : "default";
@@ -735,14 +747,19 @@ export function GraphBookshelf({
       <GraphCoverEditor book={coverBook} onClose={() => setCoverBook(undefined)} />
       <header className="graph-library__header">
         <div className="flex flex-wrap items-center gap-3">
-          <h1>{translateUi("图谱书架", "Graph library")}</h1>
+          <h1 className={isPhoneViewport ? "sr-only" : undefined}>
+            {translateUi("图谱书架", "Graph library")}
+          </h1>
           <nav aria-label="学习视图切换" className="inline-flex items-center gap-1 rounded-lg bg-muted/60 p-0.5 text-xs">
             <span aria-current="page" className="rounded-md bg-background px-2.5 py-1 font-medium text-foreground shadow-xs">{translateUi("知识图谱", "Knowledge graph")}</span>
             <Link className="rounded-md px-2.5 py-1 text-muted-foreground transition-colors hover:text-foreground" to={`/w/${workspaceId}/learning-plan`}>{translateUi("学习计划", "Learning plan")}</Link>
             <Link className="rounded-md px-2.5 py-1 text-muted-foreground transition-colors hover:text-foreground" to={`/w/${workspaceId}/capabilities`}>{translateUi("能力成长", "Learning growth")}</Link>
           </nav>
         </div>
-        <Button onClick={onStartGoal} size="sm"><BookPlus className="size-4" />新建学习意向</Button>
+        <Button onClick={onStartGoal} size="sm">
+          <BookPlus className="size-4" />
+          {isPhoneViewport ? translateUi("新建", "New") : "新建学习意向"}
+        </Button>
       </header>
       <div className="graph-library__toolbar">
         <ClearableSearchInput
@@ -771,11 +788,13 @@ export function GraphBookshelf({
             <SelectItem value="recent">最近学习</SelectItem>
           </SelectContent>
         </Select>
-        <div className="graph-library__view-switch" role="group" aria-label="图谱书架视图">
-          <Button aria-label="卡片视图" aria-pressed={view === "shelf"} onClick={() => setView("shelf")} size="icon-sm" title="卡片视图" variant={view === "shelf" ? "secondary" : "ghost"}><LayoutGrid /></Button>
-          <Button aria-label="列表视图" aria-pressed={view === "list"} onClick={() => setView("list")} size="icon-sm" title="列表视图" variant={view === "list" ? "secondary" : "ghost"}><List /></Button>
-        </div>
-        {books.length ? (
+        {!isPhoneViewport ? (
+          <div className="graph-library__view-switch" role="group" aria-label="图谱书架视图">
+            <Button aria-label="卡片视图" aria-pressed={view === "shelf"} onClick={() => setView("shelf")} size="icon-sm" title="卡片视图" variant={view === "shelf" ? "secondary" : "ghost"}><LayoutGrid /></Button>
+            <Button aria-label="列表视图" aria-pressed={view === "list"} onClick={() => setView("list")} size="icon-sm" title="列表视图" variant={view === "list" ? "secondary" : "ghost"}><List /></Button>
+          </div>
+        ) : null}
+        {!isPhoneViewport && books.length ? (
           <Button
             aria-pressed={selection.multiSelect}
             disabled={batchBusy}
@@ -977,21 +996,6 @@ function useDockedInspector() {
   return docked;
 }
 
-function useMobileGraphViewport() {
-  const [isMobile, setIsMobile] = useState(
-    () =>
-      typeof window !== "undefined" &&
-      window.matchMedia("(max-width: 767px)").matches,
-  );
-  useEffect(() => {
-    const query = window.matchMedia("(max-width: 767px)");
-    const handle = () => setIsMobile(query.matches);
-    query.addEventListener("change", handle);
-    return () => query.removeEventListener("change", handle);
-  }, []);
-  return isMobile;
-}
-
 /** Small type chip shared by search results and relation rows. */
 function NodeTypeChip({ typeId }: { typeId: NodeTypeId }) {
   const profile = NODE_TYPE_PROFILES[typeId];
@@ -1008,8 +1012,24 @@ export function GraphWorkspacePage() {
   useUiLocale();
   const { graphId = "", workspaceId = "" } = useParams();
   const dockedInspector = useDockedInspector();
-  const isMobileGraphViewport = useMobileGraphViewport();
+  const isMobileGraphViewport = useIsPhoneViewport();
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [mobileViewMode, setMobileViewMode] = useState<MobileGraphViewMode>(() => {
+    try {
+      const saved = window.sessionStorage.getItem(MOBILE_GRAPH_VIEW_STORAGE_KEY);
+      return saved === "canvas" ? "canvas" : "outline";
+    } catch {
+      return "outline";
+    }
+  });
+  const handleMobileViewModeChange = useCallback((mode: MobileGraphViewMode) => {
+    setMobileViewMode(mode);
+    try {
+      window.sessionStorage.setItem(MOBILE_GRAPH_VIEW_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage failures in private browsing
+    }
+  }, []);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
@@ -1066,8 +1086,14 @@ export function GraphWorkspacePage() {
   const canvasApiRef = useRef<KnowledgeGraphCanvasApi | undefined>(
     undefined,
   );
+  const pendingCanvasLocateRef = useRef<string | null>(null);
   const handleCanvasApi = useCallback((api: KnowledgeGraphCanvasApi) => {
     canvasApiRef.current = api;
+    if (pendingCanvasLocateRef.current) {
+      const targetId = pendingCanvasLocateRef.current;
+      pendingCanvasLocateRef.current = null;
+      api.focusNode(targetId, { neighbors: true });
+    }
   }, []);
   const [depthLimit, setDepthLimit] = useState(Number.MAX_SAFE_INTEGER);
   const [editingNode, setEditingNode] = useState(false);
@@ -2000,6 +2026,49 @@ export function GraphWorkspacePage() {
     startNodeLearning({ id: node.id, label: node.label });
   }
 
+  function askAiFromNode(node: { id: string; label: string }) {
+    if (!activeGraph) return;
+    rememberLastLearnedNode(activeGraph.id, node.id);
+    openLearningProject({
+      graphId: activeGraph.id,
+      title: activeGraph.title,
+      nodeId: node.id,
+      nodeLabel: node.label,
+      prompt: `请用通俗易懂的方式帮我讲解「${node.label}」的核心要点，并举一个具体例子。`,
+    });
+  }
+
+  function practiceFromNode(node: { id: string; label: string }) {
+    if (!activeGraph) return;
+    if (activeGraph.status !== "published") {
+      toast.warning("请先审核并发布图谱，再开始练习。");
+      return;
+    }
+    rememberLastLearnedNode(activeGraph.id, node.id);
+    navigate(`${base}/practice?tab=free&node=${encodeURIComponent(node.id)}`);
+  }
+
+  function selectOutlineNode(node: GraphNode) {
+    setSelectedNodeId(node.id);
+    setInspectorOpen(true);
+    setInspectorMode("node");
+    const next = new URLSearchParams(searchParams);
+    next.set("node", node.id);
+    next.delete("panel");
+    setSearchParams(next, { replace: true });
+  }
+
+  function locateNodeOnMobileCanvas(nodeId: string) {
+    setSelectedNodeId(nodeId);
+    setDepthLimit((current) => Math.max(current, nodeDepthById.get(nodeId) ?? 0));
+    if (mobileViewMode !== "canvas") {
+      pendingCanvasLocateRef.current = nodeId;
+      handleMobileViewModeChange("canvas");
+      return;
+    }
+    canvasApiRef.current?.focusNode(nodeId, { neighbors: true });
+  }
+
   /** Lessons stay in chat; practice and assessment use the practice center. */
   function startPlanItem(item: PlanItemView) {
     if (!["review", "assessment", "practice"].includes(item.routing.kind) && item.nodeId) {
@@ -2265,7 +2334,12 @@ export function GraphWorkspacePage() {
         }
       />
       <section className="graph-workbench-canvas" aria-label="图谱工作台画布">
-        <header className="graph-workbench-canvas__header">
+        <header
+          className={cn(
+            "graph-workbench-canvas__header",
+            isMobileGraphViewport && "is-mobile-phone",
+          )}
+        >
           <div className="graph-workbench-heading">
             <div className="graph-workbench-heading__title">
               <Select
@@ -2334,8 +2408,19 @@ export function GraphWorkspacePage() {
               )}
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            {activeGraph ? (
+          <div
+            className={cn(
+              "flex items-center gap-2",
+              isMobileGraphViewport && "graph-workbench-mobile-actions",
+            )}
+          >
+            {isMobileGraphViewport && activeGraph && !selectedBook?.isGoalBook ? (
+              <MobileGraphViewToggle
+                onChange={handleMobileViewModeChange}
+                value={mobileViewMode}
+              />
+            ) : null}
+            {!isMobileGraphViewport && activeGraph ? (
               <Button
                 aria-pressed={planPanelOpen}
                 onClick={() =>
@@ -2349,15 +2434,17 @@ export function GraphWorkspacePage() {
                 {planButtonLabel}
               </Button>
             ) : null}
-            <Button
-              onClick={returnToBookshelf}
-              size="sm"
-              title="返回图谱书架"
-              variant="outline"
-            >
-              <BookOpen className="size-4" />
-              书架
-            </Button>
+            {!isMobileGraphViewport ? (
+              <Button
+                onClick={returnToBookshelf}
+                size="sm"
+                title="返回图谱书架"
+                variant="outline"
+              >
+                <BookOpen className="size-4" />
+                书架
+              </Button>
+            ) : null}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button aria-label="更多图谱操作" size="icon-sm" variant="outline">
@@ -2365,6 +2452,16 @@ export function GraphWorkspacePage() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
+                {isMobileGraphViewport && activeGraph ? (
+                  <DropdownMenuItem
+                    onSelect={() =>
+                      planPanelOpen ? closePlanPanel() : openPlanPanel()
+                    }
+                  >
+                    <CalendarDays className="size-4" />
+                    {planButtonLabel}
+                  </DropdownMenuItem>
+                ) : null}
                 {activeGraph && !selectedBook?.isGoalBook ? (
                   <DropdownMenuItem
                     onSelect={() => startBookLearning(books.find((book) => book.graphId === activeGraph.id) ?? {
@@ -2479,6 +2576,20 @@ export function GraphWorkspacePage() {
             )}
           >
             <div className="graph-workbench-canvas__main">
+              {isMobileGraphViewport && mobileViewMode === "outline" && workbenchGraph ? (
+                <MobileGraphOutline
+                  currentLearningId={currentLearningId}
+                  graph={activeGraph}
+                  nodeStatusViews={nodeStatusViews}
+                  onReviewGraph={() => setGraphReviewOpen(true)}
+                  onSelectNode={selectOutlineNode}
+                  onStudyNode={(node) => startNodeLearning(node)}
+                  selectedNodeId={selectedNode?.id}
+                  workbenchEdges={workbenchGraph.edges}
+                  workbenchNodes={workbenchGraph.nodes}
+                />
+              ) : (
+                <>
               <div
                 className={cn(
                   "graph-workbench-controls",
@@ -2736,6 +2847,7 @@ export function GraphWorkspacePage() {
                     layout="tree"
                     matchIds={searchMatchIds}
                     minimumZoom={0.1}
+                    mobileMinimal={isMobileGraphViewport}
                     multiple={multiSelect}
                     nodes={filteredWorkbenchGraph.nodes}
                     maxDepth={effectiveDepthLimit}
@@ -2812,6 +2924,8 @@ export function GraphWorkspacePage() {
                   </div>
                 ) : null}
               </div>
+                </>
+              )}
             </div>
             {dockedInspector &&
             (planPanelOpen || (inspectorOpen && selectedNode)) ? (
@@ -2841,53 +2955,82 @@ export function GraphWorkspacePage() {
         )}
       </section>
       {!dockedInspector ? (
-        <>
-          <Sheet
-            onOpenChange={(open) => {
-              setInspectorOpen(open);
-              if (open) setInspectorMode("node");
-            }}
-            open={!planPanelOpen && inspectorOpen && Boolean(selectedNode)}
-          >
-            <SheetContent
-              className={cn(
-                "graph-node-sheet overflow-y-auto",
-                isMobileGraphViewport
-                  ? "graph-node-sheet--bottom max-h-[70dvh] rounded-t-2xl pb-[max(1rem,env(safe-area-inset-bottom))]"
-                  : "sm:max-w-[360px]",
+        isMobileGraphViewport ? (
+          <>
+            <MobileGraphNodeSheet
+              currentLearning={selectedNode?.id === currentLearningId}
+              focusBusy={focus.isPending}
+              levelLabel={graphLevelLabel(
+                selectedNode ? (nodeDepthById.get(selectedNode.id) ?? 0) : 0,
               )}
-              side={isMobileGraphViewport ? "bottom" : "right"}
+              node={selectedNode}
+              onAskAI={askAiFromNode}
+              onLocateOnCanvas={locateNodeOnMobileCanvas}
+              onOpenChange={(open) => {
+                setInspectorOpen(open);
+                if (open) setInspectorMode("node");
+              }}
+              onPractice={practiceFromNode}
+              onSelectRelationNode={(nodeId) => {
+                setSelectedNodeId(nodeId);
+                setInspectorOpen(true);
+                const next = new URLSearchParams(searchParams);
+                next.set("node", nodeId);
+                setSearchParams(next, { replace: true });
+              }}
+              onStudy={(node) => startNodeLearning(node)}
+              onToggleFocus={focusEditable ? focusSelectedNode : undefined}
+              onToggleMastery={focusEditable ? masterySelectedNode : undefined}
+              open={!planPanelOpen && inspectorOpen && Boolean(selectedNode)}
+              relations={selectedNodeRelations}
+              statusView={selectedStatusView}
+            />
+            <MobileBottomSheet
+              ariaLabel={translateUi("学习计划", "Learning plan")}
+              initialSnapIndex={0}
+              onOpenChange={(open) => {
+                if (!open) closePlanPanel();
+              }}
+              open={planPanelOpen}
+              snapPoints={[0.72, 0.92]}
+              title={translateUi("学习计划", "Learning plan")}
             >
-              {isMobileGraphViewport ? (
-                <div aria-hidden="true" className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-muted-foreground/30" />
-              ) : null}
-              <SheetTitle className="sr-only">节点详情</SheetTitle>
-              <div className={isMobileGraphViewport ? "p-4 pt-2" : "p-5 pt-12"}>{nodeInspector}</div>
-            </SheetContent>
-          </Sheet>
-          <Sheet
-            onOpenChange={(open) => {
-              if (!open) closePlanPanel();
-            }}
-            open={planPanelOpen}
-          >
-            <SheetContent
-              className={cn(
-                "graph-node-sheet overflow-y-auto",
-                isMobileGraphViewport
-                  ? "graph-node-sheet--bottom max-h-[72dvh] rounded-t-2xl pb-[max(1rem,env(safe-area-inset-bottom))]"
-                  : "sm:max-w-[400px]",
-              )}
-              side={isMobileGraphViewport ? "bottom" : "right"}
+              <div className="p-4 pt-2">{planInspector}</div>
+            </MobileBottomSheet>
+          </>
+        ) : (
+          <>
+            <Sheet
+              onOpenChange={(open) => {
+                setInspectorOpen(open);
+                if (open) setInspectorMode("node");
+              }}
+              open={!planPanelOpen && inspectorOpen && Boolean(selectedNode)}
             >
-              {isMobileGraphViewport ? (
-                <div aria-hidden="true" className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-muted-foreground/30" />
-              ) : null}
-              <SheetTitle className="sr-only">{translateUi("学习计划", "Learning plan")}</SheetTitle>
-              <div className={isMobileGraphViewport ? "p-4 pt-2" : "p-5 pt-12"}>{planInspector}</div>
-            </SheetContent>
-          </Sheet>
-        </>
+              <SheetContent
+                className="graph-node-sheet overflow-y-auto sm:max-w-[360px]"
+                side="right"
+              >
+                <SheetTitle className="sr-only">节点详情</SheetTitle>
+                <div className="p-5 pt-12">{nodeInspector}</div>
+              </SheetContent>
+            </Sheet>
+            <Sheet
+              onOpenChange={(open) => {
+                if (!open) closePlanPanel();
+              }}
+              open={planPanelOpen}
+            >
+              <SheetContent
+                className="graph-node-sheet overflow-y-auto sm:max-w-[400px]"
+                side="right"
+              >
+                <SheetTitle className="sr-only">{translateUi("学习计划", "Learning plan")}</SheetTitle>
+                <div className="p-5 pt-12">{planInspector}</div>
+              </SheetContent>
+            </Sheet>
+          </>
+        )
       ) : null}
       {addToPlanNode ? (
         <AddToPlanDialog

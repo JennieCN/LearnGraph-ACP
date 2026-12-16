@@ -1,12 +1,32 @@
 import { useEffect } from "react";
 
-const SCROLLABLE_OVERFLOW_VALUES = new Set(["auto", "scroll", "overlay"]);
 const OVERFLOW_TOLERANCE_PX = 1;
 const HORIZONTAL_LOCK_MIN_PX = 8;
 const HORIZONTAL_LOCK_SLOPE = 1.1;
 
 const EXEMPT_INTERACTIVE_SELECTOR =
-  'input[type="range"], [role="slider"], .react-flow, [data-image-interactive="true"], [data-ios-scroll-guard="ignore"]';
+  'input[type="range"], [role="slider"], .react-flow, [data-image-interactive="true"], [data-ios-scroll-guard="ignore"], [data-ios-lock-touch="false"]';
+
+/**
+ * Fixed non-scrolling chrome surfaces where a vertical touch drag would
+ * otherwise bleed into iOS WebKit's root viewport and expose blank bands.
+ * Main scrolling containers (`.workspace-main`, `[data-conversation-scroll]`,
+ * sheet bodies, etc.) are intentionally NOT matched so native iOS momentum
+ * scrolling and rubber-band overscroll work uninterrupted with zero
+ * per-frame `getComputedStyle` overhead.
+ */
+const LOCKED_CHROME_SELECTOR = [
+  ".workspace-topbar",
+  ".mobile-tab-bar",
+  ".chat-composer-dock",
+  "[data-ios-composer-shell]",
+  ".mobile-bottom-sheet__backdrop",
+  ".mobile-bottom-sheet__handle-area",
+  ".mobile-action-sheet__backdrop",
+  ".mobile-nav-drawer-overlay",
+  ".graph-drawer-backdrop",
+  '[data-ios-lock-touch]:not([data-ios-lock-touch="false"])',
+].join(", ");
 
 const PHONE_MEDIA_QUERY = "(max-width: 767px)";
 const STANDALONE_TABLET_MEDIA_QUERY = "(max-width: 1023px)";
@@ -92,27 +112,18 @@ export function resetRootWindowScroll(): boolean {
   return true;
 }
 
-function isVerticallyScrollableStyle(element: Element, style: CSSStyleDeclaration): boolean {
-  if (SCROLLABLE_OVERFLOW_VALUES.has(style.overflowY)) return true;
-  if (element.tagName === "TEXTAREA") {
-    return style.overflowY !== "hidden" && style.overflowY !== "clip";
-  }
-  return false;
-}
-
 /**
- * Decide whether a single-finger `touchmove` event would chain into iOS WebKit's
- * root viewport and drag the whole page (exposing whitespace below the composer).
+ * Decide whether a single-finger `touchmove` event should be prevented to stop
+ * pass-through scrolling on fixed non-scrolling chrome surfaces.
  *
- * Returns `true` when the event should be `preventDefault()`'d:
- * - Vertical gesture (`deltaY !== 0` and not predominantly horizontal), AND
- * - No scrollable ancestor inside `<body>` can scroll further in the swipe direction.
- *
- * Always returns `false` (allows native behavior) for:
- * - Horizontal swipes (drawer gestures, horizontal tables/code/toolbars),
- * - Custom touch surfaces (React Flow canvas, range sliders, interactive image zoom, `touch-action: none`),
- * - Any overflowing scroll container (message list, non-chat `.workspace-main`, drawers, sheets,
- *   multiline `<textarea>`) that still has scroll room in the swipe direction.
+ * Design principles (L1 Native Physics):
+ * - Zero `window.getComputedStyle()` calls in `touchmove`.
+ * - Never calls `preventDefault()` on scrollable containers at `atTop`/`atBottom`,
+ *   restoring native iOS rubber-band bounce and momentum scrolling.
+ * - Only locks vertical touch drag on fixed non-scrolling chrome (top bar,
+ *   bottom tab bar, composer shell, backdrops, or `[data-ios-lock-touch]`),
+ *   while allowing overflowing multiline `<textarea>` elements inside the
+ *   composer shell to scroll natively.
  */
 export function shouldPreventRootOverscrollTouchMove(
   target: EventTarget | null,
@@ -131,41 +142,22 @@ export function shouldPreventRootOverscrollTouchMove(
     return false;
   }
 
-  let node: Element | null = target;
-  while (node && node !== document.body && node !== document.documentElement) {
-    if (node.matches(EXEMPT_INTERACTIVE_SELECTOR)) return false;
-
-    const style = window.getComputedStyle(node);
-    if (style.touchAction === "none") return false;
-
-    if (
-      isVerticallyScrollableStyle(node, style) &&
-      node.scrollHeight > node.clientHeight + OVERFLOW_TOLERANCE_PX
-    ) {
-      const atTop = node.scrollTop <= OVERFLOW_TOLERANCE_PX;
-      const atBottom =
-        node.scrollTop + node.clientHeight >= node.scrollHeight - OVERFLOW_TOLERANCE_PX;
-
-      // deltaY < 0: finger moves UP -> scrolling content DOWN (toward bottom).
-      // deltaY > 0: finger moves DOWN -> scrolling content UP (toward top).
-      if ((deltaY < 0 && !atBottom) || (deltaY > 0 && !atTop)) {
-        return false;
-      }
-
-      // Container explicitly stops scroll chaining and is already at its boundary:
-      // prevent iOS WebKit from rubber-banding the outer root viewport.
-      if (
-        style.overscrollBehaviorY === "contain" ||
-        style.overscrollBehaviorY === "none"
-      ) {
-        return true;
-      }
-    }
-
-    node = node.parentElement;
+  if (target.closest(EXEMPT_INTERACTIVE_SELECTOR)) {
+    return false;
   }
 
-  return true;
+  // Allow overflowing multiline textareas (e.g. inside the chat composer dock)
+  // to scroll natively, including their own rubber-band boundaries.
+  const textarea = target.closest("textarea");
+  if (
+    textarea instanceof HTMLTextAreaElement &&
+    textarea.scrollHeight > textarea.clientHeight + OVERFLOW_TOLERANCE_PX
+  ) {
+    return false;
+  }
+
+  // Only block pass-through vertical drag on fixed non-scrolling chrome.
+  return Boolean(target.closest(LOCKED_CHROME_SELECTOR));
 }
 
 function isViewportGuardActive(): boolean {

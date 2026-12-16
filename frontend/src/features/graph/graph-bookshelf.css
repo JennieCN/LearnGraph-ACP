@@ -52,6 +52,48 @@
   .graph-library--compact .graph-library__shelves--list .graph-library__book { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .graph-library--compact .graph-library__shelves--list .graph-library__book-actions { border-top: 1px solid var(--border); padding-top: 4px; }
 }
+@media (max-width: 767px) {
+  .graph-library-page {
+    padding-inline: 12px !important;
+    padding-top: 10px !important;
+    padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px)) !important;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+  }
+  .graph-library--compact .graph-library__header {
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 10px;
+  }
+  .graph-library--compact .graph-library__header > div:first-child {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .graph-library--compact .graph-library__header nav {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    white-space: nowrap;
+  }
+  .graph-library--compact .graph-library__header nav::-webkit-scrollbar {
+    display: none;
+  }
+  .graph-library__toolbar {
+    gap: 8px;
+  }
+  .graph-library__search {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+  .graph-library__sort {
+    margin-inline-start: 0;
+  }
+  .graph-library--compact .graph-library__shelves {
+    margin-top: 12px;
+    gap: 12px;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .graph-library--compact .graph-library__book { transition: none; }
 }

@@ -192,4 +192,106 @@ describe("ConversationReplyOutline", () => {
     });
     expect(setPropertySpy).toHaveBeenCalledWith("--outline-toolbar-bottom", "44px");
   });
+
+  it("replaces floating outline with a topbar icon button and MobileBottomSheet on phone viewports (< 768px)", async () => {
+    const originalMatchMedia = window.matchMedia;
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: query.includes("767px"),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+
+    let position = 0;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      switch (this.dataset.testid) {
+        case "scroll": return rect(0, 610);
+        case "toolbar": return rect(0, 44);
+        case "composer": return rect(540, 56);
+        case "甲": return rect(10 - position, 390);
+        case "短回复": return rect(440 - position, 60);
+      }
+      if (this.tagName === "H2") {
+        const chapter = Number(this.textContent?.match(/\d/)?.[0]);
+        return rect(26 + 100 * (chapter - 1) - position, 30);
+      }
+      return rect(0, 610);
+    });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-conversation-scroll") ? 610 : 0;
+    });
+
+    try {
+      render(
+        <main className="workspace-main">
+          <header className="workspace-topbar" data-testid="toolbar">
+            <div className="workspace-topbar__actions" data-testid="topbar-actions" />
+          </header>
+          <div className="chat-canvas-page">
+            <ConversationReplyOutline sessionId="phone-outline" />
+            <div data-conversation-scroll data-testid="scroll">
+              <div className="chat-messages-content">
+                <div data-message-mount-id="甲" data-testid="甲">
+                  <MessageReading managedOutline>
+                    <div className="message-text-block">
+                      <h2>甲第 1 节</h2>
+                      <h2>甲第 2 节</h2>
+                      <h2>甲第 3 节</h2>
+                    </div>
+                  </MessageReading>
+                </div>
+                <div data-message-mount-id="短回复" data-testid="短回复">
+                  <MessageReading managedOutline>
+                    <div className="message-text-block">
+                      <p>短回复</p>
+                    </div>
+                  </MessageReading>
+                </div>
+              </div>
+            </div>
+            <div className="chat-composer-dock" data-testid="composer" />
+          </div>
+        </main>,
+      );
+
+      const scroll = screen.getByTestId("scroll");
+      const scrollTo = vi.fn();
+      Object.defineProperty(scroll, "scrollTop", { get: () => position });
+      Object.defineProperty(scroll, "scrollTo", { value: scrollTo });
+
+      // Floating `目录` button must not be rendered on phone.
+      expect(screen.queryByRole("button", { name: "目录" })).not.toBeInTheDocument();
+
+      // Topbar right actions receives the minimal icon trigger via portal.
+      const topbarActions = screen.getByTestId("topbar-actions");
+      const outlineTrigger = await within(topbarActions).findByRole("button", { name: "回复目录" });
+      expect(outlineTrigger).toBeVisible();
+
+      // Tapping the topbar trigger opens MobileBottomSheet with headings.
+      fireEvent.click(outlineTrigger);
+      const sheet = await screen.findByRole("dialog", { name: "回复目录" });
+      expect(within(sheet).getByRole("button", { name: "甲第 1 节" })).toHaveAttribute("aria-current", "location");
+
+      // Tapping a heading jumps and closes the sheet.
+      fireEvent.click(within(sheet).getByRole("button", { name: "甲第 2 节" }));
+      expect(scrollTo).toHaveBeenCalled();
+      expect(screen.queryByRole("dialog", { name: "回复目录" })).not.toBeInTheDocument();
+
+      // Scrolling to a short reply hides the topbar outline button.
+      position = 420;
+      fireEvent.scroll(scroll);
+      await waitFor(() => {
+        expect(within(topbarActions).queryByRole("button", { name: "回复目录" })).not.toBeInTheDocument();
+      });
+    } finally {
+      vi.stubGlobal("matchMedia", originalMatchMedia);
+    }
+  });
 });

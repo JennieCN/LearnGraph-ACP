@@ -21,6 +21,7 @@ export const CONVERSATION_RESTORE_SCROLL_EVENT = "learngraph:conversation-restor
 export const CONVERSATION_SCROLL_BOTTOM_EVENT = "learngraph:conversation-scroll-bottom";
 
 const VALID_WORKSPACE_ROUTE_SEGMENTS = new Set([
+  "chats",
   "home",
   "learning-sessions",
   "learning-plan",
@@ -287,10 +288,14 @@ export function resolveRootRedirectTarget(options: RootRedirectOptions): string 
     return "/auth/login";
   }
 
-  const fallback = `/w/${options.workspaceId}/chat/new`;
+  const isPhone =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 767px)").matches;
+  const fallback = `/w/${options.workspaceId}/${isPhone ? "chats" : "chat/new"}`;
   const shouldRestore = options.mobileOrPwa ?? isMobileOrPwaRetentionActive();
   if (!shouldRestore) {
-    return fallback;
+    return `/w/${options.workspaceId}/chat/new`;
   }
 
   const saved = readLastWorkspaceRoute(options.workspaceId, options.now);
@@ -441,6 +446,12 @@ export function resolvePrimaryScrollContainer(routePath: string): HTMLElement | 
   if (typeof document === "undefined") return null;
   if (isChatRoutePath(routePath)) {
     return document.querySelector<HTMLElement>("[data-conversation-scroll]");
+  }
+  if (/^\/w\/[^/]+\/chats\/?(?:$|\?)/.test(routePath)) {
+    return (
+      document.querySelector<HTMLElement>('[data-mobile-primary-scroll="chats"]') ??
+      document.querySelector<HTMLElement>(".workspace-main")
+    );
   }
   if (isDocumentRoutePath(routePath)) {
     return (

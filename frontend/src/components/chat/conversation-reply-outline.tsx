@@ -1,4 +1,10 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { tx as translateUi, useI18n as useUiLocale } from "@/lib/i18n";
+import { ListTree } from "lucide-react";
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
+import { MobileBottomSheet } from "@/components/shared/mobile-bottom-sheet";
+import { Button } from "@/components/ui/button";
+import { useIsPhoneViewport } from "@/lib/mobile-shell";
 import { affectsReplyHeadings, jumpToReplyHeading, readReplyOutline, ReplyOutline, sameHeadings } from "./message-reading";
 
 type Headings = ReturnType<typeof readReplyOutline>["headings"];
@@ -7,6 +13,8 @@ const minReadingOffset = 108;
 
 /** One outline per main chat, anchored to the canvas rather than the message log. */
 export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
+  useUiLocale();
+  const isPhone = useIsPhoneViewport();
   const layer = useRef<HTMLDivElement>(null);
   const outline = useRef<HTMLElement>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -15,6 +23,7 @@ export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
   const [headings, setHeadings] = useState<Headings>([]);
   const [active, setActive] = useState<HTMLElement>();
   const [expanded, setExpanded] = useState(false);
+  const [topbarActionsHost, setTopbarActionsHost] = useState<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
     const host = layer.current;
@@ -24,6 +33,9 @@ export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
     if (!host || !canvas || !scroll || !content) return;
     scroller.current = scroll;
     const toolbar = canvas.closest(".workspace-main")?.querySelector<HTMLElement>(":scope > .workspace-topbar");
+    const actionsHost =
+      toolbar?.querySelector<HTMLElement>(".workspace-topbar__actions") ?? toolbar ?? null;
+    setTopbarActionsHost(actionsHost);
     const dock = canvas.querySelector<HTMLElement>(".chat-composer-dock");
     let frame = 0;
     let currentRow: HTMLElement | undefined;
@@ -160,8 +172,68 @@ export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
       window.removeEventListener("resize", updateHeadings);
       cancelAnimationFrame(frame);
       scroller.current = null;
+      setTopbarActionsHost(null);
     };
   }, [sessionId]);
+
+  if (isPhone) {
+    const baseLevel = headings.length > 0 ? Math.min(...headings.map(item => item.level)) : 1;
+    const outlineButton = headings.length > 0 ? (
+      <Button
+        aria-expanded={expanded}
+        aria-haspopup="dialog"
+        aria-label={translateUi("回复目录", "Response outline")}
+        className="topbar-outline-trigger shrink-0"
+        data-testid="phone-reply-outline-trigger"
+        onClick={() => setExpanded(true)}
+        size="icon-sm"
+        title={translateUi("回复目录", "Response outline")}
+        type="button"
+        variant="ghost"
+      >
+        <ListTree aria-hidden="true" className="size-4" />
+      </Button>
+    ) : null;
+
+    return (
+      <>
+        <div
+          aria-hidden={!outlineButton || Boolean(topbarActionsHost) ? true : undefined}
+          className="conversation-reply-outline conversation-reply-outline--phone"
+          ref={layer}
+        >
+          {!topbarActionsHost ? outlineButton : null}
+        </div>
+        {topbarActionsHost && outlineButton ? createPortal(outlineButton, topbarActionsHost) : null}
+        <MobileBottomSheet
+          ariaLabel={translateUi("回复目录", "Response outline")}
+          onOpenChange={setExpanded}
+          open={expanded && headings.length > 0}
+          title={translateUi("回复目录", "Response outline")}
+        >
+          <nav aria-label={translateUi("回复目录", "Response outline")}>
+            <ol className="mobile-outline-sheet__list">
+              {headings.map(({ target, title, level }, index) => (
+                <li key={index} style={{ "--outline-depth": Math.min(level - baseLevel, 3) } as CSSProperties}>
+                  <button
+                    aria-current={target === (active ?? headings[0]?.target) ? "location" : undefined}
+                    className="mobile-outline-sheet__item"
+                    onClick={() => {
+                      jumpToReplyHeading(target, scroller.current, jumpOffset.current);
+                      setExpanded(false);
+                    }}
+                    type="button"
+                  >
+                    {title}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </nav>
+        </MobileBottomSheet>
+      </>
+    );
+  }
 
   return <div className="conversation-reply-outline" ref={layer}>
     <ReplyOutline headings={headings} active={active} expanded={expanded} onExpandedChange={setExpanded}

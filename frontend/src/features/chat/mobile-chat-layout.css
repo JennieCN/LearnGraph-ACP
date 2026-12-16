@@ -101,10 +101,303 @@
   min-height: 40px;
 }
 
-.is-phone-chat .chat-composer:not(.is-enlarged) [data-slot='input-group'] {
-  min-height: 100px;
+@media (min-width: 768px) {
+  .is-phone-chat .chat-composer:not(.is-enlarged) [data-slot='input-group'] {
+    min-height: 100px;
+  }
 }
 
 .is-phone-chat .chat-composer:not(.is-enlarged) .chat-composer__textarea {
   --composer-textarea-max: clamp(44px, calc(var(--chat-visible-height, 100dvh) * .26), 132px);
+}
+
+/* -------------------------------------------------------------------------- *
+ * Phone (< 768px) Native Single-Hand Composer, Nine-Grid Sheet & Message UX
+ * Desktop / Tablet (>= 768px) untouched.
+ * -------------------------------------------------------------------------- */
+@media (max-width: 767px) {
+  .chat-canvas-page.is-phone-viewport {
+    --composer-textarea-min: 36px;
+    --composer-textarea-max: clamp(44px, calc(var(--chat-visible-height, 100dvh) * 0.24), 128px);
+  }
+
+  /* Single-line capsule composer (~46px tall) when idle/single-line;
+     expands smoothly into multiline layout as content wraps. */
+  .chat-canvas-page.is-phone-viewport .chat-composer:not(.is-enlarged) [data-slot='input-group'] {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "start body end";
+    align-items: center;
+    column-gap: 4px;
+    row-gap: 0;
+    min-height: 46px;
+    padding: 4px 6px;
+    border-radius: 24px !important;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-composer:not(.is-enlarged) .chat-composer__textarea {
+    min-height: var(--composer-textarea-min, 36px) !important;
+    max-height: var(--composer-textarea-max, 128px) !important;
+    padding: 7px 6px !important;
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-composer.is-expanded:not(.is-enlarged) [data-slot='input-group'] {
+    grid-template-areas:
+      "body body body"
+      "start . end";
+    row-gap: 4px;
+    min-height: 46px;
+    padding: 8px 8px 6px;
+    border-radius: 22px !important;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-composer.is-expanded:not(.is-enlarged) .chat-composer__textarea {
+    padding: 4px 34px 2px 6px !important;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-composer__start {
+    grid-area: start;
+    align-self: center;
+    padding: 0 !important;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-composer__end {
+    grid-area: end;
+    align-self: center;
+    gap: 4px !important;
+    padding: 0 !important;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-composer__add,
+  .chat-canvas-page.is-phone-viewport .chat-composer__microphone,
+  .chat-canvas-page.is-phone-viewport .chat-composer__voice-mode,
+  .chat-canvas-page.is-phone-viewport .chat-composer__mute,
+  .chat-canvas-page.is-phone-viewport .chat-composer__hangup,
+  .chat-canvas-page.is-phone-viewport .chat-composer__submit {
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+  }
+
+  /* Compact active-mode chips strip (shown only when a mode is toggled on). */
+  .chat-canvas-page.is-phone-viewport .mobile-active-mode-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 6px;
+    padding: 0 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+
+  .chat-canvas-page.is-phone-viewport .mobile-active-mode-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .chat-canvas-page.is-phone-viewport .mobile-active-mode-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 28px;
+    padding: 0 10px;
+    border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--primary) 10%, var(--background));
+    color: var(--foreground);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .chat-canvas-page.is-phone-viewport .mobile-active-mode-chip svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  /* Lightweight welcome quick actions on empty phone chat. */
+  .chat-canvas-page.is-phone-viewport.is-new-chat-welcome .chat-workbench-toolbar {
+    margin-bottom: 6px;
+  }
+
+  .chat-canvas-page.is-phone-viewport.is-new-chat-welcome .chat-workbench-toolbar__action {
+    min-height: 32px;
+    padding: 0 10px;
+    font-size: 12.5px;
+  }
+
+  /* Phone message bubbles: remove persistent user action bar; keep assistant actions quiet. */
+  .chat-canvas-page.is-phone-viewport .chat-message-actions--user {
+    display: none !important;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-message-actions--phone-minimal {
+    opacity: 0.58;
+    min-height: 28px;
+    gap: 2px;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-message-actions--phone-minimal:active,
+  .chat-canvas-page.is-phone-viewport .chat-message-actions--phone-minimal:focus-within {
+    opacity: 1;
+  }
+
+  /* Topbar outline icon sits neatly before right-side topbar actions. */
+  .workspace-topbar__actions .topbar-outline-trigger {
+    order: -1;
+  }
+}
+
+/* Nine-grid bottom sheet styling (rendered in portal inside MobileBottomSheet). */
+.mobile-composer-sheet__body {
+  padding: 12px 16px 20px;
+}
+
+.mobile-composer-sheet__sections {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.mobile-composer-section__title {
+  margin: 0 0 10px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  letter-spacing: 0.02em;
+}
+
+.mobile-composer-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 10px;
+}
+
+.mobile-composer-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+  transition: transform 120ms ease, opacity 120ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mobile-composer-tile:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.mobile-composer-tile:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.mobile-composer-tile__icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  background: color-mix(in srgb, var(--muted) 72%, var(--background));
+  color: var(--foreground);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.mobile-composer-tile__icon svg {
+  width: 22px;
+  height: 22px;
+  stroke-width: 1.85;
+}
+
+.mobile-composer-tile.is-active .mobile-composer-tile__icon {
+  border-color: color-mix(in srgb, var(--primary) 55%, transparent);
+  background: color-mix(in srgb, var(--primary) 14%, var(--background));
+  color: var(--primary);
+}
+
+.mobile-composer-tile__dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.mobile-composer-tile__label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: center;
+  color: var(--foreground);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-composer-tile.is-active .mobile-composer-tile__label {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+/* Mobile outline sheet list. */
+.mobile-outline-sheet__list {
+  margin: 0;
+  padding: 6px 12px 18px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mobile-outline-sheet__item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  padding-inline-start: calc(14px + 14px * var(--outline-depth, 0));
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 15px;
+  line-height: 1.4;
+  text-align: start;
+  cursor: pointer;
+}
+
+.mobile-outline-sheet__item:active {
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+
+.mobile-outline-sheet__item[aria-current="location"] {
+  background: color-mix(in srgb, var(--muted) 85%, transparent);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.mobile-outline-sheet__item[aria-current="location"]::before {
+  position: absolute;
+  inset-block: 10px;
+  inset-inline-start: 4px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--primary);
+  content: "";
 }

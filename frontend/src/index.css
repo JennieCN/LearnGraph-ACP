@@ -8534,6 +8534,24 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
   }
 }
 
+@keyframes lg-mobile-route-push {
+  from {
+    transform: translate3d(100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes lg-mobile-route-pop {
+  from {
+    transform: translate3d(-24%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 @keyframes lg-route-enter-reduced {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -8542,6 +8560,21 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
 @media (prefers-reduced-motion: no-preference) {
   .workspace-route-motion[data-route-animate="true"] {
     animation: lg-route-enter 160ms var(--lg-motion-ease-out) backwards;
+  }
+
+  @media (max-width: 767px) {
+    .workspace-route-motion[data-route-transition="tab"],
+    .workspace-route-motion[data-route-transition="none"] {
+      animation: none !important;
+    }
+
+    .workspace-route-motion[data-route-transition="push"] {
+      animation: lg-mobile-route-push 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    }
+
+    .workspace-route-motion[data-route-transition="pop"] {
+      animation: lg-mobile-route-pop 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    }
   }
 
   .dashboard-overview__item {
@@ -8841,13 +8874,12 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
   }
 }
 
-/* Mobile drawers ---------------------------------------------------------- */
+/* Mobile drawers (tablet >= 768px..1120px; solid surfaces, no drag opacity ghosting) */
 @media (max-width: 1120px) {
   .mobile-nav-drawer {
-    opacity: 0;
+    opacity: 1;
     transition:
       transform var(--lg-sidebar-motion-duration) var(--lg-sidebar-motion-ease),
-      opacity var(--lg-sidebar-motion-fast) var(--lg-sidebar-feedback-ease),
       visibility 0s linear var(--lg-sidebar-motion-duration);
   }
 
@@ -8855,23 +8887,18 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
     opacity: 1;
     transition:
       transform var(--lg-sidebar-motion-duration) var(--lg-sidebar-motion-ease),
-      opacity var(--lg-sidebar-motion-fast) var(--lg-sidebar-feedback-ease),
       visibility 0s linear;
   }
 
-  /* During a swipe the React open flag is intentionally committed only after
-     release.  Mirror the gesture progress in opacity as well, otherwise a
-     reduced-motion user would see an invisible panel following their finger. */
   html[data-drawer-dragging="left"] .mobile-nav-drawer {
-    opacity: var(--lg-left-drawer-progress, 0);
+    opacity: 1;
   }
 
   .workspace-shell .context-rail,
   .workspace-shell--rail-collapsed .context-rail {
-    opacity: 0;
+    opacity: 1;
     transition:
       transform var(--lg-sidebar-motion-duration) var(--lg-sidebar-motion-ease),
-      opacity var(--lg-sidebar-motion-fast) var(--lg-sidebar-feedback-ease),
       visibility 0s linear var(--lg-sidebar-motion-duration);
   }
 
@@ -8879,12 +8906,11 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
     opacity: 1;
     transition:
       transform var(--lg-sidebar-motion-duration) var(--lg-sidebar-motion-ease),
-      opacity var(--lg-sidebar-motion-fast) var(--lg-sidebar-feedback-ease),
       visibility 0s linear;
   }
 
   html[data-drawer-dragging="right"] .workspace-shell .context-rail {
-    opacity: var(--lg-right-drawer-progress, 0);
+    opacity: 1;
   }
 
   .mobile-nav-drawer-overlay,
@@ -9395,9 +9421,24 @@ html.is-pwa-standalone body {
   }
 
   /* Chat pages scroll internally and translate with visualViewport when the
-     iOS keyboard opens; keep the frosted top bar pinned inside the chat main. */
+     iOS keyboard opens; keep the frosted top bar pinned inside the chat main.
+     Use flexible side tracks so back + model capsule + right actions (outline,
+     new chat, context rail) never collide on 375px phones. */
   .workspace-main--chat .workspace-topbar {
     position: absolute;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .workspace-main--chat .workspace-topbar__center {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .workspace-main--chat .topbar-model-slot {
+    max-width: 100%;
+    min-width: 0;
+    justify-content: center;
   }
 
   .workspace-topbar__left {
@@ -9450,12 +9491,33 @@ html.is-pwa-standalone body {
   }
 
   html:root .workspace-topbar .topbar-new-chat-btn {
-    width: 44px !important;
-    flex: 0 0 44px;
+    width: 36px !important;
+    flex: 0 0 36px;
+  }
+
+  html:root .workspace-topbar .topbar-back-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 36px !important;
+    min-height: 36px !important;
+    padding: 0 8px 0 4px !important;
+    font-size: 15px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: var(--foreground) !important;
+  }
+
+  html:root .workspace-topbar .topbar-account-trigger {
+    width: 36px !important;
+    height: 36px !important;
+    padding: 0 !important;
+    border-radius: 999px !important;
   }
 
   html:root .workspace-topbar__center .topbar-model-trigger {
-    max-width: min(54vw, calc(100vw - 148px)) !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
     height: 34px !important;
     min-height: 34px !important;
     padding: 0 12px !important;
@@ -9465,12 +9527,19 @@ html.is-pwa-standalone body {
     box-shadow: none !important;
   }
 
+  html:root .workspace-topbar__center .topbar-model-trigger > span:first-child {
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+    min-width: 0;
+  }
+
   .dark .workspace-topbar__center .topbar-model-trigger {
     background: rgba(255, 255, 255, 0.09) !important;
   }
 
   /* P2: Top clearance so fixed frosted TopBar never covers page content */
-  .workspace-main:not(.workspace-main--chat):not(.workspace-main--channels):not(.workspace-main--sources):not(.workspace-main--document-reader) {
+  .workspace-main:not(.workspace-main--chat):not(.workspace-main--chats):not(.workspace-main--channels):not(.workspace-main--sources):not(.workspace-main--document-reader) {
     padding-top: calc(48px + env(safe-area-inset-top, 0px));
   }
 
@@ -9492,16 +9561,57 @@ html.is-pwa-standalone body {
     padding-top: env(safe-area-inset-top, 0px);
   }
 
-  /* P1: Non-chat pages scroll inside .workspace-main (overrides legacy overflow-y: visible)
+  /* P1: Non-chat pages scroll inside .workspace-main with native iOS momentum & rubber-band
      and reserve bottom clearance so content scrolls cleanly above the Tab Bar. */
-  .workspace-main:not(.workspace-main--chat):not(.workspace-main--goal):not(.workspace-main--channels):not(.workspace-main--sources):not(.workspace-main--document-reader) {
+  .workspace-main:not(.workspace-main--chat):not(.workspace-main--chats):not(.workspace-main--goal):not(.workspace-main--channels):not(.workspace-main--sources):not(.workspace-main--document-reader) {
     height: 100% !important;
     min-height: 0 !important;
     overflow-y: auto !important;
     overflow-x: hidden;
-    overscroll-behavior-y: contain;
+    overscroll-behavior-y: auto;
     -webkit-overflow-scrolling: touch;
     padding-bottom: calc(16px + var(--mobile-tab-bar-offset, 0px));
+  }
+
+  .workspace-main--chats {
+    display: flex !important;
+    flex-direction: column;
+    height: 100% !important;
+    min-height: 0 !important;
+    overflow: hidden !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+  }
+
+  .workspace-main--chats > .workspace-route-motion {
+    flex: 1 1 0;
+    min-height: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* ContextRail hosted inside MobileBottomSheet on phone (< 768px) */
+  .mobile-context-rail-sheet .context-rail {
+    position: static !important;
+    inset: auto !important;
+    z-index: auto !important;
+    display: flex !important;
+    flex-direction: column;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 100% !important;
+    max-width: none !important;
+    border-left: 0 !important;
+    box-shadow: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    overflow: visible !important;
+    padding: 12px 16px 20px !important;
+    background: transparent !important;
   }
 
   .workspace-main.workspace-main--document-reader:not(.workspace-main--chat):not(.workspace-main--goal):not(.workspace-main--channels):not(.workspace-main--sources) {
@@ -9544,7 +9654,7 @@ html.is-pwa-standalone body {
     overflow: hidden !important;
   }
 
-  /* P1: iOS Frosted-Glass Bottom Tab Bar */
+  /* P1: iOS Frosted-Glass Bottom Tab Bar (Paradigm A: 4 primary tabs) */
   .mobile-tab-bar {
     position: fixed;
     left: 0;
@@ -9552,7 +9662,7 @@ html.is-pwa-standalone body {
     bottom: 0;
     z-index: 45;
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     align-items: stretch;
     min-height: calc(52px + env(safe-area-inset-bottom, 0px));
     padding: 4px 4px env(safe-area-inset-bottom, 0px);
@@ -9699,6 +9809,31 @@ html.is-pwa-standalone body {
     z-index: 2;
   }
 
+  /* Phone z-index stacking contract (no modal deadlock or sheet occlusion):
+     30-45: bottom bars / topbar / MobileTabBar
+     65:    non-modal MobileBottomSheet (PDF AI companion)
+     75:    MobileReaderSelectionBar
+     82-85: Radix bottom-sheet dropdowns & modal MobileBottomSheet
+     90-92: Radix poppers triggered inside any MobileBottomSheet / Radix Sheet
+     95-96: iOS ContextMenu Bottom Action Sheet
+     100:   AlertDialog / Dialog confirmations
+     900-1000: NetworkStatus / UpdateBanner / Toast */
+  body:has(.mobile-bottom-sheet-root) [data-radix-popper-content-wrapper] {
+    z-index: 90 !important;
+  }
+
+  [data-slot="sheet-overlay"],
+  [data-slot="sheet-content"] {
+    z-index: 92 !important;
+  }
+
+  [data-slot="dialog-overlay"],
+  [data-slot="dialog-content"],
+  [data-slot="alert-dialog-overlay"],
+  [data-slot="alert-dialog-content"] {
+    z-index: 100 !important;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .mobile-tab-bar,
     .mobile-tab-bar__item,
@@ -9762,35 +9897,24 @@ html.is-pwa-standalone body {
 }
 
 @media (max-width: 1023px) {
-  .mobile-edge-back-indicator {
+  .mobile-edge-back-scrim {
     position: fixed;
-    left: 0;
-    top: 50%;
-    z-index: 80;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 34px;
-    height: 44px;
-    border-radius: 0 999px 999px 0;
-    border: 0.5px solid var(--border);
-    border-left: 0;
-    background: color-mix(in srgb, var(--popover) 92%, transparent);
-    color: var(--foreground);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    inset: 0;
+    z-index: 15;
+    background: rgba(10, 12, 16, 0.24);
+    opacity: clamp(0, calc(1 - var(--lg-edge-back-progress, 0)), 1);
     pointer-events: none;
-    opacity: clamp(0, var(--lg-edge-back-progress, 0) * 1.4, 1);
-    transform: translate3d(
-      calc(-100% + var(--lg-edge-back-progress, 0) * 100%),
-      -50%,
-      0
-    );
-    transition: transform 180ms ease-out, opacity 180ms ease-out;
+    visibility: hidden;
   }
-  html[data-edge-back-dragging="true"] .mobile-edge-back-indicator {
-    transition: none;
+
+  html[data-edge-back-dragging="true"] .mobile-edge-back-scrim {
+    visibility: visible;
+  }
+
+  html[data-edge-back-dragging="true"] .workspace-main {
+    z-index: 20;
+    background: var(--background);
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.18);
   }
 
   .mobile-pull-refresh-pill {

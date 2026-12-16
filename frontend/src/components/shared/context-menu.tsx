@@ -2,12 +2,27 @@ import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
 import { createContext, Fragment, useContext, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { haptic } from "@/lib/native-bridge";
 import { withScrollLockBypass } from "@/lib/scroll-lock";
+import { cn } from "@/lib/utils";
 import { ActionRegistry, type ContextTarget, type MenuAction } from "./context-actions";
 import "./context-menu.css";
 
+const LONG_PRESS_MOVE_TOLERANCE_PX = 12;
+
 type Point = { x: number; y: number };
-type OpenMenu = { target: ContextTarget; actions: MenuAction[]; point?: Point; rect: DOMRect; touch: boolean; compact: boolean; origin: Element; focus: HTMLElement | null; serial: number };
+type OpenMenu = {
+  target: ContextTarget;
+  actions: MenuAction[];
+  point?: Point;
+  rect: DOMRect;
+  touch: boolean;
+  compact: boolean;
+  mobileSheet: boolean;
+  origin: Element;
+  focus: HTMLElement | null;
+  serial: number;
+};
 type MenuController = (target: ContextTarget, origin: Element, point?: Point, options?: { touch?: boolean; toggle?: boolean; focus?: HTMLElement | null }) => boolean;
 const MenuContext = createContext<MenuController | null>(null);
 
@@ -22,40 +37,151 @@ function ContextMenuRoot({ children }: { children: ReactNode }) {
   const open = useRef<MenuController>((target, origin, point, options) => {
     const actions = ActionRegistry.resolve(target);
     if (!actions.length || !origin.isConnected) return false;
-    const next = {
-      target, actions, origin, point, rect: origin.getBoundingClientRect(), touch: Boolean(options?.touch),
-      compact: Boolean(options?.touch || window.matchMedia?.("(max-width: 767px)").matches),
-      focus: options?.focus ?? (origin instanceof HTMLElement ? origin : null), serial: ++serial.current,
+    const isPhone = Boolean(window.matchMedia?.("(max-width: 767px)").matches);
+    const next: OpenMenu = {
+      target,
+      actions,
+      origin,
+      point,
+      rect: origin.getBoundingClientRect(),
+      touch: Boolean(options?.touch),
+      compact: Boolean(options?.touch || isPhone),
+      mobileSheet: isPhone,
+      focus: options?.focus ?? (origin instanceof HTMLElement ? origin : null),
+      serial: ++serial.current,
     };
+    if (isPhone) {
+      haptic(1);
+    }
     setMenu(current => options?.toggle && current?.origin === origin ? undefined : next);
     return true;
   }).current;
   const close = () => setMenu(undefined);
   useEffect(() => {
     if (!menu) return;
+    if (menu.mobileSheet) {
+      document.documentElement.setAttribute("data-mobile-action-sheet-open", "true");
+    }
     const observer = new MutationObserver(() => { if (!menu.origin.isConnected) close(); });
     observer.observe(document.body, { childList: true, subtree: true });
     // CloseWatcher handles the platform Back gesture without adding router history entries.
     const Watcher = (window as Window & { CloseWatcher?: new () => EventTarget & { destroy(): void } }).CloseWatcher;
     const watcher = menu.compact && Watcher ? new Watcher() : undefined;
     watcher?.addEventListener("close", close);
-    // The anchor uses viewport coordinates; dismiss if the underlying view moves.
+    // Desktop anchored popover uses viewport coordinates; dismiss if the underlying view moves.
+    // Mobile Action Sheet is bottom-docked, so background scroll listeners are not needed.
     const onScroll = (event: Event) => {
+      if (menu.mobileSheet) return;
       if (event.target instanceof Element && event.target.closest(".object-menu-popover")) return;
       close();
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (menu.mobileSheet && event.key === "Escape") {
+        event.stopPropagation();
+        close();
+      }
     };
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", close);
     window.addEventListener("popstate", close);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
+      if (menu.mobileSheet) {
+        document.documentElement.removeAttribute("data-mobile-action-sheet-open");
+      }
       observer.disconnect();
       watcher?.destroy();
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", close);
       window.removeEventListener("popstate", close);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [menu]);
-  return <MenuContext.Provider value={open}>{children}{menu && <ContextMenu key={menu.serial} menu={menu} close={close} />}</MenuContext.Provider>;
+  return <MenuContext.Provider value={open}>{children}{menu && (menu.mobileSheet ? <MobileActionSheetMenu key={menu.serial} menu={menu} close={close} /> : <ContextMenu key={menu.serial} menu={menu} close={close} />)}</MenuContext.Provider>;
+}
+
+function MobileActionSheetMenu({ menu, close }: { menu: OpenMenu; close: () => void }) {
+  useUiLocale();
+  const [level, setLevel] = useState<MenuAction>();
+  const activeActions = level?.children ?? menu.actions;
+
+  const run = (callback: () => void) => {
+    haptic(1);
+    close();
+    callback();
+  };
+
+  return createPortal(
+    <>
+      <div
+        aria-hidden="true"
+        className="mobile-action-sheet__backdrop"
+        data-ios-lock-touch="true"
+        onClick={close}
+      />
+      <div
+        aria-label={`${menu.target.title}的操作`}
+        className="mobile-action-sheet"
+        data-context-menu={menu.target.kind}
+        data-drawer-swipe="ignore"
+        role="menu"
+      >
+        <div className="mobile-action-sheet__group">
+          {level ? (
+            <button
+              className="mobile-action-sheet__item mobile-action-sheet__item--back"
+              onClick={() => setLevel(undefined)}
+              role="menuitem"
+              type="button"
+            >
+              {translateUi("‹ 返回", "‹ Back")}
+            </button>
+          ) : menu.target.title ? (
+            <div className="mobile-action-sheet__header">{menu.target.title}</div>
+          ) : null}
+          {activeActions.map((action, index) => (
+            <Fragment key={action.id}>
+              {action.destructive && index > 0 && !activeActions[index - 1]?.destructive ? (
+                <div className="mobile-action-sheet__separator" role="separator" />
+              ) : null}
+              <button
+                className={cn(
+                  "mobile-action-sheet__item",
+                  action.destructive && "mobile-action-sheet__item--destructive",
+                )}
+                disabled={action.disabled}
+                onClick={() => {
+                  if (action.children) {
+                    setLevel(action);
+                  } else if (action.run) {
+                    run(action.run);
+                  }
+                }}
+                role="menuitem"
+                type="button"
+              >
+                {action.icon}
+                <span className="min-w-0 truncate">{action.label}</span>
+                {action.children ? (
+                  <span aria-hidden="true" className="mobile-action-sheet__chevron">
+                    ›
+                  </span>
+                ) : null}
+              </button>
+            </Fragment>
+          ))}
+        </div>
+        <button
+          className="mobile-action-sheet__cancel"
+          onClick={close}
+          type="button"
+        >
+          {translateUi("取消", "Cancel")}
+        </button>
+      </div>
+    </>,
+    document.body,
+  );
 }
 
 function ContextMenu({ menu, close }: { menu: OpenMenu; close: () => void }) {
@@ -172,7 +298,7 @@ export function useContextMenu() {
       function move(next: globalThis.PointerEvent) {
         if (
           isCanvasPanning() ||
-          (next.pointerId === pointerId && Math.hypot(next.clientX - x, next.clientY - y) > 5)
+          (next.pointerId === pointerId && Math.hypot(next.clientX - x, next.clientY - y) > LONG_PRESS_MOVE_TOLERANCE_PX)
         ) {
           cancel();
         }

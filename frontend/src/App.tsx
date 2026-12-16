@@ -41,6 +41,7 @@ const CapabilityGraphPage = lazyWithRetry(() => import('@/features/graph/graph-p
 const GraphWorkspacePage = lazyWithRetry(() => import('@/features/graph/graph-pages').then((module) => ({ default: module.GraphWorkspacePage })))
 const JointStudyPage = lazyWithRetry(() => import('@/features/graph/graph-pages').then((module) => ({ default: module.JointStudyPage })))
 const ChatCanvasPage = lazyWithRetry(() => import('@/features/chat/chat-pages').then((module) => ({ default: module.ChatCanvasPage })))
+const MobileConversationsTab = lazyWithRetry(() => import('@/features/chat/mobile-conversations-tab').then((module) => ({ default: module.MobileConversationsTab })))
 const VersionsPage = lazyWithRetry(() => import('@/features/chat/chat-pages').then((module) => ({ default: module.VersionsPage })))
 const EvidenceReviewPage = lazyWithRetry(() => import('@/features/learning/learning-pages').then((module) => ({ default: module.EvidenceReviewPage })))
 const ExerciseAnswerPage = lazyWithRetry(() => import('@/features/learning/learning-pages').then((module) => ({ default: module.ExerciseAnswerPage })))
@@ -112,6 +113,14 @@ export function RootRedirect() {
     mustChangePassword: auth.mustChangePassword,
   })
   return <Navigate replace to={target} />
+}
+
+function WorkspaceIndexRedirect() {
+  const isPhone =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(max-width: 767px)').matches
+  return <Navigate replace to={isPhone ? 'chats' : 'chat/new'} />
 }
 
 function GoalModeRedirect() {
@@ -189,7 +198,8 @@ function AppRoutes() {
         element={<RequireAuth><WorkspaceRouteGuard><WorkspaceShell /></WorkspaceRouteGuard></RequireAuth>}
         path="/w/:workspaceId"
       >
-        <Route element={<Navigate replace to="chat/new" />} index />
+        <Route element={<WorkspaceIndexRedirect />} index />
+        <Route element={<MobileConversationsTab />} path="chats" />
         <Route element={<DashboardPage />} path="home" />
         <Route element={<LearningSessionsPage />} path="learning-sessions" />
         <Route element={<LearningPlanPage />} path="learning-plan" />

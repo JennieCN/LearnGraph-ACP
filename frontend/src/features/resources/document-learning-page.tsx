@@ -9,16 +9,21 @@ import {
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createPortal } from "react-dom";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { createUuid } from "@/lib/uuid";
 import { useLatestCallback } from "@/hooks/use-latest-callback";
 import { adaptivePollInterval } from "@/lib/network-quality";
 import {
   ArrowLeft,
+  Bookmark,
   BookOpenText,
+  ChevronLeft,
   FileQuestion,
+  ListTree,
   LoaderCircle,
+  Maximize2,
   Menu,
+  Minimize2,
   PanelLeft,
   PanelRight,
   Check,
@@ -28,6 +33,7 @@ import {
   Sparkles,
   Languages,
   GitBranch,
+  X,
 } from "lucide-react";
 import { toast } from '@/lib/notifications';
 
@@ -88,6 +94,17 @@ import { workspaceContextBridge } from "@/features/chat/workspace-context-bridge
 import { FileSessionPicker } from "./file-session-picker";
 import { cn } from "@/lib/utils";
 import { useEscapeKey } from "@/lib/list-selection";
+import { MobileBottomSheet } from "@/components/shared/mobile-bottom-sheet";
+import {
+  getMobileParentTabPath,
+  isPhoneViewport,
+  markMobileBackNavigation,
+  useIsPhoneViewport,
+} from "@/lib/mobile-shell";
+import {
+  MobileReaderSelectionBar,
+  useMobileReaderSelection,
+} from "./mobile-reader-selection-bar";
 import { englishReadingQuestion, isEnglishReadingSelection, type EnglishReadingAction } from "./english-reading";
 import type {
   DocumentJobEvent,
@@ -382,10 +399,13 @@ function ReaderGraphDialog({ fileId, workspaceId, mark, onClose }: {
 
 function DocumentLearningWorkspace() {
   useUiLocale();
+  const isPhone = useIsPhoneViewport();
   const { fileId = "", workspaceId = "" } = useParams();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const readerMainRef = useRef<HTMLElement>(null);
   const activeChunkId = searchParams.get("chunk") ?? undefined;
   const citationLocator = searchParams.get("locator") ?? "";
   const requestedMark = searchParams.get("mark") ?? "";
@@ -422,17 +442,45 @@ function DocumentLearningWorkspace() {
   const initialPanel = searchParams.get("panel");
   const [desktopToolsOpen, setDesktopToolsOpen] = useState(initialPanel === "chat");
   const [mobilePane, setMobilePane] = useState<"outline" | "reader" | "chat">(initialPanel === "chat" ? "chat" : "reader");
+  const [mobileOutlineSheetOpen, setMobileOutlineSheetOpen] = useState(false);
+  const [mobileMarksSheetOpen, setMobileMarksSheetOpen] = useState(false);
+  const [mobileAiSheetOpen, setMobileAiSheetOpen] = useState(initialPanel === "chat");
+  const [mobileAiSnapIndex, setMobileAiSnapIndex] = useState(0);
+  const [mobileSelectionActive, setMobileSelectionActive] = useState(false);
   const [selectionMenu, setSelectionMenu] = useState<DOMRect | null>(null);
   const selectionToolbar = useRef<HTMLDivElement>(null);
   const previewSource = searchParams.get("fromPreview");
   const workspacePrefix = `/w/${encodeURIComponent(workspaceId)}/`;
   const returnToPreview = previewSource?.startsWith(workspacePrefix) && !previewSource.includes("\\") ? previewSource : null;
   const returnToLibrary = () => {
+    if (isPhoneViewport()) {
+      markMobileBackNavigation();
+      if (returnToPreview) {
+        navigate(returnToPreview, { replace: true, preventScrollReset: true });
+        return;
+      }
+      if (searchParams.has("fromLibrary")) {
+        const fromLibraryParams = new URLSearchParams(searchParams.get("fromLibrary") ?? "");
+        fromLibraryParams.delete("preview");
+        const cleanSearch = fromLibraryParams.size ? `?${fromLibraryParams}` : "";
+        navigate({ pathname: `${workspacePrefix}sources`, search: cleanSearch }, { replace: true, preventScrollReset: true });
+        return;
+      }
+      navigate(getMobileParentTabPath(location.pathname) ?? `${workspacePrefix}sources`, { replace: true, preventScrollReset: true });
+      return;
+    }
     if (returnToPreview) navigate(returnToPreview, { replace: true, preventScrollReset: true });
     else navigate({ pathname: `${workspacePrefix}sources`, search: searchParams.get("fromLibrary") ?? "" }, { replace: searchParams.has("fromLibrary"), preventScrollReset: true });
   };
   useEscapeKey((Boolean(returnToPreview) || searchParams.has("fromLibrary")) && !selectionMenu, () => {
     if (document.fullscreenElement) return;
+    if (isPhoneViewport()) {
+      if (mobileOutlineSheetOpen) setMobileOutlineSheetOpen(false);
+      else if (mobileMarksSheetOpen) setMobileMarksSheetOpen(false);
+      else if (mobileAiSheetOpen) setMobileAiSheetOpen(false);
+      else returnToLibrary();
+      return;
+    }
     if (desktopToolsOpen || mobilePane === "chat") {
       setDesktopToolsOpen(false);
       setMobilePane("reader");
@@ -440,7 +488,7 @@ function DocumentLearningWorkspace() {
   });
   useLayoutEffect(() => {
     const menu = selectionToolbar.current;
-    if (!selectionMenu || !menu) return;
+    if (isPhone || !selectionMenu || !menu) return;
     const padding = 8;
     const viewport = window.visualViewport;
     const left = viewport?.offsetLeft ?? 0;
@@ -470,7 +518,7 @@ function DocumentLearningWorkspace() {
       window.removeEventListener("pointerdown", onPointerDown, true);
       viewport?.removeEventListener("resize", close);
     };
-  }, [selectionMenu]);
+  }, [isPhone, selectionMenu]);
   const [embeddedImages, setEmbeddedImages] = useState<Array<{ id: string; blob: Blob; filename: string; locator: Record<string, unknown> }>>([]);
   const [dismissedBranches, setDismissedBranches] = useState<string[]>([]);
   const conceptBranchesKey = workspaceQueryKey(workspaceId, "sessions", "document-concept-branches", fileId);
@@ -537,6 +585,7 @@ function DocumentLearningWorkspace() {
   const chooseReaderPage = useLatestCallback((page: number) => {
     changeReaderPage(page);
     setMobilePane("reader");
+    setMobileOutlineSheetOpen(false);
   });
   useEffect(() => {
     if (!fileId) return;
@@ -676,7 +725,26 @@ function DocumentLearningWorkspace() {
     setAttached([]);
     setBranchSelection(null);
     setSelectionMenu(null);
+    setMobileSelectionActive(false);
   }, [workspaceId, fileId, job.data?.file_id, job.data?.status, jobId, queryClient]);
+
+  useMobileReaderSelection({
+    enabled: isPhone && Boolean(file),
+    containerRef: readerMainRef,
+    chunks: chunks.data ?? [],
+    isPdf,
+    currentPage: pageNumber,
+    currentSelection: selected,
+    onSelect: (detected) => {
+      setSelected(detected);
+      setSelectionCopied(false);
+      setSelectionMenu(null);
+      setMobileSelectionActive(true);
+    },
+    onClear: () => {
+      setMobileSelectionActive(false);
+    },
+  });
 
   const activeChunk = chunks.data?.find((item) => item.id === activeChunkId);
   useEffect(() => {
@@ -722,6 +790,11 @@ function DocumentLearningWorkspace() {
     if (!text.trim()) return;
     setSelected({ text, locator: locatorHint ?? {}, knownChunk });
     setSelectionCopied(false);
+    if (isPhoneViewport()) {
+      setSelectionMenu(null);
+      setMobileSelectionActive(true);
+      return;
+    }
     const selection = window.getSelection();
     const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
     setSelectionMenu(firstLineRect ?? range?.getBoundingClientRect?.() ?? null);
@@ -732,12 +805,25 @@ function DocumentLearningWorkspace() {
       setEmbeddedImages((current) => [...current, { id: createUuid(), ...image }]),
   );
 
-  function attachSelectionToChat(translate = false, englishAction?: EnglishReadingAction) {
+  function cancelMobileSelection() {
+    window.getSelection()?.removeAllRanges();
+    setMobileSelectionActive(false);
+    setSelected(null);
+    setSelectionMenu(null);
+  }
+
+  function attachSelectionToChat(
+    translate = false,
+    englishAction?: EnglishReadingAction,
+    customPrompt?: string,
+  ) {
     const resolved = resolveSelection();
     if (!resolved) return;
     if (document.fullscreenElement?.matches('.file-preview-canvas[data-preview-kind="pdf"]')) void document.exitFullscreen?.().catch(() => toast.error(translateUi("无法退出全屏，请手动退出后查看对话", "Exit fullscreen manually to view the conversation.")));
     const evidence = resolved.evidence;
-    if (translate) {
+    if (customPrompt) {
+      setReaderQuestionSeed({ id: createUuid(), text: customPrompt });
+    } else if (translate) {
       setReaderQuestionSeed({ id: createUuid(), text: "请将所引用的论文原文翻译为中文，保留专业术语和原意。" });
     }
     if (englishAction) {
@@ -750,8 +836,15 @@ function DocumentLearningWorkspace() {
       ? [evidence, ...current.filter((item) => !sameSelection(item))]
       : current.some(sameSelection) ? current : [...current, evidence]);
     setSelectionMenu(null);
-    setMobilePane("chat");
-    setDesktopToolsOpen(true);
+    setMobileSelectionActive(false);
+    if (isPhoneViewport()) {
+      window.getSelection()?.removeAllRanges();
+      setMobileAiSnapIndex(0);
+      setMobileAiSheetOpen(true);
+    } else {
+      setMobilePane("chat");
+      setDesktopToolsOpen(true);
+    }
   }
 
   async function copySelection() {
@@ -771,14 +864,22 @@ function DocumentLearningWorkspace() {
     if (kind === "note") {
       setNoteDraft({ mark, isNew: true });
       setSelectionMenu(null);
+      setMobileSelectionActive(false);
     } else if (kind === "bookmark" ? toggleBookmark(mark.page, mark.text) : saveMarks(current => [...current, mark])) {
       setSelectionMenu(null);
+      setMobileSelectionActive(false);
+      if (isPhoneViewport()) {
+        window.getSelection()?.removeAllRanges();
+        if (kind === "highlight") toast.success(translateUi("已高亮选中内容", "Selection highlighted"));
+      }
     }
   }
 
   function goToMark(mark: ReaderMark) {
     changeReaderPage(mark.page);
     setMobilePane("reader");
+    setMobileMarksSheetOpen(false);
+    setMobileOutlineSheetOpen(false);
     setJumpTo({ rect: mark.rects[0] });
   }
 
@@ -913,6 +1014,12 @@ function DocumentLearningWorkspace() {
     setSearchParams(next);
     const page = hit.locator_json.page;
     if (typeof page === "number") changeReaderPage(page);
+    if (isPhoneViewport()) {
+      setMobileOutlineSheetOpen(false);
+      requestAnimationFrame(() =>
+        document.getElementById(`chunk-${hit.chunk_id}`)?.scrollIntoView({ block: "center", behavior: "smooth" }),
+      );
+    }
   }
 
   const fallbackHeader = (
@@ -920,26 +1027,28 @@ function DocumentLearningWorkspace() {
       className="document-learning-header z-20 flex items-center gap-2 border-b bg-background/95 px-3 py-2.5 backdrop-blur sm:gap-3 sm:px-4 sm:py-3"
       style={{ paddingTop: "max(0.625rem, env(safe-area-inset-top, 0px))" }}
     >
-      <Button
-        aria-label={translateUi("打开菜单", "Open menu")}
-        className="lg:hidden"
-        onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
-        size="icon-sm"
-        type="button"
-        variant="ghost"
-      >
-        <Menu className="size-4" />
-      </Button>
+      {!isPhone ? (
+        <Button
+          aria-label={translateUi("打开菜单", "Open menu")}
+          className="hidden md:inline-flex lg:hidden"
+          onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
+          size="icon-sm"
+          type="button"
+          variant="ghost"
+        >
+          <Menu className="size-4" />
+        </Button>
+      ) : null}
       <Button
         aria-label={returnToPreview ? translateUi("返回来源", "Back to source") : translateUi("返回资料库", "Back to library")}
-        className="gap-1.5"
+        className={isPhone ? "document-learning-mobile-back gap-0.5 px-1.5" : "gap-1.5"}
         onClick={returnToLibrary}
         size="sm"
         type="button"
         variant="ghost"
       >
-        <ArrowLeft className="size-4" />
-        <span>{returnToPreview ? translateUi("返回来源", "Back to source") : translateUi("返回资料库", "Back to library")}</span>
+        {isPhone ? <ChevronLeft className="size-5" /> : <ArrowLeft className="size-4" />}
+        <span>{isPhone ? translateUi("返回", "Back") : returnToPreview ? translateUi("返回来源", "Back to source") : translateUi("返回资料库", "Back to library")}</span>
       </Button>
     </header>
   );
@@ -1013,33 +1122,169 @@ function DocumentLearningWorkspace() {
   const outlineChunks = (chunks.data ?? []).filter((chunk) => !searchTerm ||
     normalizedSelection([chunk.locator, ...chunk.section_path, chunk.content].join(" ")).toLocaleLowerCase().includes(searchTerm));
 
+  const canHighlightSelected = Boolean(
+    isPdf &&
+      selected &&
+      typeof selected.locator.page === "number" &&
+      Array.isArray(selected.locator.bounding_rects) &&
+      selected.locator.bounding_rects.length > 0,
+  );
+  const mobileAiSheetState =
+    isPhone && mobileAiSheetOpen
+      ? mobileAiSnapIndex === 0
+        ? "half"
+        : "full"
+      : "closed";
+
+  const outlineLocatorItems = (
+    <>
+      {isPdf && pdfPageCount > 0 ? (
+        <div className="mb-3 space-y-1 text-xs text-muted-foreground">
+          <div>{translateUi("第", "No. ")} {pageNumber} / {pdfPageCount} {translateUi("页", " page")}</div>
+          <progress aria-label="论文阅读进度" className="h-1.5 w-full accent-primary" max={pdfPageCount} value={Math.min(visitedPages.length, pdfPageCount)} />
+        </div>
+      ) : null}
+      {isPdf ? <>
+        <Button size="xs" variant="ghost" aria-expanded={thumbnailsOpen} onClick={() => setThumbnailsOpen((open) => !open)}>页面缩略图</Button>
+        {thumbnailsOpen ? <div ref={setThumbnailHost} /> : null}
+      </> : null}
+      {(chunks.data?.length ?? 0) > 0 ? (
+        <input type="search" aria-label="搜索索引原文" placeholder="搜索索引原文" className="mb-2 w-full rounded border bg-background px-2 py-1.5 text-xs" value={outlineSearch} onChange={(event) => setOutlineSearch(event.target.value)} />
+      ) : null}
+      {searchTerm && outlineChunks.length === 0 ? <p role="status" className="p-2 text-xs text-muted-foreground">没有匹配内容</p> : null}
+      {!searchTerm && pdfOutline.length > 0 ? (
+        <nav aria-label="PDF 章节目录" className="mb-3 border-b pb-2">
+          {pdfOutline.map((entry, index) => (
+            <button type="button" key={index} title={entry.title} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-muted" onClick={() => {
+              changeReaderPage(entry.page);
+              setMobilePane("reader");
+              setMobileOutlineSheetOpen(false);
+              setJumpTo({ rect: entry.rect });
+            }}>
+              <span className="min-w-0 flex-1 truncate" style={{ paddingInlineStart: Math.min(entry.depth, 4) * 8 }}>{entry.title}</span>
+              <span className="tabular-nums text-muted-foreground">{entry.page}</span>
+            </button>
+          ))}
+        </nav>
+      ) : null}
+      <nav aria-label="文档内容定位" className="space-y-0.5">
+        {outlineChunks.map((chunk) => (
+          <button
+            className={cn(
+              "block w-full truncate rounded-md px-2 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
+              activeChunkId === chunk.id && "bg-primary/10 text-primary",
+            )}
+            key={chunk.id}
+            onClick={() => focusHit({
+              rank: chunk.ordinal,
+              score: 0,
+              chunk_id: chunk.id,
+              file_id: chunk.file_id,
+              document_revision_id: chunk.document_revision_id,
+              filename: file.original_name,
+              locator: chunk.locator,
+              locator_json: chunk.locator_json,
+              section_path: chunk.section_path,
+              quote: chunk.content,
+              content_hash: chunk.content_hash,
+            })}
+            title={`${chunkOutlineLabel(chunk)} · ${chunk.locator}`}
+            type="button"
+          >
+            <span className="mr-2 font-mono text-[10px]">{String(chunk.ordinal).padStart(2, "0")}</span>
+            {chunkOutlineLabel(chunk)}
+          </button>
+        ))}
+      </nav>
+      {!chunks.data?.length && indexRequired ? (
+        <p className="mt-3 text-[11px] leading-5 text-muted-foreground">
+          原文件仍可预览；建立索引后这里会显示可验证定位。
+        </p>
+      ) : null}
+    </>
+  );
+
+  const chatPanelElement = (
+    <DocumentChatPanel
+      compactHeader={isPhone}
+      embeddedImages={embeddedImages}
+      file={file}
+      onRemoveEmbeddedImage={(id) => setEmbeddedImages((current) => current.filter((image) => image.id !== id))}
+      onClearSelection={() => setAttached([])}
+      onRemoveSelection={(selection) => setAttached((current) => current.filter((item) => item !== selection))}
+      onLocateSelection={(selection) => {
+        const page = selection.locator.page;
+        if (typeof page !== "number" || !Number.isSafeInteger(page) || page < 1) return;
+        const rects = selection.locator.bounding_rects;
+        changeReaderPage(page);
+        if (isPhoneViewport()) {
+          setMobileAiSnapIndex(0);
+        } else {
+          setMobilePane("reader");
+        }
+        setJumpTo({ rect: Array.isArray(rects) ? rects[0] : undefined });
+      }}
+      onSessionChange={setChatSessionId}
+      selection={attachedSelections[0] ?? null}
+      additionalSelections={attachedSelections.slice(1)}
+      questionSeed={readerQuestionSeed}
+      sessionId={chatSessionId}
+      suggestions={fileQuestionSuggestions(capabilities)}
+      workspaceId={workspaceId}
+    />
+  );
+
   return (
     <div
       className="document-learning-page bg-background"
+      data-mobile-ai-sheet={mobileAiSheetState}
+      data-mobile-reader={isPhone ? "true" : undefined}
       data-surface={capabilities.surface}
       onPointerDownCapture={interruptMarkNavigation}
       onWheelCapture={interruptMarkNavigation}
       onKeyDownCapture={interruptMarkNavigation}
     >
-      <header className="document-learning-header z-20 flex flex-wrap items-center gap-2 border-b bg-background/95 px-3 py-2.5 backdrop-blur sm:gap-3 sm:px-4 sm:py-3">
+      <header
+        className={cn(
+          "document-learning-header z-20 flex items-center gap-2 border-b bg-background/95 px-3 py-2.5 backdrop-blur sm:gap-3 sm:px-4 sm:py-3",
+          isPhone ? "flex-nowrap document-learning-header--phone" : "flex-wrap",
+        )}
+      >
+        {!isPhone ? (
+          <Button
+            aria-label={translateUi("打开导航", "Open navigation")}
+            className="hidden md:inline-flex lg:hidden"
+            onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
+            size="icon-sm"
+            variant="ghost"
+          >
+            <Menu className="size-4" />
+          </Button>
+        ) : null}
         <Button
-          aria-label={translateUi("打开导航", "Open navigation")}
-          className="lg:hidden"
-          onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
-          size="icon-sm"
+          aria-label={returnToPreview ? "返回来源" : "返回资料库"}
+          className={isPhone ? "document-learning-mobile-back shrink-0 gap-0.5 px-1.5" : undefined}
+          onClick={returnToLibrary}
+          size={isPhone ? "sm" : "icon-sm"}
           variant="ghost"
         >
-          <Menu className="size-4" />
-        </Button>
-        <Button aria-label={returnToPreview ? "返回来源" : "返回资料库"} onClick={returnToLibrary} size="icon-sm" variant="ghost">
-          <ArrowLeft />
+          {isPhone ? (
+            <>
+              <ChevronLeft className="size-5" />
+              <span>{translateUi("返回", "Back")}</span>
+            </>
+          ) : (
+            <ArrowLeft />
+          )}
         </Button>
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-sm font-semibold">{file.original_name}</h1>
-          <p className="text-[11px] text-muted-foreground">{headerMeta}</p>
+          {!isPhone ? (
+            <p className="text-[11px] text-muted-foreground">{headerMeta}</p>
+          ) : null}
         </div>
         <Button aria-label="添加到会话" title="添加到会话" onClick={() => setSessionPickerOpen(true)} size="icon-sm" variant="ghost"><Paperclip className="size-4" /></Button>
-        {capabilities.outline ? (
+        {!isPhone && capabilities.outline ? (
           <Button
             aria-pressed={outlineOpen}
             className="doc-outline-toggle"
@@ -1051,31 +1296,36 @@ function DocumentLearningWorkspace() {
             {outlineOpen ? "隐藏目录" : "显示目录"}
           </Button>
         ) : null}
-        <Button aria-pressed={desktopToolsOpen} className="doc-tools-toggle" onClick={() => {
-          const open = !desktopToolsOpen;
-          setDesktopToolsOpen(open);
-          setMobilePane(open ? "chat" : "reader");
-        }} size="sm" variant={desktopToolsOpen ? "secondary" : "default"}>
-          <Sparkles className="size-3.5" />{desktopToolsOpen ? "收起对话" : translateUi("提问", "Ask")}
-        </Button>
-        {(savedBranches.data?.length ?? 0) > conceptBranches.length ? (
+        {!isPhone ? (
+          <Button aria-pressed={desktopToolsOpen} className="doc-tools-toggle" onClick={() => {
+            const open = !desktopToolsOpen;
+            setDesktopToolsOpen(open);
+            setMobilePane(open ? "chat" : "reader");
+          }} size="sm" variant={desktopToolsOpen ? "secondary" : "default"}>
+            <Sparkles className="size-3.5" />{desktopToolsOpen ? "收起对话" : translateUi("提问", "Ask")}
+          </Button>
+        ) : null}
+        {!isPhone && (savedBranches.data?.length ?? 0) > conceptBranches.length ? (
           <Button onClick={() => setDismissedBranches((current) => current.filter((id) => !savedBranches.data?.some((branch) => branch.id === id)))} size="sm" variant="ghost">
             重新打开概念分支
           </Button>
         ) : null}
-        {savedBranches.isError ? (
+        {!isPhone && savedBranches.isError ? (
           <Button onClick={() => void savedBranches.refetch()} size="sm" variant="ghost">
             重试加载概念分支
           </Button>
         ) : null}
         {file.parse_status !== "indexed" && !jobId && indexRequired ? (
-          <Button disabled={startJob.isPending} onClick={() => startJob.mutate()} size="sm">
+          <Button className="shrink-0" disabled={startJob.isPending} onClick={() => startJob.mutate()} size="sm">
             {startJob.isPending ? <LoaderCircle className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
             建立索引
           </Button>
         ) : null}
-        {markNotice ? <p role="status" className="w-full break-words text-xs text-muted-foreground [overflow-wrap:anywhere]" data-reader-mark-notice>{markNotice}</p> : null}
+        {!isPhone && markNotice ? <p role="status" className="w-full break-words text-xs text-muted-foreground [overflow-wrap:anywhere]" data-reader-mark-notice>{markNotice}</p> : null}
       </header>
+      {isPhone && markNotice ? (
+        <p role="status" className="border-b bg-muted/25 px-3 py-1.5 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]" data-reader-mark-notice>{markNotice}</p>
+      ) : null}
 
       {jobId && (!documentJob || jobIsActive) ? (
         <div className="border-b bg-muted/20 px-5 py-2">
@@ -1207,44 +1457,42 @@ function DocumentLearningWorkspace() {
         data-surface={capabilities.surface}
         data-tools-open={desktopToolsOpen}
       >
-        {/*
-          窄屏时这里是一条普通文档流里的轻量导航；宽屏由容器查询隐藏，
-          面板本身始终挂载，切换布局不会重建会话或丢掉草稿。
-        */}
-        <div aria-label="学习面板切换" className="document-pane-tabs" role="tablist">
-          {capabilities.outline ? (
+        {!isPhone ? (
+          <div aria-label="学习面板切换" className="document-pane-tabs" role="tablist">
+            {capabilities.outline ? (
+              <Button
+                aria-selected={mobilePane === "outline"}
+                onClick={() => setMobilePane("outline")}
+                role="tab"
+                size="sm"
+                variant={mobilePane === "outline" ? "secondary" : "ghost"}
+              >
+                <PanelLeft className="size-3.5" />定位
+              </Button>
+            ) : null}
             <Button
-              aria-selected={mobilePane === "outline"}
-              onClick={() => setMobilePane("outline")}
+              aria-selected={mobilePane === "reader"}
+              onClick={() => setMobilePane("reader")}
               role="tab"
               size="sm"
-              variant={mobilePane === "outline" ? "secondary" : "ghost"}
+              variant={mobilePane === "reader" ? "secondary" : "ghost"}
             >
-              <PanelLeft className="size-3.5" />定位
+              <BookOpenText className="size-3.5" />{fileViewerLabel(capabilities)}
             </Button>
-          ) : null}
-          <Button
-            aria-selected={mobilePane === "reader"}
-            onClick={() => setMobilePane("reader")}
-            role="tab"
-            size="sm"
-            variant={mobilePane === "reader" ? "secondary" : "ghost"}
-          >
-            <BookOpenText className="size-3.5" />{fileViewerLabel(capabilities)}
-          </Button>
-          <Button
-            aria-selected={mobilePane === "chat"}
-            onClick={() => setMobilePane("chat")}
-            role="tab"
-            size="sm"
-            variant={mobilePane === "chat" ? "secondary" : "ghost"}
-          >
-            <PanelRight className="size-3.5" />{translateUi("对话", "Chat")}
-          </Button>
-        </div>
+            <Button
+              aria-selected={mobilePane === "chat"}
+              onClick={() => setMobilePane("chat")}
+              role="tab"
+              size="sm"
+              variant={mobilePane === "chat" ? "secondary" : "ghost"}
+            >
+              <PanelRight className="size-3.5" />{translateUi("对话", "Chat")}
+            </Button>
+          </div>
+        ) : null}
 
         <div className="document-learning-body">
-          {capabilities.outline ? (
+          {!isPhone && capabilities.outline ? (
             <aside
               className="document-learning-outline"
               data-open={outlineOpen}
@@ -1252,12 +1500,6 @@ function DocumentLearningWorkspace() {
             >
               <div className="document-learning-outline__scroll">
                 <div className="mb-3 flex items-center gap-2 text-xs font-semibold"><BookOpenText className="size-4" />文档定位</div>
-                {isPdf && pdfPageCount > 0 ? (
-                  <div className="mb-3 space-y-1 text-xs text-muted-foreground">
-                    <div>{translateUi("第", "No. ")} {pageNumber} / {pdfPageCount} {translateUi("页", " page")}</div>
-                    <progress aria-label="论文阅读进度" className="h-1.5 w-full accent-primary" max={pdfPageCount} value={Math.min(visitedPages.length, pdfPageCount)} />
-                  </div>
-                ) : null}
                 {isPdf ? (
                   <div className="mb-3 border-b pb-2"><ReaderMarksPanel
                     key={fileId} sourceFile={file} marks={marks} currentPage={pageNumber} onNavigate={goToMark}
@@ -1267,67 +1509,16 @@ function DocumentLearningWorkspace() {
                     onRemove={mark => saveMarks(current => current.filter(item => item.id !== mark.id))}
                   /></div>
                 ) : null}
-                {isPdf ? <>
-                  <Button size="xs" variant="ghost" aria-expanded={thumbnailsOpen} onClick={() => setThumbnailsOpen((open) => !open)}>页面缩略图</Button>
-                  {thumbnailsOpen ? <div ref={setThumbnailHost} /> : null}
-                </> : null}
-                {(chunks.data?.length ?? 0) > 0 ? (
-                  <input type="search" aria-label="搜索索引原文" placeholder="搜索索引原文" className="mb-2 w-full rounded border bg-background px-2 py-1.5 text-xs" value={outlineSearch} onChange={(event) => setOutlineSearch(event.target.value)} />
-                ) : null}
-                {searchTerm && outlineChunks.length === 0 ? <p role="status" className="p-2 text-xs text-muted-foreground">没有匹配内容</p> : null}
-                {!searchTerm && pdfOutline.length > 0 ? (
-                  <nav aria-label="PDF 章节目录" className="mb-3 border-b pb-2">
-                    {pdfOutline.map((entry, index) => (
-                      <button type="button" key={index} title={entry.title} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-muted" onClick={() => {
-                        changeReaderPage(entry.page);
-                        setMobilePane("reader");
-                        setJumpTo({ rect: entry.rect });
-                      }}>
-                        <span className="min-w-0 flex-1 truncate" style={{ paddingInlineStart: Math.min(entry.depth, 4) * 8 }}>{entry.title}</span>
-                        <span className="tabular-nums text-muted-foreground">{entry.page}</span>
-                      </button>
-                    ))}
-                  </nav>
-                ) : null}
-                <nav aria-label="文档内容定位" className="space-y-0.5">
-                  {outlineChunks.map((chunk) => (
-                    <button
-                      className={cn(
-                        "block w-full truncate rounded-md px-2 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-                        activeChunkId === chunk.id && "bg-primary/10 text-primary",
-                      )}
-                      key={chunk.id}
-                      onClick={() => focusHit({
-                        rank: chunk.ordinal,
-                        score: 0,
-                        chunk_id: chunk.id,
-                        file_id: chunk.file_id,
-                        document_revision_id: chunk.document_revision_id,
-                        filename: file.original_name,
-                        locator: chunk.locator,
-                        locator_json: chunk.locator_json,
-                        section_path: chunk.section_path,
-                        quote: chunk.content,
-                        content_hash: chunk.content_hash,
-                      })}
-                      title={`${chunkOutlineLabel(chunk)} · ${chunk.locator}`}
-                      type="button"
-                    >
-                      <span className="mr-2 font-mono text-[10px]">{String(chunk.ordinal).padStart(2, "0")}</span>
-                      {chunkOutlineLabel(chunk)}
-                    </button>
-                  ))}
-                </nav>
-                {!chunks.data?.length && indexRequired ? (
-                  <p className="mt-3 text-[11px] leading-5 text-muted-foreground">
-                    原文件仍可预览；建立索引后这里会显示可验证定位。
-                  </p>
-                ) : null}
+                {outlineLocatorItems}
               </div>
             </aside>
           ) : null}
 
-          <main className="document-learning-main" data-pane-active={mobilePane === "reader"}>
+          <main
+            className="document-learning-main"
+            data-pane-active={isPhone || mobilePane === "reader"}
+            ref={readerMainRef}
+          >
           {originalUnavailable ? (
             <div className="flex flex-wrap items-center gap-3 border-b border-destructive/20 bg-destructive/5 px-5 py-3 text-xs" role="alert">
               <div className="min-w-0 flex-1">
@@ -1426,42 +1617,210 @@ function DocumentLearningWorkspace() {
           ) : null}
           </main>
 
-          <aside
-            aria-label="文档学习对话"
-            className="document-learning-chat-dock"
-            data-open={desktopToolsOpen}
-            data-pane-active={mobilePane === "chat"}
-          >
-            <div className="document-learning-chat-dock__inner">
-              <div className="document-learning-chat-dock__chat">
-                <DocumentChatPanel
-                  embeddedImages={embeddedImages}
-                  file={file}
-                  onRemoveEmbeddedImage={(id) => setEmbeddedImages((current) => current.filter((image) => image.id !== id))}
-                  onClearSelection={() => setAttached([])}
-                  onRemoveSelection={(selection) => setAttached((current) => current.filter((item) => item !== selection))}
-                  onLocateSelection={(selection) => {
-                    const page = selection.locator.page;
-                    if (typeof page !== "number" || !Number.isSafeInteger(page) || page < 1) return;
-                    const rects = selection.locator.bounding_rects;
-                    changeReaderPage(page);
-                    setMobilePane("reader");
-                    setJumpTo({ rect: Array.isArray(rects) ? rects[0] : undefined });
-                  }}
-                  onSessionChange={setChatSessionId}
-                  selection={attachedSelections[0] ?? null}
-                  additionalSelections={attachedSelections.slice(1)}
-                  questionSeed={readerQuestionSeed}
-                  sessionId={chatSessionId}
-                  suggestions={fileQuestionSuggestions(capabilities)}
-                  workspaceId={workspaceId}
-                />
+          {!isPhone ? (
+            <aside
+              aria-label="文档学习对话"
+              className="document-learning-chat-dock"
+              data-open={desktopToolsOpen}
+              data-pane-active={mobilePane === "chat"}
+            >
+              <div className="document-learning-chat-dock__inner">
+                <div className="document-learning-chat-dock__chat">
+                  {chatPanelElement}
+                </div>
               </div>
-            </div>
-          </aside>
+            </aside>
+          ) : null}
         </div>
       </div>
-      {selectionMenu && selected ? createPortal(
+
+      {isPhone ? (
+        <nav
+          aria-label={translateUi("阅读操作栏", "Reader actions")}
+          className="document-mobile-bottom-bar"
+          data-ios-lock-touch="true"
+        >
+          <div className="document-mobile-bottom-bar__left">
+            {capabilities.outline ? (
+              <Button
+                className="document-mobile-bottom-bar__action"
+                onClick={() => setMobileOutlineSheetOpen(true)}
+                size="sm"
+                type="button"
+                variant="ghost"
+              >
+                <ListTree className="size-4" />
+                <span>{translateUi("目录/定位", "Outline")}</span>
+              </Button>
+            ) : null}
+            {isPdf ? (
+              <Button
+                className="document-mobile-bottom-bar__action"
+                onClick={() => setMobileMarksSheetOpen(true)}
+                size="sm"
+                type="button"
+                variant="ghost"
+              >
+                <Bookmark className="size-4" />
+                <span>
+                  {translateUi("标记/摘录", "Marks")}
+                  {marks.length > 0 ? ` (${marks.length})` : ""}
+                </span>
+              </Button>
+            ) : null}
+          </div>
+          <Button
+            aria-expanded={mobileAiSheetOpen}
+            className="document-mobile-bottom-bar__ask rounded-full"
+            onClick={() => {
+              if (mobileAiSheetOpen) {
+                setMobileAiSheetOpen(false);
+              } else {
+                setMobileAiSnapIndex(0);
+                setMobileAiSheetOpen(true);
+              }
+            }}
+            size="sm"
+            type="button"
+            variant="default"
+          >
+            <Sparkles className="size-4" />
+            <span>{translateUi("问 AI", "Ask AI")}</span>
+            {attachedSelections.length > 0 ? (
+              <span className="document-mobile-bottom-bar__badge">
+                {attachedSelections.length}
+              </span>
+            ) : null}
+          </Button>
+        </nav>
+      ) : null}
+
+      {isPhone && capabilities.outline ? (
+        <MobileBottomSheet
+          bodyClassName="document-mobile-sheet__body"
+          className="document-mobile-outline-sheet"
+          initialSnapIndex={0}
+          modal
+          onOpenChange={setMobileOutlineSheetOpen}
+          open={mobileOutlineSheetOpen}
+          snapPoints={[0.55, 0.88]}
+          title={translateUi("目录与定位", "Outline & Locator")}
+        >
+          {outlineLocatorItems}
+        </MobileBottomSheet>
+      ) : null}
+
+      {isPhone && isPdf ? (
+        <MobileBottomSheet
+          bodyClassName="document-mobile-sheet__body"
+          className="document-mobile-marks-sheet"
+          initialSnapIndex={0}
+          modal
+          onOpenChange={setMobileMarksSheetOpen}
+          open={mobileMarksSheetOpen}
+          snapPoints={[0.55, 0.88]}
+          title={translateUi("标记与摘录", "Marks & Excerpts")}
+        >
+          <ReaderMarksPanel
+            key={fileId}
+            sourceFile={file}
+            marks={marks}
+            currentPage={pageNumber}
+            onNavigate={goToMark}
+            onToggleBookmark={() => toggleBookmark(pageNumber)}
+            onEditNote={(mark) => {
+              setMobileMarksSheetOpen(false);
+              setNoteDraft({ mark, isNew: false });
+            }}
+            onLinkNote={(mark) => {
+              setMobileMarksSheetOpen(false);
+              setGraphMark(mark);
+            }}
+            onRemove={(mark) => saveMarks((current) => current.filter((item) => item.id !== mark.id))}
+          />
+        </MobileBottomSheet>
+      ) : null}
+
+      {isPhone ? (
+        <MobileBottomSheet
+          activeSnapIndex={mobileAiSnapIndex}
+          ariaLabel={translateUi("AI 伴读", "AI companion")}
+          bodyClassName="document-mobile-ai-sheet__body"
+          className="document-mobile-ai-sheet"
+          headerRight={
+            <div className="flex items-center gap-1">
+              <Button
+                aria-label={
+                  mobileAiSnapIndex === 0
+                    ? translateUi("展开至高屏", "Expand to 85%")
+                    : translateUi("收起至半屏", "Collapse to 45%")
+                }
+                onClick={() => setMobileAiSnapIndex((current) => (current === 0 ? 1 : 0))}
+                size="icon-sm"
+                type="button"
+                variant="ghost"
+              >
+                {mobileAiSnapIndex === 0 ? (
+                  <Maximize2 className="size-4" />
+                ) : (
+                  <Minimize2 className="size-4" />
+                )}
+              </Button>
+              <Button
+                aria-label={translateUi("关闭 AI 伴读", "Close AI companion")}
+                onClick={() => setMobileAiSheetOpen(false)}
+                size="icon-sm"
+                type="button"
+                variant="ghost"
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+          }
+          initialSnapIndex={0}
+          modal={false}
+          onOpenChange={setMobileAiSheetOpen}
+          onSnapChange={setMobileAiSnapIndex}
+          open={mobileAiSheetOpen}
+          snapPoints={[0.45, 0.85]}
+          title={translateUi("AI 伴读", "AI Companion")}
+        >
+          {chatPanelElement}
+        </MobileBottomSheet>
+      ) : null}
+
+      {isPhone && mobileSelectionActive && selected ? (
+        <MobileReaderSelectionBar
+          canHighlight={canHighlightSelected}
+          onAskAi={() => attachSelectionToChat()}
+          onCancel={cancelMobileSelection}
+          onExplain={() =>
+            attachSelectionToChat(
+              false,
+              undefined,
+              translateUi(
+                "请结合原文解释这段选中内容的核心含义和背景。",
+                "Explain the core meaning and context of this selected passage.",
+              ),
+            )
+          }
+          onHighlight={() => markSelection("highlight")}
+          onSummarize={() =>
+            attachSelectionToChat(
+              false,
+              undefined,
+              translateUi(
+                "请简明总结这段选中内容的要点。",
+                "Summarize the key points of this selected passage concisely.",
+              ),
+            )
+          }
+          open
+          selectedText={selected.text}
+        />
+      ) : null}
+
+      {!isPhone && selectionMenu && selected ? createPortal(
         <div
           aria-label={translateUi("划词操作", "Selected text actions")}
           role="toolbar"
@@ -1518,14 +1877,26 @@ function DocumentLearningWorkspace() {
       <ReaderNoteDialog draft={noteDraft} onClose={() => setNoteDraft(undefined)}
         onSave={note => {
           if (!noteDraft || !saveNote(noteDraft.mark, note, noteDraft.isNew)) return false;
-          if (readerVocabularyContext(noteDraft.mark)) { setOutlineOpen(true); setMobilePane("outline"); }
+          if (readerVocabularyContext(noteDraft.mark)) {
+            if (isPhoneViewport()) {
+              setMobileMarksSheetOpen(true);
+            } else {
+              setOutlineOpen(true);
+              setMobilePane("outline");
+            }
+          }
           return true;
         }} />
       {graphMark ? <ReaderGraphDialog fileId={fileId} workspaceId={workspaceId} mark={graphMark} onClose={() => setGraphMark(undefined)} /> : null}
       {sessionPickerOpen ? <FileSessionPicker workspaceId={workspaceId} onClose={() => setSessionPickerOpen(false)} onPick={(id) => {
         setChatSessionId(id);
-        setDesktopToolsOpen(true);
-        setMobilePane("chat");
+        if (isPhoneViewport()) {
+          setMobileAiSnapIndex(0);
+          setMobileAiSheetOpen(true);
+        } else {
+          setDesktopToolsOpen(true);
+          setMobilePane("chat");
+        }
       }} /> : null}
       {conceptBranches.length ? (
         <ConceptBranchWorkspace

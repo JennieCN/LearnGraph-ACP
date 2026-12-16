@@ -11,7 +11,11 @@ import {
   FloatingSubmenuTrigger,
   GenerationConfigRows,
   keepMenuOpen,
+  ModelSelector,
+  ReasoningSelector,
+  ResponseModeSelector,
 } from "@/components/chat/generation-config";
+import { MobileBottomSheet } from "@/components/shared/mobile-bottom-sheet";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -25,6 +29,7 @@ import {
   summarizeAnswerTrace,
   type ModelSelectorGroup,
 } from "@/lib/generation-config";
+import { useIsPhoneViewport } from "@/lib/mobile-shell";
 import type { ResponseMode, ThinkingMode } from "@/lib/session-composer-prefs";
 import type { UnknownRecord } from "@/types/common";
 import "./retry-answer-menu.css";
@@ -35,11 +40,29 @@ export function RetryAnswerMenu({
   open,
   onOpenChange,
 }: {
-  children: ReactNode;
+  children?: ReactNode;
   content: ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const isPhone = useIsPhoneViewport();
+  if (isPhone) {
+    return (
+      <>
+        {children}
+        <MobileBottomSheet
+          ariaLabel={translateUi("重新生成", "Regenerate")}
+          bodyClassName="px-4 pb-5 pt-2"
+          onOpenChange={onOpenChange}
+          open={open}
+          snapPoints={[0.72, 0.92]}
+          title={translateUi("重新生成", "Regenerate")}
+        >
+          {content}
+        </MobileBottomSheet>
+      </>
+    );
+  }
   return (
     <DropdownMenu modal={false} open={open} onOpenChange={onOpenChange}>
       <DropdownMenuTrigger asChild>{children}</DropdownMenuTrigger>
@@ -105,11 +128,109 @@ export function RetryMenuSettings({
   onDomainsChange?: (value: string) => void;
 }) {
   useUiLocale();
+  const isPhone = useIsPhoneViewport();
   const effectiveSearch = webSearch && canSearch;
   const summary = summarizeAnswerTrace(previousAnswerTrace, groups);
   const directRetryEnabled =
     canDirectRetry ?? (canRetry && !summary.recordedModelMissing);
   const previousModelLabel = summary.recordedModelId || translateUi("模型未知", "Unknown model");
+  const nonOffThinkingModes = thinkingModes.filter((mode) => mode !== "off");
+  const hasThinkingModes = nonOffThinkingModes.length > 0;
+
+  if (isPhone) {
+    return (
+      <div className="flex flex-col gap-3">
+        <button
+          className="flex w-full items-start gap-3 rounded-xl border border-border/80 bg-muted/40 px-3.5 py-3 text-left transition-colors active:bg-muted disabled:opacity-45"
+          disabled={!directRetryEnabled}
+          onClick={onDirectRetry ?? onRetry}
+          type="button"
+        >
+          <RefreshCcw className="mt-0.5 size-4 shrink-0" />
+          <span className="grid min-w-0 gap-0.5">
+            <span className="text-sm font-semibold text-foreground">{translateUi("直接重新生成", "Regenerate now")}</span>
+            <span className="text-xs text-muted-foreground">
+              {translateUi("沿用上次：", "Previous: ")}{previousModelLabel}
+              {summary.recordedModelMissing ? translateUi("（当前不可用）", "(Currently unavailable)") : ""} · {summary.searchLabel}
+            </span>
+          </span>
+        </button>
+
+        <div className="space-y-2.5 rounded-xl border border-border/70 p-3">
+          <div className="space-y-1">
+            <p className="text-xs font-medium text-muted-foreground">
+              {translateUi("响应模式", "Response mode")}
+            </p>
+            <ResponseModeSelector
+              variant="inline"
+              value={responseMode}
+              onChange={onModeChange}
+              supportsAgent={supportsAgent}
+              hasThinkingModes={hasThinkingModes}
+              thinkingRequired={thinkingRequired}
+            />
+          </div>
+          <ReasoningSelector
+            responseMode={responseMode}
+            thinkingMode={thinkingMode}
+            thinkingModes={nonOffThinkingModes}
+            thinkingRequired={thinkingRequired}
+            onChange={onThinkingChange}
+          />
+          <button
+            aria-checked={effectiveSearch}
+            className="flex min-h-11 w-full items-center gap-2 rounded-xl px-1 text-left text-sm disabled:opacity-45"
+            disabled={!canSearch}
+            onClick={() => onSearchChange(!effectiveSearch)}
+            role="switch"
+            type="button"
+          >
+            <Globe className="size-4 text-muted-foreground" />
+            <span className="flex-1">{translateUi("联网搜索", "Web search")}</span>
+            <span className="text-xs text-muted-foreground">
+              {effectiveSearch ? translateUi("开启", "On") : translateUi("关闭", "Off")}
+            </span>
+          </button>
+          {effectiveSearch && onDomainsChange ? (
+            <div className="space-y-1">
+              <label htmlFor="retry-allowed-domains" className="text-xs text-muted-foreground">
+                {translateUi("限定来源域名（可选）", "Restrict source domains (optional)")}
+              </label>
+              <Input
+                id="retry-allowed-domains"
+                className="h-9 text-sm"
+                placeholder={translateUi("例如：react.dev, python.org", "For example: react.dev, python.org")}
+                value={allowedDomains}
+                onChange={(event) => onDomainsChange(event.target.value)}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        <ModelSelector
+          groups={groups}
+          providerId={providerId}
+          modelId={modelId}
+          onSelect={onModelChange}
+          onManageModels={onConfigure}
+          onRefreshModels={onRefreshModels}
+          modelError={modelError}
+          variant="list"
+          listClassName="max-h-52"
+        />
+
+        <button
+          data-slot="retry-custom-submit"
+          disabled={!canRetry}
+          onClick={onRetry}
+          type="button"
+          className="retry-custom-submit flex min-h-11 w-full items-center justify-center rounded-xl bg-foreground px-4 py-2.5 text-sm font-medium text-background disabled:opacity-45"
+        >
+          {translateUi("使用当前配置重新生成", "Regenerate with these settings")}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <FloatingMenuContent

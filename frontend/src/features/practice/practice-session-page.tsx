@@ -36,6 +36,7 @@ import { Progress } from "@/components/ui/progress";
 import { ExerciseResponseInput, ExerciseRichText } from "@/features/learning/exercise-cards";
 import { questionTypeLabel } from "@/features/learning/exercise-labels";
 import { useAuth } from "@/features/auth/auth-context-value";
+import { isPhoneViewport, markMobileBackNavigation } from "@/lib/mobile-shell";
 import { workspaceQueryKey } from "@/lib/query-keys";
 import type { PracticeAnswerResult, PracticeReveal } from "@/types/practice";
 import { GraphNodeLink, PracticeModelSettingLink } from "./practice-shared";
@@ -178,6 +179,7 @@ export function PracticeSessionPage() {
       ]);
       if (abandon) {
         toast.message("已退出本次练习，作答记录会保留");
+        if (isPhoneViewport()) markMobileBackNavigation();
         navigate(`/w/${workspaceId}/practice`);
         return;
       }
@@ -248,7 +250,7 @@ export function PracticeSessionPage() {
     : Boolean(answer.trim());
 
   return (
-    <PageFrame className="max-w-[880px] pb-40 sm:pb-24">
+    <PageFrame className="max-w-[880px] pb-40 md:pb-24">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-xs font-semibold uppercase tracking-[0.18em] text-primary">
@@ -469,7 +471,10 @@ export function PracticeSessionPage() {
             ) : null}
           </Surface>
 
-          <div className="fixed inset-x-0 bottom-0 z-30 border-t bg-background/95 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-3 backdrop-blur sm:static sm:border-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none">
+          <div
+            className="fixed inset-x-0 bottom-0 z-30 border-t bg-background/95 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] pt-3 backdrop-blur md:static md:border-0 md:bg-transparent md:p-0 md:backdrop-blur-none"
+            data-ios-lock-touch="true"
+          >
             <div className="mx-auto flex w-full max-w-[880px] flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 {!feedback ? (
@@ -557,7 +562,12 @@ export function PracticeSessionPage() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>继续练习</AlertDialogCancel>
-            <AlertDialogAction onClick={() => navigate(`/w/${workspaceId}/practice`)}>
+            <AlertDialogAction
+              onClick={() => {
+                if (isPhoneViewport()) markMobileBackNavigation();
+                navigate(`/w/${workspaceId}/practice`);
+              }}
+            >
               保存并退出
             </AlertDialogAction>
             <AlertDialogAction

@@ -3,11 +3,16 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
   Files,
   GraduationCap,
-  Menu,
   MessageSquareText,
   Network,
 } from "lucide-react";
 import { tx as translateUi, useI18n as useUiLocale } from "@/lib/i18n";
+import {
+  getMobileTabId,
+  isMobilePrimaryTabPath,
+  type MobileTabId,
+} from "@/lib/mobile-shell";
+import { haptic } from "@/lib/native-bridge";
 import { cn } from "@/lib/utils";
 
 const EDITABLE_SELECTOR =
@@ -19,32 +24,40 @@ function isEditableElement(target: EventTarget | null): boolean {
   return target.matches(EDITABLE_SELECTOR);
 }
 
+/**
+ * Paradigm-A visibility contract:
+ * The 4-tab bottom bar is shown ONLY on the 4 primary tab pages
+ * (`/w/:wid/chats`, `/graphs`, `/practice`, `/sources`) and hides whenever
+ * the user enters any secondary detail route or opens the soft keyboard.
+ */
 export function shouldHideMobileTabBar({
-  isSettings,
-  isChat,
+  isSettings = false,
+  isChat = false,
   keyboardOpen,
   pathname,
   isPracticeSession,
   isDocumentReader,
 }: {
-  isSettings: boolean;
-  isChat: boolean;
+  isSettings?: boolean;
+  isChat?: boolean;
   keyboardOpen: boolean;
   pathname?: string;
   isPracticeSession?: boolean;
   isDocumentReader?: boolean;
 }): boolean {
-  // Chat pages anchor their composer directly to the bottom safe area (like
-  // native iOS chat apps), and practice sessions / document reader run in an
-  // immersive full-height layout, so the tab bar stays hidden there and never
-  // covers action bars or fights the iOS keyboard.
-  const isImmersiveRoute =
+  if (
+    isSettings ||
+    isChat ||
+    keyboardOpen ||
     Boolean(isPracticeSession) ||
-    Boolean(isDocumentReader) ||
-    (typeof pathname === "string" &&
-      (pathname.includes("/practice/session/") ||
-        pathname.includes("/documents/")));
-  return isSettings || isChat || keyboardOpen || isImmersiveRoute;
+    Boolean(isDocumentReader)
+  ) {
+    return true;
+  }
+  if (typeof pathname === "string" && pathname.length > 0) {
+    return !isMobilePrimaryTabPath(pathname);
+  }
+  return false;
 }
 
 /**
@@ -80,9 +93,6 @@ export function useMobileKeyboardVisibility(): boolean {
         window.innerHeight,
         document.documentElement.clientHeight,
       );
-      // Do NOT add vp.offsetTop here: iOS Safari pans offsetTop > 0 while the
-      // keyboard is open, which previously made (vp.height + vp.offsetTop)
-      // equal layoutHeight and falsely reported the keyboard as closed.
       viewportOpen = layoutHeight - vp.height > 120;
       sync();
     };
@@ -127,46 +137,100 @@ export function useMobileKeyboardVisibility(): boolean {
   return keyboardOpen;
 }
 
+function resolveTabScrollContainer(tabId: MobileTabId): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  if (tabId === "chats") {
+    return (
+      document.querySelector<HTMLElement>('[data-mobile-primary-scroll="chats"]') ??
+      document.querySelector<HTMLElement>(".workspace-main")
+    );
+  }
+  if (tabId === "sources") {
+    return (
+      document.querySelector<HTMLElement>(".file-library-scroll") ??
+      document.querySelector<HTMLElement>(".workspace-main")
+    );
+  }
+  return document.querySelector<HTMLElement>(".workspace-main");
+}
+
+function scrollTabContainerToTop(tabId: MobileTabId): void {
+  const scroller = resolveTabScrollContainer(tabId);
+  if (!scroller) return;
+  if (typeof scroller.scrollTo === "function") {
+    try {
+      scroller.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    } catch {
+      // Fall through to direct assignment in jsdom / legacy browsers.
+    }
+  }
+  scroller.scrollTop = 0;
+}
+
 export interface MobileTabBarProps {
   workspaceId: string;
-  activeChatSessionId?: string | null;
-  moreOpen: boolean;
   hidden?: boolean;
-  onToggleMore: () => void;
+  /** Optional scroll-to-top override when re-tapping the currently active tab. */
+  onReselectTab?: (tabId: MobileTabId) => void;
 }
 
 export function MobileTabBar({
   workspaceId,
-  activeChatSessionId,
-  moreOpen,
   hidden = false,
-  onToggleMore,
+  onReselectTab,
 }: MobileTabBarProps) {
   useUiLocale();
   const { pathname } = useLocation();
   const navigate = useNavigate();
 
   const base = `/w/${workspaceId}`;
-  const chatTarget =
-    activeChatSessionId && activeChatSessionId !== "new"
-      ? `${base}/chat/${activeChatSessionId}`
-      : `${base}/chat/new`;
+  const activeTab = getMobileTabId(pathname);
 
-  const isChatActive = !moreOpen && pathname.includes("/chat/");
-  const isGraphsActive =
-    !moreOpen &&
-    (pathname.includes("/graphs") || pathname.includes("/capabilities"));
-  const isPracticeActive = !moreOpen && pathname.includes("/practice");
-  const isSourcesActive =
-    !moreOpen &&
-    (pathname.includes("/sources") || pathname.includes("/documents/"));
-  const isMoreActive =
-    moreOpen ||
-    (!isChatActive && !isGraphsActive && !isPracticeActive && !isSourcesActive);
+  const tabs: Array<{
+    id: MobileTabId;
+    label: string;
+    path: string;
+    icon: typeof MessageSquareText;
+  }> = [
+    {
+      id: "chats",
+      label: translateUi("对话", "Chats"),
+      path: `${base}/chats`,
+      icon: MessageSquareText,
+    },
+    {
+      id: "graphs",
+      label: translateUi("图谱", "Graphs"),
+      path: `${base}/graphs`,
+      icon: Network,
+    },
+    {
+      id: "practice",
+      label: translateUi("练习", "Practice"),
+      path: `${base}/practice`,
+      icon: GraduationCap,
+    },
+    {
+      id: "sources",
+      label: translateUi("资料", "Sources"),
+      path: `${base}/sources`,
+      icon: Files,
+    },
+  ];
 
-  const navigateTab = (target: string) => {
-    if (moreOpen) onToggleMore();
-    if (pathname !== target) navigate(target);
+  const handleSelectTab = (tabId: MobileTabId, targetPath: string) => {
+    if (activeTab === tabId) {
+      haptic(1);
+      if (onReselectTab) {
+        onReselectTab(tabId);
+      } else {
+        scrollTabContainerToTop(tabId);
+      }
+      return;
+    }
+    haptic(1);
+    navigate(targetPath);
   };
 
   return (
@@ -174,78 +238,27 @@ export function MobileTabBar({
       aria-hidden={hidden || undefined}
       aria-label={translateUi("底部主导航", "Bottom primary navigation")}
       className={cn("mobile-tab-bar", hidden && "is-hidden")}
+      data-ios-lock-touch="true"
       data-mobile-tab-bar-state={hidden ? "hidden" : "visible"}
     >
-      <button
-        aria-current={isChatActive ? "page" : undefined}
-        className={cn("mobile-tab-bar__item", isChatActive && "is-active")}
-        data-tab-id="chat"
-        onClick={() => navigateTab(chatTarget)}
-        tabIndex={hidden ? -1 : 0}
-        type="button"
-      >
-        <MessageSquareText aria-hidden="true" className="mobile-tab-bar__icon" />
-        <span className="mobile-tab-bar__label">
-          {translateUi("对话", "Chat")}
-        </span>
-      </button>
-
-      <button
-        aria-current={isGraphsActive ? "page" : undefined}
-        className={cn("mobile-tab-bar__item", isGraphsActive && "is-active")}
-        data-tab-id="graphs"
-        onClick={() => navigateTab(`${base}/graphs`)}
-        tabIndex={hidden ? -1 : 0}
-        type="button"
-      >
-        <Network aria-hidden="true" className="mobile-tab-bar__icon" />
-        <span className="mobile-tab-bar__label">
-          {translateUi("图谱", "Graphs")}
-        </span>
-      </button>
-
-      <button
-        aria-current={isPracticeActive ? "page" : undefined}
-        className={cn("mobile-tab-bar__item", isPracticeActive && "is-active")}
-        data-tab-id="practice"
-        onClick={() => navigateTab(`${base}/practice`)}
-        tabIndex={hidden ? -1 : 0}
-        type="button"
-      >
-        <GraduationCap aria-hidden="true" className="mobile-tab-bar__icon" />
-        <span className="mobile-tab-bar__label">
-          {translateUi("练习", "Practice")}
-        </span>
-      </button>
-
-      <button
-        aria-current={isSourcesActive ? "page" : undefined}
-        className={cn("mobile-tab-bar__item", isSourcesActive && "is-active")}
-        data-tab-id="sources"
-        onClick={() => navigateTab(`${base}/sources`)}
-        tabIndex={hidden ? -1 : 0}
-        type="button"
-      >
-        <Files aria-hidden="true" className="mobile-tab-bar__icon" />
-        <span className="mobile-tab-bar__label">
-          {translateUi("资料", "Sources")}
-        </span>
-      </button>
-
-      <button
-        aria-expanded={moreOpen}
-        aria-label={translateUi("更多", "More")}
-        className={cn("mobile-tab-bar__item", isMoreActive && "is-active")}
-        data-tab-id="more"
-        onClick={onToggleMore}
-        tabIndex={hidden ? -1 : 0}
-        type="button"
-      >
-        <Menu aria-hidden="true" className="mobile-tab-bar__icon" />
-        <span className="mobile-tab-bar__label">
-          {translateUi("更多", "More")}
-        </span>
-      </button>
+      {tabs.map((tab) => {
+        const Icon = tab.icon;
+        const isActive = activeTab === tab.id;
+        return (
+          <button
+            aria-current={isActive ? "page" : undefined}
+            className={cn("mobile-tab-bar__item", isActive && "is-active")}
+            data-tab-id={tab.id}
+            key={tab.id}
+            onClick={() => handleSelectTab(tab.id, tab.path)}
+            tabIndex={hidden ? -1 : 0}
+            type="button"
+          >
+            <Icon aria-hidden="true" className="mobile-tab-bar__icon" />
+            <span className="mobile-tab-bar__label">{tab.label}</span>
+          </button>
+        );
+      })}
     </nav>
   );
 }

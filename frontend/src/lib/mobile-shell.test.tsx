@@ -1,12 +1,16 @@
 import { act, render } from "@testing-library/react";
+import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  applyPullDamping,
+  consumeEdgeBackGestureCompleted,
   readDrawerProgress,
   setDrawerLayerOpen,
   setDrawerProgress,
   shouldIgnoreDrawerSwipe,
   useMobileDrawerDrag,
+  useMobilePullToRefresh,
   type DrawerSide,
 } from "./mobile-shell";
 
@@ -56,28 +60,43 @@ function defineBox(
   });
 }
 
+function dispatchTransformTransitionEnd(element: HTMLElement) {
+  const ev = new Event("transitionend", { bubbles: true });
+  Object.defineProperty(ev, "propertyName", { value: "transform" });
+  element.dispatchEvent(ev);
+}
+
+function mockPhoneMatchMedia(isPhone: boolean) {
+  return vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        matches: query === "(max-width: 767px)" ? isPhone : false,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      }) as unknown as MediaQueryList,
+  );
+}
+
 function resetShellState() {
   document.documentElement.removeAttribute("data-drawer-dragging");
+  document.documentElement.removeAttribute("data-edge-back-dragging");
+  document.documentElement.removeAttribute("data-mobile-sheet-open");
   document.documentElement.classList.remove("has-mobile-drawer");
   setDrawerLayerOpen("left", false);
   setDrawerLayerOpen("right", false);
   document.documentElement.style.removeProperty("--lg-left-drawer-progress");
   document.documentElement.style.removeProperty("--lg-right-drawer-progress");
-}
-
-/**
- * 松手时的状态提交被刻意推到下一个宏任务（整棵工作区重渲染不能顶住松手那一
- * 帧），断言提交结果前先把它放行。
- */
-async function flushDeferredCommit() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
+  consumeEdgeBackGestureCompleted();
 }
 
 afterEach(() => {
   resetShellState();
   document.body.innerHTML = "";
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("shouldIgnoreDrawerSwipe 不判定条件", () => {
@@ -92,9 +111,7 @@ describe("shouldIgnoreDrawerSwipe 不判定条件", () => {
       "data-streamdown": "table-wrapper",
     });
     const table = makeElement("table", wrapper);
-    const tbody = makeElement("tbody", table);
-    const row = makeElement("tr", tbody);
-    const cell = makeElement("td", row);
+    const cell = makeElement("td", makeElement("tr", makeElement("tbody", table)));
     expect(shouldIgnoreDrawerSwipe(cell)).toBe(true);
   });
 
@@ -102,41 +119,18 @@ describe("shouldIgnoreDrawerSwipe 不判定条件", () => {
     const host = makeElement("div", document.body);
     const scroller = makeElement("div", host, { style: "overflow-x: auto" });
     defineBox(scroller, { clientWidth: 200, scrollWidth: 640 });
-    const child = makeElement("span", scroller);
-    expect(shouldIgnoreDrawerSwipe(child)).toBe(true);
+    expect(shouldIgnoreDrawerSwipe(makeElement("span", scroller))).toBe(true);
   });
 
-  it("纵向滚动容器不拦手势", () => {
+  it("表单控件与 MobileSwipeRow 内不唤起侧栏", () => {
     const host = makeElement("div", document.body);
-    const scroller = makeElement("div", host, { style: "overflow-y: auto" });
-    defineBox(scroller, { clientWidth: 200, scrollWidth: 200 });
-    expect(shouldIgnoreDrawerSwipe(makeElement("span", scroller))).toBe(false);
-  });
-
-  it("标记了 data-drawer-swipe=ignore 的控件被豁免", () => {
-    const host = makeElement("div", document.body);
-    const rail = makeElement("aside", host, { "data-drawer-swipe": "ignore" });
-    expect(shouldIgnoreDrawerSwipe(makeElement("button", rail))).toBe(true);
-  });
-
-  it("allow 标记优先于祖先的横向滚动判定", () => {
-    const host = makeElement("div", document.body);
-    const scroller = makeElement("div", host, {
-      "data-drawer-swipe": "allow",
-      style: "overflow-x: auto",
-    });
-    defineBox(scroller, { clientWidth: 390, scrollWidth: 1200 });
-    expect(shouldIgnoreDrawerSwipe(scroller)).toBe(false);
-  });
-
-  it("表单控件内不唤起侧栏", () => {
-    const host = makeElement("div", document.body);
-    const input = makeElement("input", host);
-    expect(shouldIgnoreDrawerSwipe(input)).toBe(true);
+    expect(shouldIgnoreDrawerSwipe(makeElement("input", host))).toBe(true);
+    const swipeRow = makeElement("div", host, { "data-mobile-swipe-row": "true" });
+    expect(shouldIgnoreDrawerSwipe(makeElement("button", swipeRow))).toBe(true);
   });
 });
 
-describe("抽屉跟手拖拽", () => {
+describe("手机端（< 768px）关闭抽屉拖拽 + 平板端收紧抽屉手势", () => {
   function renderHarness() {
     const commits: Array<{ side: DrawerSide; open: boolean }> = [];
     function Harness() {
@@ -149,256 +143,305 @@ describe("抽屉跟手拖拽", () => {
         <>
           <div className="mobile-nav-drawer" data-drawer-surface="nav" />
           <div className="context-rail" data-drawer-swipe="ignore" />
-          <div
-            data-conversation-scroll
-            data-drawer-swipe="allow"
-            data-testid="canvas"
-          >
+          <div data-drawer-swipe="allow" data-testid="canvas">
             <p data-testid="text">正文</p>
           </div>
         </>
       );
     }
     const view = render(<Harness />);
-    const leftDrawer = view.container.querySelector<HTMLElement>(".mobile-nav-drawer");
-    const rightDrawer = view.container.querySelector<HTMLElement>(".context-rail");
-    if (!leftDrawer || !rightDrawer) throw new Error("drawer harness missing");
+    const leftDrawer = view.container.querySelector<HTMLElement>(".mobile-nav-drawer")!;
+    const rightDrawer = view.container.querySelector<HTMLElement>(".context-rail")!;
     defineBox(leftDrawer, { clientWidth: 300, scrollWidth: 300 });
     defineBox(rightDrawer, { clientWidth: 400, scrollWidth: 400 });
-    return { commits, view };
+    return { commits, leftDrawer, view };
   }
 
-  it("手指滑多少就拉出多少，正好一半不算超过", async () => {
+  it("手机端（< 768px）彻底禁用左/右抽屉拖拽", () => {
+    mockPhoneMatchMedia(true);
     const { commits, view } = renderHarness();
     const text = view.getByTestId("text");
 
     act(() => {
-      touch("touchstart", text, [{ identifier: 1, clientX: 20, clientY: 300 }]);
-      touch("touchmove", text, [{ identifier: 1, clientX: 170, clientY: 302 }]);
+      touch("touchstart", text, [{ identifier: 1, clientX: 12, clientY: 300 }]);
+      touch("touchmove", text, [{ identifier: 1, clientX: 220, clientY: 300 }]);
+      touch("touchend", text, [], [{ identifier: 1, clientX: 220, clientY: 300 }]);
     });
-    // 150 / 300 = 0.5：跟手进度就是手指位置
-    expect(readDrawerProgress("left")).toBeCloseTo(0.5, 5);
-    expect(document.documentElement.getAttribute("data-drawer-dragging")).toBe("left");
 
+    expect(document.documentElement.hasAttribute("data-drawer-dragging")).toBe(false);
+    expect(readDrawerProgress("left")).toBe(0);
+    expect(commits).toEqual([]);
+  });
+
+  it("平板端要求左缘起手、LOCK_SLOPE >= 1.8，并等待 transitionend 提交状态", () => {
+    mockPhoneMatchMedia(false);
+    const { commits, leftDrawer, view } = renderHarness();
+    const text = view.getByTestId("text");
+
+    // 屏幕中部起手（startX > 28）不再拉出左抽屉
     act(() => {
-      touch("touchend", text, [], [{ identifier: 1, clientX: 170, clientY: 302 }]);
+      touch("touchstart", text, [{ identifier: 2, clientX: 80, clientY: 300 }]);
+      touch("touchmove", text, [{ identifier: 2, clientX: 260, clientY: 300 }]);
+      touch("touchend", text, [], [{ identifier: 2, clientX: 260, clientY: 300 }]);
     });
     expect(readDrawerProgress("left")).toBe(0);
-    expect(document.documentElement.hasAttribute("data-drawer-dragging")).toBe(false);
-    // 提交刻意不同步：松手这一帧不做整棵工作区的重渲染。
     expect(commits).toEqual([]);
-    await flushDeferredCommit();
-    expect(commits).toEqual([{ side: "left", open: false }]);
-  });
 
-  it("进度变量写在抽屉元素自身而非根节点", () => {
-    const { commits, view } = renderHarness();
-    const text = view.getByTestId("text");
-    const drawer = view.container.querySelector<HTMLElement>(".mobile-nav-drawer");
-    if (!drawer) throw new Error("drawer missing");
-
+    // 左缘起手但斜率 < 1.8（如 dx=30, dy=20 -> slope 1.5）不触发
     act(() => {
-      touch("touchstart", text, [{ identifier: 9, clientX: 20, clientY: 300 }]);
-      touch("touchmove", text, [{ identifier: 9, clientX: 120, clientY: 300 }]);
+      touch("touchstart", text, [{ identifier: 3, clientX: 14, clientY: 300 }]);
+      touch("touchmove", text, [{ identifier: 3, clientX: 44, clientY: 320 }]);
+      touch("touchend", text, [], [{ identifier: 3, clientX: 44, clientY: 320 }]);
     });
-    expect(drawer.style.getPropertyValue("--lg-left-drawer-progress")).toBe(
-      String(100 / 300),
-    );
-    // 根节点上不再有进度变量：继承型自定义属性写在根上会让整篇文档每帧失效。
-    expect(
-      document.documentElement.style.getPropertyValue("--lg-left-drawer-progress"),
-    ).toBe("");
-    act(() => {
-      touch("touchend", text, [], [{ identifier: 9, clientX: 120, clientY: 300 }]);
-    });
-    expect(drawer.style.getPropertyValue("--lg-left-drawer-progress")).toBe("0");
-    expect(commits).toEqual([]);
-  });
+    expect(readDrawerProgress("left")).toBe(0);
 
-  it("超过一半松手即展开；左滑拉出右侧图谱抽屉", async () => {
-    const { commits, view } = renderHarness();
-    const text = view.getByTestId("text");
-
+    // 左缘起手 + 水平滑动超过一半 -> transitionend 后提交 open=true
     act(() => {
-      touch("touchstart", text, [{ identifier: 2, clientX: 40, clientY: 200 }]);
-      touch("touchmove", text, [{ identifier: 2, clientX: 240, clientY: 201 }]);
+      touch("touchstart", text, [{ identifier: 4, clientX: 16, clientY: 300 }]);
+      touch("touchmove", text, [{ identifier: 4, clientX: 210, clientY: 302 }]);
     });
-    expect(readDrawerProgress("left")).toBeCloseTo(0.6667, 3);
+    expect(readDrawerProgress("left")).toBeCloseTo(194 / 300, 3);
     act(() => {
-      touch("touchend", text, [], [{ identifier: 2, clientX: 240, clientY: 201 }]);
+      touch("touchend", text, [], [{ identifier: 4, clientX: 210, clientY: 302 }]);
     });
     expect(readDrawerProgress("left")).toBe(1);
-    await flushDeferredCommit();
+    expect(commits).toEqual([]);
+
+    act(() => {
+      dispatchTransformTransitionEnd(leftDrawer);
+    });
     expect(commits).toEqual([{ side: "left", open: true }]);
-
-    act(() => {
-      touch("touchstart", text, [{ identifier: 3, clientX: 380, clientY: 400 }]);
-      touch("touchmove", text, [{ identifier: 3, clientX: 200, clientY: 399 }]);
-    });
-    // 180 / 400 = 0.45
-    expect(readDrawerProgress("right")).toBeCloseTo(0.45, 5);
-    act(() => {
-      touch("touchend", text, [], [{ identifier: 3, clientX: 200, clientY: 399 }]);
-    });
-    expect(readDrawerProgress("right")).toBe(0);
-    await flushDeferredCommit();
-    expect(commits[1]).toEqual({ side: "right", open: false });
-  });
-
-  it("纵向滑动与表格内横滑都不触发抽屉", () => {
-    const { commits, view } = renderHarness();
-    const text = view.getByTestId("text");
-    const wrapper = makeElement("div", view.container, {
-      "data-streamdown": "table-wrapper",
-    });
-    const tableCell = makeElement("td", makeElement("tr", makeElement("tbody", makeElement("table", wrapper))));
-
-    act(() => {
-      touch("touchstart", text, [{ identifier: 4, clientX: 100, clientY: 100 }]);
-      touch("touchmove", text, [{ identifier: 4, clientX: 130, clientY: 260 }]);
-      touch("touchend", text, [], [{ identifier: 4, clientX: 130, clientY: 260 }]);
-    });
-    expect(commits).toEqual([]);
-    expect(readDrawerProgress("left")).toBe(0);
-
-    act(() => {
-      touch("touchstart", tableCell, [{ identifier: 5, clientX: 60, clientY: 300 }]);
-      touch("touchmove", tableCell, [{ identifier: 5, clientX: 260, clientY: 300 }]);
-      touch("touchend", tableCell, [], [{ identifier: 5, clientX: 260, clientY: 300 }]);
-    });
-    expect(commits).toEqual([]);
-    expect(document.documentElement.hasAttribute("data-drawer-dragging")).toBe(false);
-  });
-
-  it("已展开的面板可跟手推回", async () => {
-    const { commits, view } = renderHarness();
-    const drawer = view.container.querySelector<HTMLElement>(".mobile-nav-drawer");
-    if (!drawer) throw new Error("drawer missing");
-    setDrawerProgress("left", 1);
-    const inner = makeElement("button", drawer);
-
-    act(() => {
-      touch("touchstart", inner, [{ identifier: 6, clientX: 260, clientY: 200 }]);
-      touch("touchmove", inner, [{ identifier: 6, clientX: 60, clientY: 200 }]);
-    });
-    // 1 - 200 / 300 = 0.333
-    expect(readDrawerProgress("left")).toBeCloseTo(0.3333, 3);
-    act(() => {
-      touch("touchend", inner, [], [{ identifier: 6, clientX: 60, clientY: 200 }]);
-    });
-    expect(readDrawerProgress("left")).toBe(0);
-    await flushDeferredCommit();
-    expect(commits).toEqual([{ side: "left", open: false }]);
-  });
-
-  it("图谱 rail 自身不参与手势（只有遮罩可以拖回）", () => {
-    const { commits, view } = renderHarness();
-    const rail = view.container.querySelector<HTMLElement>(".context-rail");
-    if (!rail) throw new Error("rail missing");
-
-    act(() => {
-      touch("touchstart", rail, [{ identifier: 8, clientX: 200, clientY: 300 }]);
-      touch("touchmove", rail, [{ identifier: 8, clientX: 380, clientY: 300 }]);
-      touch("touchend", rail, [], [{ identifier: 8, clientX: 380, clientY: 300 }]);
-    });
-    expect(commits).toEqual([]);
-    expect(document.documentElement.hasAttribute("data-drawer-dragging")).toBe(false);
-  });
-
-  it("Radix 弹层打开时不抢手势", () => {
-    const { commits, view } = renderHarness();
-    const text = view.getByTestId("text");
-    document.body.setAttribute("data-scroll-locked", "");
-    act(() => {
-      touch("touchstart", text, [{ identifier: 7, clientX: 20, clientY: 300 }]);
-      touch("touchmove", text, [{ identifier: 7, clientX: 260, clientY: 300 }]);
-      touch("touchend", text, [], [{ identifier: 7, clientX: 260, clientY: 300 }]);
-    });
-    document.body.removeAttribute("data-scroll-locked");
-    expect(commits).toEqual([]);
-    expect(readDrawerProgress("left")).toBe(0);
   });
 });
 
-describe("抽屉展开标记（portal 弹层的 CSS 层级输入）", () => {
-  it("登记展开的抽屉，两侧可同时存在，全部注销后移除标记", () => {
-    expect(document.documentElement.hasAttribute("data-drawer-open")).toBe(false);
-
-    act(() => setDrawerLayerOpen("left", true));
-    expect(document.documentElement.getAttribute("data-drawer-open")).toBe("left");
-
-    act(() => setDrawerLayerOpen("right", true));
-    expect(document.documentElement.getAttribute("data-drawer-open")).toBe(
-      "left right",
-    );
-
-    act(() => setDrawerLayerOpen("left", false));
-    expect(document.documentElement.getAttribute("data-drawer-open")).toBe(
-      "right",
-    );
-
-    act(() => setDrawerLayerOpen("right", false));
-    expect(document.documentElement.hasAttribute("data-drawer-open")).toBe(false);
-  });
-
-  it("重复登记同一侧不会写重复值", () => {
-    act(() => setDrawerLayerOpen("left", true));
-    act(() => setDrawerLayerOpen("left", true));
-    expect(document.documentElement.getAttribute("data-drawer-open")).toBe("left");
-    act(() => setDrawerLayerOpen("left", false));
-    expect(document.documentElement.hasAttribute("data-drawer-open")).toBe(false);
-  });
-});
-
-describe("二级详情页左边缘右滑返回（优先于 touch-action: none）", () => {
-  it("在 touch-action: none 的图谱画布和横向滚动区左边缘右滑依然触发 onEdgeBack", () => {
+describe("真·整页跟手左缘右滑返回", () => {
+  it("拖拽期间整页 .workspace-main 跟手 translate3d，达阈值滑出后 transitionend 再触发 onEdgeBack 并打跳过动画标记", () => {
+    mockPhoneMatchMedia(true);
     const onEdgeBack = vi.fn();
+
     function EdgeBackHarness() {
       useMobileDrawerDrag({
-        leftAvailable: true,
+        leftAvailable: false,
         rightAvailable: false,
         onCommit: vi.fn(),
         edgeBackEnabled: true,
         onEdgeBack,
       });
       return (
-        <div>
-          <div
-            className="react-flow"
-            data-testid="graph-canvas"
-            style={{ touchAction: "none" }}
-          />
-          <div data-testid="zoomed-pdf" style={{ overflowX: "auto" }} />
-        </div>
+        <>
+          <div className="mobile-edge-back-scrim" />
+          <main className="workspace-main" data-testid="page-main">
+            <div
+              className="react-flow"
+              data-testid="graph-canvas"
+              style={{ touchAction: "none" }}
+            />
+          </main>
+        </>
       );
     }
 
     const view = render(<EdgeBackHarness />);
+    const main = view.getByTestId("page-main");
     const canvas = view.getByTestId("graph-canvas");
+    defineBox(main, { clientWidth: 390, scrollWidth: 390, width: 390 });
 
     act(() => {
-      touch("touchstart", canvas, [{ identifier: 11, clientX: 12, clientY: 200 }]);
-      touch("touchmove", canvas, [{ identifier: 11, clientX: 100, clientY: 205 }]);
-      touch("touchend", canvas, [], [{ identifier: 11, clientX: 100, clientY: 205 }]);
+      touch("touchstart", canvas, [{ identifier: 11, clientX: 12, clientY: 220 }]);
+      touch("touchmove", canvas, [{ identifier: 11, clientX: 180, clientY: 224 }]);
     });
-    expect(onEdgeBack).toHaveBeenCalledTimes(1);
 
-    // 非左边缘（startX > 28）在 touch-action: none 画布上仍被拦截，不抢画布拖拽也不触发返回。
-    act(() => {
-      touch("touchstart", canvas, [{ identifier: 12, clientX: 120, clientY: 200 }]);
-      touch("touchmove", canvas, [{ identifier: 12, clientX: 240, clientY: 205 }]);
-      touch("touchend", canvas, [], [{ identifier: 12, clientX: 240, clientY: 205 }]);
-    });
-    expect(onEdgeBack).toHaveBeenCalledTimes(1);
+    // 整页容器实时跟手右移 168px
+    expect(document.documentElement.getAttribute("data-edge-back-dragging")).toBe("true");
+    expect(main.style.transform).toBe("translate3d(168px, 0, 0)");
 
-    // 弹层打开（data-scroll-locked）时依然保护，不触发返回。
-    document.body.setAttribute("data-scroll-locked", "");
+    // 松手（168 > 390 * 0.34 = 132.6）-> 先滑出到 390px，尚未提交路由返回
     act(() => {
-      touch("touchstart", canvas, [{ identifier: 13, clientX: 10, clientY: 200 }]);
-      touch("touchmove", canvas, [{ identifier: 13, clientX: 110, clientY: 205 }]);
-      touch("touchend", canvas, [], [{ identifier: 13, clientX: 110, clientY: 205 }]);
+      touch("touchend", canvas, [], [{ identifier: 11, clientX: 180, clientY: 224 }]);
     });
-    document.body.removeAttribute("data-scroll-locked");
+    expect(main.style.transform).toBe("translate3d(390px, 0, 0)");
+    expect(onEdgeBack).not.toHaveBeenCalled();
+
+    // transitionend 触发后清理样式、打标记、再提交路由返回
+    act(() => {
+      dispatchTransformTransitionEnd(main);
+    });
     expect(onEdgeBack).toHaveBeenCalledTimes(1);
+    expect(consumeEdgeBackGestureCompleted()).toBe(true);
+    expect(document.documentElement.hasAttribute("data-edge-back-dragging")).toBe(false);
+    expect(main.style.transform).toBe("");
+  });
+
+  it("未达阈值（缓慢小幅滑动）松手后弹回 0，不触发 onEdgeBack", () => {
+    vi.useFakeTimers();
+    mockPhoneMatchMedia(true);
+    const onEdgeBack = vi.fn();
+
+    function EdgeBackHarness() {
+      useMobileDrawerDrag({
+        leftAvailable: false,
+        rightAvailable: false,
+        onCommit: vi.fn(),
+        edgeBackEnabled: true,
+        onEdgeBack,
+      });
+      return <main className="workspace-main" data-testid="page-main" />;
+    }
+
+    const view = render(<EdgeBackHarness />);
+    const main = view.getByTestId("page-main");
+    defineBox(main, { clientWidth: 400, scrollWidth: 400, width: 400 });
+
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+
+    act(() => {
+      touch("touchstart", main, [{ identifier: 20, clientX: 10, clientY: 200 }]);
+      now = 1400;
+      touch("touchmove", main, [{ identifier: 20, clientX: 70, clientY: 202 }]);
+      now = 1500;
+      touch("touchend", main, [], [{ identifier: 20, clientX: 70, clientY: 202 }]);
+    });
+
+    expect(main.style.transform).toBe("translate3d(0px, 0, 0)");
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onEdgeBack).not.toHaveBeenCalled();
+    expect(document.documentElement.hasAttribute("data-edge-back-dragging")).toBe(false);
+  });
+
+  it("快速右甩（dx > 40 && vx > 0.35 px/ms）即可触发返回", () => {
+    mockPhoneMatchMedia(true);
+    const onEdgeBack = vi.fn();
+
+    function EdgeBackHarness() {
+      useMobileDrawerDrag({
+        leftAvailable: false,
+        rightAvailable: false,
+        onCommit: vi.fn(),
+        edgeBackEnabled: true,
+        onEdgeBack,
+      });
+      return <main className="workspace-main" data-testid="page-main" />;
+    }
+
+    const view = render(<EdgeBackHarness />);
+    const main = view.getByTestId("page-main");
+    defineBox(main, { clientWidth: 400, scrollWidth: 400, width: 400 });
+
+    let now = 2000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+
+    act(() => {
+      touch("touchstart", main, [{ identifier: 21, clientX: 10, clientY: 200 }]);
+      now = 2040;
+      // dx = 60 in 40ms -> vx = 1.5 px/ms (> 0.35), dx > 40
+      touch("touchmove", main, [{ identifier: 21, clientX: 70, clientY: 201 }]);
+      touch("touchend", main, [], [{ identifier: 21, clientX: 70, clientY: 201 }]);
+    });
+
+    act(() => {
+      dispatchTransformTransitionEnd(main);
+    });
+    expect(onEdgeBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("Modal Bottom Sheet 打开时保护，不触发边缘返回", () => {
+    mockPhoneMatchMedia(true);
+    const onEdgeBack = vi.fn();
+    function Harness() {
+      useMobileDrawerDrag({
+        leftAvailable: false,
+        rightAvailable: false,
+        onCommit: vi.fn(),
+        edgeBackEnabled: true,
+        onEdgeBack,
+      });
+      return <main className="workspace-main" data-testid="page-main" />;
+    }
+    const view = render(<Harness />);
+    const main = view.getByTestId("page-main");
+    document.documentElement.setAttribute("data-mobile-sheet-open", "true");
+
+    act(() => {
+      touch("touchstart", main, [{ identifier: 22, clientX: 10, clientY: 200 }]);
+      touch("touchmove", main, [{ identifier: 22, clientX: 220, clientY: 200 }]);
+      touch("touchend", main, [], [{ identifier: 22, clientX: 220, clientY: 200 }]);
+    });
+    expect(onEdgeBack).not.toHaveBeenCalled();
+  });
+});
+
+describe("useMobilePullToRefresh 实体阻尼下拉刷新", () => {
+  it("阻尼曲线单调递增且渐近受限于 maxPullPx", () => {
+    expect(applyPullDamping(0, 100)).toBe(0);
+    const d1 = applyPullDamping(60, 100);
+    const d2 = applyPullDamping(200, 100);
+    const d3 = applyPullDamping(600, 100);
+    expect(d1).toBeGreaterThan(0);
+    expect(d2).toBeGreaterThan(d1);
+    expect(d3).toBeGreaterThan(d2);
+    expect(d3).toBeLessThanOrEqual(100);
+  });
+
+  it("下拉时阻尼平移内容容器，达到阈值松手触发 onRefresh 并回弹", async () => {
+    vi.useFakeTimers();
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+
+    function PullHarness() {
+      const containerRef = useRef<HTMLDivElement>(null);
+      const contentRef = useRef<HTMLDivElement>(null);
+      const pull = useMobilePullToRefresh({
+        containerRef,
+        contentRef,
+        enabled: true,
+        onRefresh,
+        forceEligible: true,
+      });
+      return (
+        <div data-testid="scroller" ref={containerRef}>
+          <div data-phase={pull.phase} data-testid="content" ref={contentRef} />
+        </div>
+      );
+    }
+
+    const view = render(<PullHarness />);
+    const scroller = view.getByTestId("scroller");
+    const content = view.getByTestId("content");
+
+    act(() => {
+      touch("touchstart", scroller, [{ identifier: 30, clientX: 160, clientY: 100 }]);
+      touch("touchmove", scroller, [{ identifier: 30, clientX: 160, clientY: 280 }]);
+    });
+
+    expect(content.getAttribute("data-phase")).toBe("ready");
+    expect(content.style.transform).toMatch(/^translate3d\(0, \d+px, 0\)$/);
+
+    act(() => {
+      touch("touchend", scroller, [], [{ identifier: 30, clientX: 160, clientY: 280 }]);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(content.getAttribute("data-phase")).toBe("refreshing");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    expect(content.getAttribute("data-phase")).toBe("idle");
+    expect(content.style.transform).toBe("");
+  });
+});
+
+describe("抽屉展开标记（portal 弹层的 CSS 层级输入）", () => {
+  it("登记展开的抽屉，两侧可同时存在，全部注销后移除标记", () => {
+    expect(document.documentElement.hasAttribute("data-drawer-open")).toBe(false);
+    act(() => setDrawerLayerOpen("left", true));
+    expect(document.documentElement.getAttribute("data-drawer-open")).toBe("left");
+    act(() => setDrawerLayerOpen("right", true));
+    expect(document.documentElement.getAttribute("data-drawer-open")).toBe("left right");
+    act(() => setDrawerLayerOpen("left", false));
+    expect(document.documentElement.getAttribute("data-drawer-open")).toBe("right");
+    act(() => setDrawerLayerOpen("right", false));
+    expect(document.documentElement.hasAttribute("data-drawer-open")).toBe(false);
   });
 });

@@ -20,12 +20,14 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/features/auth/auth-context-value";
+import { useIsPhoneViewport } from "@/lib/mobile-shell";
 import { workspaceQueryKey } from "@/lib/query-keys";
 import { GraphNodeLink } from "./practice-shared";
 import { formatDateTime, formatDay, percent } from "./practice-format";
 
 export function PracticeReportPage() {
   useUiLocale();
+  const isPhone = useIsPhoneViewport();
   const { workspaceId: routeWorkspaceId = "", practiceSessionId = "" } = useParams();
   const auth = useAuth();
   const workspaceId = auth.workspaceId ?? routeWorkspaceId;
@@ -81,15 +83,17 @@ export function PracticeReportPage() {
   const answeredItems = data.items.filter((item) => item.attempts > 0);
 
   return (
-    <PageFrame className="max-w-[980px]">
+    <PageFrame className="max-w-[980px] pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] md:pb-8">
       <PageIntro
         actions={
-          <Button asChild size="sm" variant="outline">
-            <Link to={`/w/${workspaceId}/practice`}>
-              <ArrowLeft className="size-4" />
-              返回练习中心
-            </Link>
-          </Button>
+          !isPhone ? (
+            <Button asChild size="sm" variant="outline">
+              <Link to={`/w/${workspaceId}/practice`}>
+                <ArrowLeft className="size-4" />
+                返回练习中心
+              </Link>
+            </Button>
+          ) : undefined
         }
         description={`${formatDateTime(session.completed_at ?? session.created_at)} · ${
           session.title || translateUi("练习", "Practice")

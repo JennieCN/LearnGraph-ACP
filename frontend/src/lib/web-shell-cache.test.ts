@@ -64,8 +64,8 @@ describe('web-shell-cache', () => {
     expect(second).toBe(registration)
     expect(third).toBe(registration)
     expect(register).toHaveBeenCalledTimes(1)
-    expect(WEB_SHELL_VERSION).toBe('v11')
-    expect(WEB_SHELL_CACHE_BUSTER).toBe('2026-12-16-ios-pwa-v11')
+    expect(WEB_SHELL_VERSION).toBe('v12')
+    expect(WEB_SHELL_CACHE_BUSTER).toBe('2026-12-16-ios-pwa-v12')
     expect(register).toHaveBeenCalledWith(
       '/learngraph-sw.js',
       { scope: '/', updateViaCache: 'none' },

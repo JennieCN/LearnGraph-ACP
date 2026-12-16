@@ -45,97 +45,93 @@ function makeTouchEvent(
 describe("shouldPreventRootOverscrollTouchMove", () => {
   afterEach(() => {
     document.body.innerHTML = "";
+    vi.restoreAllMocks();
   });
 
-  it("blocks vertical swipes on non-scrollable regions (topbar / composer dock)", () => {
-    const dock = document.createElement("div");
-    dock.className = "chat-composer-dock";
-    const button = document.createElement("button");
-    dock.appendChild(button);
-    document.body.appendChild(dock);
+  it("blocks vertical swipes on fixed non-scrolling chrome (topbar, tab bar, composer dock, backdrops, data-ios-lock-touch)", () => {
+    const chromeClasses = [
+      "workspace-topbar",
+      "mobile-tab-bar",
+      "chat-composer-dock",
+      "mobile-bottom-sheet__backdrop",
+      "mobile-action-sheet__backdrop",
+    ];
+    for (const cls of chromeClasses) {
+      const host = document.createElement("div");
+      host.className = cls;
+      const button = document.createElement("button");
+      host.appendChild(button);
+      document.body.appendChild(host);
 
-    // Swipe UP (deltaY < 0) and swipe DOWN (deltaY > 0) must both be blocked.
-    expect(shouldPreventRootOverscrollTouchMove(button, 0, -24)).toBe(true);
-    expect(shouldPreventRootOverscrollTouchMove(button, 0, 24)).toBe(true);
+      expect(shouldPreventRootOverscrollTouchMove(button, 0, -24)).toBe(true);
+      expect(shouldPreventRootOverscrollTouchMove(button, 0, 24)).toBe(true);
+      host.remove();
+    }
+
+    const explicit = document.createElement("div");
+    explicit.setAttribute("data-ios-lock-touch", "true");
+    document.body.appendChild(explicit);
+    expect(shouldPreventRootOverscrollTouchMove(explicit, 0, -18)).toBe(true);
   });
 
-  it("blocks vertical swipes inside a scroll container that does not overflow (empty welcome / short chat)", () => {
+  it("allows native iOS rubber-band bounce at top/bottom of scrollable containers with zero getComputedStyle calls", () => {
+    const styleSpy = vi.spyOn(window, "getComputedStyle");
+
     const scroller = document.createElement("div");
-    scroller.style.overflowY = "auto";
-    setScrollMetrics(scroller, { clientHeight: 600, scrollHeight: 520, scrollTop: 0 });
-    const child = document.createElement("div");
-    scroller.appendChild(child);
-    document.body.appendChild(scroller);
-
-    expect(shouldPreventRootOverscrollTouchMove(child, 0, -30)).toBe(true);
-    expect(shouldPreventRootOverscrollTouchMove(child, 0, 30)).toBe(true);
-  });
-
-  it("allows middle-of-list scrolling and blocks boundary overscroll chaining", () => {
-    const scroller = document.createElement("div");
-    scroller.style.overflowY = "auto";
-    scroller.style.overscrollBehaviorY = "contain";
-    setScrollMetrics(scroller, { clientHeight: 500, scrollHeight: 1500, scrollTop: 400 });
+    scroller.className = "workspace-main";
+    setScrollMetrics(scroller, { clientHeight: 500, scrollHeight: 1500, scrollTop: 0 });
     const msg = document.createElement("p");
     scroller.appendChild(msg);
     document.body.appendChild(scroller);
 
-    // Middle of list: both directions allowed.
+    // At top (pulling down) -> allowed for native rubber-band!
+    expect(shouldPreventRootOverscrollTouchMove(msg, 0, 20)).toBe(false);
+    // Middle of list -> allowed
+    scroller.scrollTop = 400;
     expect(shouldPreventRootOverscrollTouchMove(msg, 0, -20)).toBe(false);
     expect(shouldPreventRootOverscrollTouchMove(msg, 0, 20)).toBe(false);
-
-    // At very bottom (scrollTop + clientHeight === scrollHeight):
-    // swiping UP (trying to scroll past bottom) is blocked; swiping DOWN (scrolling back up) is allowed.
+    // At bottom (pushing up) -> allowed for native rubber-band!
     scroller.scrollTop = 1000;
-    expect(shouldPreventRootOverscrollTouchMove(msg, 0, -20)).toBe(true);
-    expect(shouldPreventRootOverscrollTouchMove(msg, 0, 20)).toBe(false);
-
-    // At very top (scrollTop === 0):
-    // swiping DOWN (pulling past top) is blocked; swiping UP (scrolling down) is allowed.
-    scroller.scrollTop = 0;
-    expect(shouldPreventRootOverscrollTouchMove(msg, 0, 20)).toBe(true);
     expect(shouldPreventRootOverscrollTouchMove(msg, 0, -20)).toBe(false);
+
+    // Zero per-frame getComputedStyle layout thrashing!
+    expect(styleSpy).not.toHaveBeenCalled();
   });
 
-  it("allows multiline textarea scrolling when overflowing and blocks when single-line", () => {
+  it("allows overflowing multiline textarea scrolling inside composer dock and locks single-line textarea", () => {
+    const dock = document.createElement("div");
+    dock.className = "chat-composer-dock";
     const textarea = document.createElement("textarea");
-    textarea.style.overflowY = "auto";
-    document.body.appendChild(textarea);
+    dock.appendChild(textarea);
+    document.body.appendChild(dock);
 
     // Single-line (no overflow): swiping up must not drag the whole page.
     setScrollMetrics(textarea, { clientHeight: 44, scrollHeight: 44, scrollTop: 0 });
     expect(shouldPreventRootOverscrollTouchMove(textarea, 0, -16)).toBe(true);
 
-    // Multiline overflowing textarea in the middle: allow vertical scroll.
+    // Multiline overflowing textarea: allow native vertical scroll & rubber-band.
     setScrollMetrics(textarea, { clientHeight: 120, scrollHeight: 280, scrollTop: 40 });
     expect(shouldPreventRootOverscrollTouchMove(textarea, 0, -16)).toBe(false);
     expect(shouldPreventRootOverscrollTouchMove(textarea, 0, 16)).toBe(false);
-
-    // Multiline textarea already at bottom: block further upward drag.
-    textarea.scrollTop = 160;
-    expect(shouldPreventRootOverscrollTouchMove(textarea, 0, -16)).toBe(true);
   });
 
-  it("allows horizontal swipes (drawer drag / horizontal scroll) and interactive canvases", () => {
+  it("allows horizontal swipes and exempt interactive widgets even inside chrome", () => {
     const dock = document.createElement("div");
+    dock.className = "chat-composer-dock";
     document.body.appendChild(dock);
 
-    // Predominantly horizontal movement is never blocked.
     expect(shouldPreventRootOverscrollTouchMove(dock, 24, -4)).toBe(false);
     expect(shouldPreventRootOverscrollTouchMove(dock, -2, -1, -28, -4)).toBe(false);
 
-    // React Flow canvas and range sliders manage their own touch gestures.
-    const graph = document.createElement("div");
-    graph.className = "react-flow";
-    const node = document.createElement("div");
-    graph.appendChild(node);
-    document.body.appendChild(graph);
-    expect(shouldPreventRootOverscrollTouchMove(node, 0, -25)).toBe(false);
-
     const slider = document.createElement("input");
     slider.type = "range";
-    document.body.appendChild(slider);
+    dock.appendChild(slider);
     expect(shouldPreventRootOverscrollTouchMove(slider, 0, -25)).toBe(false);
+
+    const optOut = document.createElement("div");
+    optOut.setAttribute("data-ios-lock-touch", "false");
+    dock.appendChild(optOut);
+    expect(shouldPreventRootOverscrollTouchMove(optOut, 0, -25)).toBe(false);
   });
 });
 
@@ -160,7 +156,7 @@ describe("installIosViewportGuard & resetRootWindowScroll", () => {
     vi.restoreAllMocks();
   });
 
-  it("prevents upward touchmove on non-scrollable targets on phone viewports and resets window scroll drift", () => {
+  it("prevents vertical drag on fixed chrome, allows main content rubber-band, and resets root scroll drift", () => {
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === "(max-width: 767px)",
       media: query,
@@ -172,18 +168,28 @@ describe("installIosViewportGuard & resetRootWindowScroll", () => {
 
     const cleanup = installIosViewportGuard();
     try {
-      const target = document.createElement("div");
-      document.body.appendChild(target);
+      const topbar = document.createElement("header");
+      topbar.className = "workspace-topbar";
+      document.body.appendChild(topbar);
 
-      const start = makeTouchEvent("touchstart", [{ identifier: 1, clientX: 160, clientY: 600 }]);
-      target.dispatchEvent(start);
+      topbar.dispatchEvent(
+        makeTouchEvent("touchstart", [{ identifier: 1, clientX: 160, clientY: 30 }]),
+      );
+      const chromeMove = makeTouchEvent("touchmove", [{ identifier: 1, clientX: 160, clientY: 90 }]);
+      topbar.dispatchEvent(chromeMove);
+      expect(chromeMove.defaultPrevented).toBe(true);
+      topbar.dispatchEvent(makeTouchEvent("touchend", []));
 
-      const moveUp = makeTouchEvent("touchmove", [{ identifier: 1, clientX: 160, clientY: 540 }]);
-      target.dispatchEvent(moveUp);
-      expect(moveUp.defaultPrevented).toBe(true);
-
-      const end = makeTouchEvent("touchend", []);
-      target.dispatchEvent(end);
+      const main = document.createElement("main");
+      main.className = "workspace-main";
+      document.body.appendChild(main);
+      main.dispatchEvent(
+        makeTouchEvent("touchstart", [{ identifier: 2, clientX: 160, clientY: 300 }]),
+      );
+      const contentMove = makeTouchEvent("touchmove", [{ identifier: 2, clientX: 160, clientY: 360 }]);
+      main.dispatchEvent(contentMove);
+      expect(contentMove.defaultPrevented).toBe(false);
+      main.dispatchEvent(makeTouchEvent("touchend", []));
 
       // Simulate iOS window scrollY drift.
       Object.defineProperty(window, "scrollY", { configurable: true, value: 48 });
@@ -207,15 +213,16 @@ describe("installIosViewportGuard & resetRootWindowScroll", () => {
 
     const cleanup = installIosViewportGuard();
     try {
-      const target = document.createElement("div");
-      document.body.appendChild(target);
+      const topbar = document.createElement("header");
+      topbar.className = "workspace-topbar";
+      document.body.appendChild(topbar);
 
-      target.dispatchEvent(
-        makeTouchEvent("touchstart", [{ identifier: 1, clientX: 160, clientY: 600 }]),
+      topbar.dispatchEvent(
+        makeTouchEvent("touchstart", [{ identifier: 1, clientX: 160, clientY: 30 }]),
       );
-      const moveUp = makeTouchEvent("touchmove", [{ identifier: 1, clientX: 160, clientY: 540 }]);
-      target.dispatchEvent(moveUp);
-      expect(moveUp.defaultPrevented).toBe(false);
+      const move = makeTouchEvent("touchmove", [{ identifier: 1, clientX: 160, clientY: 90 }]);
+      topbar.dispatchEvent(move);
+      expect(move.defaultPrevented).toBe(false);
     } finally {
       cleanup();
     }

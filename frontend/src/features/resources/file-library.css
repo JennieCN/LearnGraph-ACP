@@ -564,11 +564,16 @@ body.is-resizing .file-library-resizer::after {
   transition: none !important;
 }
 
-/* 低于 768px（手机端）：全屏单视图，进入文件工作台时隐藏列表与顶栏，保留 DOM 以维持滚动位置。 */
+/* 低于 768px（手机端）：单列资料库，点击文件直接进入统一 L3 阅读页，保留原生弹性滚动。 */
 @media (max-width: 767px) {
   .file-library-header {
-    height: 48px;
-    padding: 0 12px;
+    height: auto;
+    min-height: calc(48px + env(safe-area-inset-top, 0px));
+    padding: max(8px, env(safe-area-inset-top, 0px)) 12px 8px;
+  }
+  .file-library-results {
+    overscroll-behavior-y: auto;
+    -webkit-overflow-scrolling: touch;
   }
   .file-library-results__inner {
     padding: 4px 12px 24px;

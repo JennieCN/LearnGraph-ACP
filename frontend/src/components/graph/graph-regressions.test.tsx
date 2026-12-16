@@ -347,4 +347,53 @@ describe('graph rendering regression', () => {
     fireEvent.click(ui.getByRole('button', { name: '重置节点排版' }))
     expect(capture.props.nodes.find((node: KnowledgeNode) => node.id === '1')?.position).toEqual(beforePos)
   })
+
+  it('hides MiniMap and bottom-left legend and relaxes click distances on phone minimal canvas without changing desktop', () => {
+    const g = graph(6)
+    const legend = <div data-testid="test-legend">图例</div>
+
+    // Desktop keeps MiniMap, legend, and 6px click thresholds.
+    const desktop = render(
+      <KnowledgeGraph {...g} layout="tree" interactive showZoomControls legend={legend} />,
+    )
+    expect(desktop.getByTestId('minimap')).toBeInTheDocument()
+    expect(desktop.getByTestId('test-legend')).toBeInTheDocument()
+    expect(capture.props.nodeClickDistance).toBe(6)
+    expect(capture.props.paneClickDistance).toBe(6)
+    desktop.unmount()
+
+    // Phone (< 768px) hides MiniMap & legend and widens touch click thresholds.
+    const originalMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: (query: string): MediaQueryList => ({
+        matches: query.includes('max-width: 767px'),
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => false,
+      }),
+    })
+    try {
+      const mobile = render(
+        <KnowledgeGraph {...g} layout="tree" interactive showZoomControls legend={legend} />,
+      )
+      expect(mobile.queryByTestId('minimap')).toBeNull()
+      expect(mobile.queryByTestId('test-legend')).toBeNull()
+      expect(capture.props.nodeClickDistance).toBe(14)
+      expect(capture.props.paneClickDistance).toBe(10)
+      const canvas = mobile.container.querySelector('.graph-canvas')!
+      expect(canvas).toHaveClass('graph-canvas--mobile')
+      expect(canvas).toHaveAttribute('data-mobile-minimal', 'true')
+      mobile.unmount()
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        writable: true,
+        value: originalMatchMedia,
+      })
+    }
+  })
 })

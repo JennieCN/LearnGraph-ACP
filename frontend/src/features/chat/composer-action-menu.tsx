@@ -1,24 +1,35 @@
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
+import { PlusIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   PromptInputActionMenu,
   PromptInputActionMenuContent,
   PromptInputActionMenuTrigger,
+  PromptInputButton,
 } from "@/components/ai-elements/prompt-input";
+import { useIsPhoneViewport } from "@/lib/mobile-shell";
 
 const viewportPadding = 8;
 const triggerGap = 4;
 const menuHeightLimit = 470;
 
-export function ComposerActionMenu({ children }: { children: ReactNode }) {
+export function ComposerActionMenu({
+  children,
+  mobileSheet,
+}: {
+  children: ReactNode;
+  mobileSheet?: (state: { open: boolean; onOpenChange: (open: boolean) => void }) => ReactNode;
+}) {
   useUiLocale();
+  const isPhoneViewport = useIsPhoneViewport();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [space, setSpace] = useState({ above: 0, below: 0 });
+  const useMobileSheet = isPhoneViewport && Boolean(mobileSheet);
 
   useLayoutEffect(() => {
     const trigger = triggerRef.current;
-    if (!open || !trigger) return;
+    if (useMobileSheet || !open || !trigger) return;
 
     const viewport = window.visualViewport;
     const update = () => {
@@ -43,7 +54,25 @@ export function ComposerActionMenu({ children }: { children: ReactNode }) {
       viewport?.removeEventListener("resize", update);
       viewport?.removeEventListener("scroll", update);
     };
-  }, [open]);
+  }, [open, useMobileSheet]);
+
+  if (useMobileSheet && mobileSheet) {
+    return (
+      <>
+        <PromptInputButton
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-label={translateUi("打开对话功能菜单", "Open conversation actions")}
+          className="chat-composer__add"
+          onClick={() => setOpen(true)}
+          ref={triggerRef}
+        >
+          <PlusIcon className="size-4" />
+        </PromptInputButton>
+        {mobileSheet({ open, onOpenChange: setOpen })}
+      </>
+    );
+  }
 
   return (
     <PromptInputActionMenu onOpenChange={setOpen} open={open}>
