@@ -19,9 +19,24 @@ function isEditableElement(target: EventTarget | null): boolean {
   return target.matches(EDITABLE_SELECTOR);
 }
 
+export function shouldHideMobileTabBar({
+  isSettings,
+  isChat,
+  keyboardOpen,
+}: {
+  isSettings: boolean;
+  isChat: boolean;
+  keyboardOpen: boolean;
+}): boolean {
+  // Chat pages anchor their composer directly to the bottom safe area (like
+  // native iOS chat apps), so the tab bar stays hidden there and never fights
+  // focus/blur or the iOS keyboard.
+  return isSettings || isChat || keyboardOpen;
+}
+
 /**
  * Tracks whether the mobile soft keyboard or an active text input should hide
- * the bottom tab bar so it never fights the composer or iOS keyboard.
+ * the bottom tab bar on non-chat pages so it never fights the iOS keyboard.
  */
 export function useMobileKeyboardVisibility(): boolean {
   const [keyboardOpen, setKeyboardOpen] = useState(false);
@@ -52,7 +67,10 @@ export function useMobileKeyboardVisibility(): boolean {
         window.innerHeight,
         document.documentElement.clientHeight,
       );
-      viewportOpen = layoutHeight - (vp.height + vp.offsetTop) > 100;
+      // Do NOT add vp.offsetTop here: iOS Safari pans offsetTop > 0 while the
+      // keyboard is open, which previously made (vp.height + vp.offsetTop)
+      // equal layoutHeight and falsely reported the keyboard as closed.
+      viewportOpen = layoutHeight - vp.height > 120;
       sync();
     };
 

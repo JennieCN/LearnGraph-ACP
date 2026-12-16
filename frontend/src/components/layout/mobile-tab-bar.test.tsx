@@ -2,7 +2,11 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
-import { MobileTabBar, useMobileKeyboardVisibility } from "./mobile-tab-bar";
+import {
+  MobileTabBar,
+  shouldHideMobileTabBar,
+  useMobileKeyboardVisibility,
+} from "./mobile-tab-bar";
 
 function LocationProbe() {
   const { pathname } = useLocation();
@@ -119,5 +123,52 @@ describe("MobileTabBar", () => {
     });
     expect(screen.getByTestId("kb")).toHaveTextContent("closed");
     vi.useRealTimers();
+  });
+
+  it("hides the mobile tab bar on chat routes and keeps it visible on non-chat routes", () => {
+    expect(
+      shouldHideMobileTabBar({ isSettings: false, isChat: true, keyboardOpen: false }),
+    ).toBe(true);
+    expect(
+      shouldHideMobileTabBar({ isSettings: true, isChat: false, keyboardOpen: false }),
+    ).toBe(true);
+    expect(
+      shouldHideMobileTabBar({ isSettings: false, isChat: false, keyboardOpen: true }),
+    ).toBe(true);
+    expect(
+      shouldHideMobileTabBar({ isSettings: false, isChat: false, keyboardOpen: false }),
+    ).toBe(false);
+  });
+
+  it("keeps keyboardOpen true when iOS visualViewport pans offsetTop > 0", () => {
+    const originalInnerHeight = window.innerHeight;
+    const originalVisualViewport = window.visualViewport;
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockViewport = {
+      height: 500,
+      offsetTop: 344,
+      scale: 1,
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 });
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: mockViewport });
+    try {
+      function Harness() {
+        const keyboardOpen = useMobileKeyboardVisibility();
+        return <span data-testid="kb">{keyboardOpen ? "open" : "closed"}</span>;
+      }
+      render(<Harness />);
+      expect(screen.getByTestId("kb")).toHaveTextContent("open");
+    } finally {
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: originalInnerHeight });
+      Object.defineProperty(window, "visualViewport", { configurable: true, value: originalVisualViewport });
+    }
   });
 });

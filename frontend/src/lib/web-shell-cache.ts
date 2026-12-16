@@ -1,5 +1,5 @@
 const CACHE_SCRIPT = '/learngraph-sw.js'
-const CACHE_BUSTER = '2026-12-16-ios-pwa-v4'
+const CACHE_BUSTER = '2026-12-16-ios-pwa-v5'
 
 let registered = false
 

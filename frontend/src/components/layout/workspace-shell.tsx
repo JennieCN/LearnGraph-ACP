@@ -106,7 +106,11 @@ import {
   type LearningNodeContext,
 } from "@/lib/session-graph-binding";
 import { SettingsModal } from "@/components/layout/settings-modal";
-import { MobileTabBar, useMobileKeyboardVisibility } from "@/components/layout/mobile-tab-bar";
+import {
+  MobileTabBar,
+  shouldHideMobileTabBar,
+  useMobileKeyboardVisibility,
+} from "@/components/layout/mobile-tab-bar";
 import { SidebarVersion } from "@/components/layout/sidebar-version";
 import { RouteMotion } from "@/components/shared/route-motion";
 import { NativeActions } from "@/features/mobile/NativeActions";
@@ -3860,7 +3864,11 @@ function WorkspaceShellContent() {
   const isSettings = pathname.includes("/settings/");
   const isMemory = pathname.includes("/memory");
   const mobileKeyboardOpen = useMobileKeyboardVisibility();
-  const mobileTabBarHidden = isSettings || mobileKeyboardOpen;
+  const mobileTabBarHidden = shouldHideMobileTabBar({
+    isSettings,
+    isChat,
+    keyboardOpen: mobileKeyboardOpen,
+  });
   const lastChatStorageKey = workspaceId
     ? `learngraph:last-chat-session:${workspaceId}`
     : null;

@@ -215,9 +215,19 @@ export function promoteComposerScope(from: string, to: string, sessionId: string
   if (from === to) return
   const source = getRecord(from)
   const target = getRecord(to)
-  target.fields = { ...source.fields, ...target.fields,
+  const promotedFields: Record<string, unknown> = {
+    ...source.fields,
+    ...target.fields,
     queue: ((source.fields.queue ?? []) as Array<Record<string, unknown>>).map(item => ({ ...item, sessionId })),
   }
-  target.updatedAt = Date.now(); persist(to, target); emit(to)
-  source.fields = {}; source.updatedAt = Date.now(); persist(from, source); emit(from)
+  target.fields = promotedFields
+  for (const key of Object.keys(promotedFields)) {
+    target.changed.add(key)
+  }
+  target.updatedAt = Math.max(Date.now(), target.updatedAt + 1); persist(to, target); emit(to)
+  source.fields = {}
+  for (const key of ['text', 'files', 'pendingFiles', 'stickers', 'longPaste', 'queue']) {
+    source.changed.add(key)
+  }
+  source.updatedAt = Math.max(Date.now(), source.updatedAt + 1); persist(from, source); emit(from)
 }

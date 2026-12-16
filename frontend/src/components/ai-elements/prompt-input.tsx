@@ -879,12 +879,22 @@ export const PromptInput = ({
 
       try {
         const form = event.currentTarget;
+        const messageControl = form.elements.namedItem("message");
+        const isControlledMessage =
+          messageControl instanceof HTMLElement &&
+          messageControl.dataset.controlled === "true";
+        // Read textarea.value directly when present: FormData normalizes \n to
+        // \r\n per the HTML spec, which breaks exact matching against controlled
+        // React textarea state and leaves multiline messages uncleared.
         const text = usingProvider
           ? controller.textInput.value
-          : (() => {
-              const formData = new FormData(form);
-              return (formData.get("message") as string) || "";
-            })();
+          : messageControl instanceof HTMLTextAreaElement ||
+              messageControl instanceof HTMLInputElement
+            ? messageControl.value
+            : ((new FormData(form).get("message") as string) || "").replace(
+                /\r\n/g,
+                "\n",
+              );
 
         // Convert blob URLs to data URLs asynchronously
         const convertedFiles: FileUIPart[] = await Promise.all(
@@ -920,8 +930,22 @@ export const PromptInput = ({
         }
         if (usingProvider) {
           controller.textInput.clear();
+        } else if (isControlledMessage) {
+          // Do not call form.reset() on a React-controlled textarea: if the
+          // textarea mounted with a persisted draft, React sets defaultValue to
+          // that draft and form.reset() would restore the sent text back into
+          // the DOM (or wipe out a brand-new message typed during async submit).
+          if (inputRef.current) {
+            inputRef.current.value = "";
+          }
         } else {
           form.reset();
+          if (
+            messageControl instanceof HTMLTextAreaElement ||
+            messageControl instanceof HTMLInputElement
+          ) {
+            messageControl.value = "";
+          }
         }
       } catch {
         // Don't clear on error - user may want to retry
@@ -1279,9 +1303,11 @@ export const PromptInputTextarea = ({
         onChange,
       };
 
+  const isControlled = Boolean(controller) || props.value !== undefined;
   const textarea = (
     <InputGroupTextarea
       className={cn("field-sizing-content max-h-48 min-h-16", className)}
+      data-controlled={isControlled ? "true" : undefined}
       name="message"
       onCompositionEnd={handleCompositionEnd}
       onCompositionStart={handleCompositionStart}

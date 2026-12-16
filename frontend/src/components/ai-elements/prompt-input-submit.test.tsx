@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { deferred } from '@/test/async'
@@ -50,5 +51,37 @@ describe('prompt submission lifecycle', () => {
     expect(screen.getByRole('button')).toBeEnabled()
     fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
+  })
+
+  it('does not let form.reset restore initial draft defaultValue on controlled textareas and preserves LF newlines', async () => {
+    const received: string[] = []
+    function ControlledComposer() {
+      const [value, setValue] = useState('第一行\n第二行')
+      return (
+        <PromptInput
+          onSubmit={({ text }) => {
+            received.push(text)
+            setValue('')
+            return true
+          }}
+        >
+          <PromptInputTextarea
+            aria-label="Controlled draft"
+            onChange={(e) => setValue(e.currentTarget.value)}
+            value={value}
+          />
+          <PromptInputSubmit />
+        </PromptInput>
+      )
+    }
+
+    render(<ControlledComposer />)
+    const input = screen.getByRole('textbox', { name: 'Controlled draft' }) as HTMLTextAreaElement
+    expect(input.value).toBe('第一行\n第二行')
+    expect(input.defaultValue).toBe('第一行\n第二行')
+
+    fireEvent.submit(input.closest('form')!)
+    await waitFor(() => expect(received).toEqual(['第一行\n第二行']))
+    expect(input.value).toBe('')
   })
 })

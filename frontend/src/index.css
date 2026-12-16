@@ -5818,7 +5818,7 @@ html[data-color-mode='mono'] .topbar-model-status {
     mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent);
     -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent);
   }
-  .chat-composer-dock { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important; }
+  .chat-composer-dock { padding-bottom: calc(12px + var(--chat-bottom-safe-area, env(safe-area-inset-bottom, 0px))) !important; }
 }
 
   html.is-native-app .chat-composer__textarea::placeholder{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -5827,7 +5827,7 @@ html[data-color-mode='mono'] .topbar-model-status {
     mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent);
     -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 24px), transparent);
   }
-  html.is-native-app .chat-composer-dock{ padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important; }
+  html.is-native-app .chat-composer-dock{ padding-bottom: calc(12px + var(--chat-bottom-safe-area, env(safe-area-inset-bottom, 0px))) !important; }
 
 
 @media (max-width: 640px) {
@@ -9038,6 +9038,12 @@ html.is-pwa-standalone body {
   .dark .workspace-topbar {
     background: rgba(18, 20, 24, 0.82) !important;
     border-bottom-color: rgba(255, 255, 255, 0.1) !important;
+  }
+
+  /* Chat pages scroll internally and translate with visualViewport when the
+     iOS keyboard opens; keep the frosted top bar pinned inside the chat main. */
+  .workspace-main--chat .workspace-topbar {
+    position: absolute;
   }
 
   .workspace-topbar__left {

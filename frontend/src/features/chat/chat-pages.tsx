@@ -3696,6 +3696,12 @@ export function ChatCanvasPage() {
   const optimisticSessionId = useRef<string | null>(null);
   const retryExpectedVersionRef = useRef(0);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerComposingRef = useRef(false);
+  const recentlyClearedSubmissionRef = useRef<{
+    normalizedText: string;
+    trimmedText: string;
+    clearedAt: number;
+  } | null>(null);
   const [scrollButtonHost, setScrollButtonHost] = useState<HTMLDivElement | null>(null);
   /** 待发送附件条（PromptInputAttachments）的 DOM 宿主：附件条由 portal 挂到这里，
       使其位于工作台功能条（资料/目标/联网）上方；附件状态仍归 PromptInput 所有。 */
@@ -7733,14 +7739,54 @@ export function ChatCanvasPage() {
       const effectiveGenerationMode = draft?.generationMode ?? generationMode;
       const effectiveRequireStreamSvg = draft?.requireStreamSvg ?? requireStreamSvg;
       const effectiveImageSize = draft?.imageSize ?? imageSize;
+      const normalizeLineEndings = (value: string) => value.replace(/\r\n?/g, "\n");
       const clearSubmittedDraft = () => {
         // Queue replay owns its snapshot, not the draft currently being edited.
         if (draft) return;
+        const submittedNormalized = normalizeLineEndings(message.text);
+        const submittedTrimmed = submittedNormalized.trim();
+        const wasComposing = composerComposingRef.current;
         setPendingFiles(current => current.filter(file => !effectivePendingFiles.some(sent => sent.id === file.id)));
         setPendingStickers(current => current.filter(sticker => !effectiveStickers.some(sent => sent.id === sticker.id)));
-        setComposerText(current => current === message.text ? "" : current);
+        let clearedText = false;
+        setComposerText(current => {
+          const currentNormalized = normalizeLineEndings(current);
+          if (
+            currentNormalized === submittedNormalized ||
+            (submittedTrimmed.length > 0 && currentNormalized.trim() === submittedTrimmed) ||
+            (wasComposing && submittedTrimmed.length > 0)
+          ) {
+            clearedText = true;
+            return "";
+          }
+          return current;
+        });
         setLongPaste(current => current === effectiveLongPaste ? null : current);
         setGenerationMode(current => current === effectiveGenerationMode ? "text" : current);
+        if (clearedText) {
+          if (goalMode) clearSessionGoalDraft(workspaceId, sessionId);
+          if (submittedTrimmed.length > 0) {
+            recentlyClearedSubmissionRef.current = {
+              normalizedText: submittedNormalized,
+              trimmedText: submittedTrimmed,
+              clearedAt: Date.now(),
+            };
+          }
+          const el = composerTextareaRef.current;
+          if (el) {
+            // If iOS Safari / WebKit still holds an open IME composition when
+            // the user taps Send, blur once to terminate native marked text so
+            // WebKit cannot re-commit the just-sent string into the empty box.
+            if (wasComposing && document.activeElement === el) {
+              el.blur();
+            }
+            el.defaultValue = "";
+            if (el.value !== "") {
+              el.value = "";
+            }
+            composerComposingRef.current = false;
+          }
+        }
       };
       // 回复进行中提交的新消息进入待发送队列：快照完整草稿（文本、附件、
       // 资料库引用、大文本附件、模式与图片比例），当前生成结束后自动发出，
@@ -8123,6 +8169,7 @@ export function ChatCanvasPage() {
             // 智能体目标模式走统一聊天流：Agent 通过工具从会话上下文中
             // 挖掘学习需求与方向，创建/确认 Goal，再生成待审核的图谱提案，
             // 与普通对话共用同一套 provider/model/thinking 协议。
+            clearSubmittedDraft();
             const sending = send(content, {
               fileIds,
               attachmentFiles,
@@ -8131,7 +8178,6 @@ export function ChatCanvasPage() {
               requireStreamSvg: effectiveRequireStreamSvg,
               sandboxPreflighted: true,
             });
-            clearSubmittedDraft();
             void sending.catch(() => undefined);
             return true;
           }
@@ -8144,6 +8190,7 @@ export function ChatCanvasPage() {
           clearSubmittedDraft();
           return true;
         } else {
+          clearSubmittedDraft();
           const sending = send(content, {
             fileIds,
             attachmentFiles:
@@ -8156,7 +8203,6 @@ export function ChatCanvasPage() {
             sandboxPreflighted:
               requestedGenerationMode === "text" && effectiveAgentMode,
           });
-          clearSubmittedDraft();
           void sending.catch(() => undefined);
           return true;
         }
@@ -12049,8 +12095,56 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 closeSessionMutation.isPending ||
                 goalFlow.busy
               }
-              onChange={(event) => setComposerText(event.currentTarget.value)}
+              onCompositionStart={() => {
+                composerComposingRef.current = true;
+                recentlyClearedSubmissionRef.current = null;
+              }}
+              onCompositionEnd={(event) => {
+                composerComposingRef.current = false;
+                const recent = recentlyClearedSubmissionRef.current;
+                if (!recent) return;
+                if (Date.now() - recent.clearedAt > 350) {
+                  recentlyClearedSubmissionRef.current = null;
+                  return;
+                }
+                const normalized = event.currentTarget.value.replace(/\r\n?/g, "\n");
+                if (
+                  normalized === recent.normalizedText ||
+                  normalized.trim() === recent.trimmedText
+                ) {
+                  event.currentTarget.value = "";
+                  setComposerText("");
+                }
+              }}
+              onChange={(event) => {
+                const nextValue = event.currentTarget.value;
+                const recent = recentlyClearedSubmissionRef.current;
+                if (recent) {
+                  if (Date.now() - recent.clearedAt > 350) {
+                    recentlyClearedSubmissionRef.current = null;
+                  } else {
+                    const normalized = nextValue.replace(/\r\n?/g, "\n");
+                    const trimmed = normalized.trim();
+                    if (
+                      trimmed.length > 0 &&
+                      (normalized === recent.normalizedText ||
+                        trimmed === recent.trimmedText)
+                    ) {
+                      event.currentTarget.value = "";
+                      setComposerText("");
+                      return;
+                    }
+                    if (trimmed.length > 0) {
+                      recentlyClearedSubmissionRef.current = null;
+                    }
+                  }
+                }
+                setComposerText(nextValue);
+              }}
               onKeyDown={(event) => {
+                if (!event.nativeEvent.isComposing) {
+                  recentlyClearedSubmissionRef.current = null;
+                }
                 if (
                   showMentionMenu &&
                   (event.key === "ArrowDown" || event.key === "ArrowUp")
@@ -12100,6 +12194,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 }
               }}
               onPaste={(event) => {
+                recentlyClearedSubmissionRef.current = null;
                 const text = event.clipboardData.getData("text");
                 if (Array.from(text).length > 10_000) {
                   // 大文本粘贴自动转为待发送附件：拦截默认插入，避免把上万
