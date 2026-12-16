@@ -734,4 +734,56 @@ describe("PdfPage GPU memory cap, cleanup & background release", () => {
     expect(onVisiblePageChange).not.toHaveBeenCalledWith(1);
     view.unmount();
   });
+
+  it("preserves page 1 mid-page fraction across hidden -> pagehide(scrollTop=0) -> visible without drift", async () => {
+    pdfRenderMock.numPages = 5;
+    pdfRenderMock.pageHeight = 800;
+    setPhoneViewport(true);
+
+    const view = render(
+      <PdfDocumentViewer
+        blob={pdfBlob()}
+        continuous
+        fitToWidth
+        initialPageFraction={0.55}
+        pageNumber={1}
+        scale={1}
+        theme="paper"
+      />,
+    );
+
+    const surface = (await screen.findByLabelText("PDF 阅读区")) as HTMLDivElement;
+
+    await waitFor(() => {
+      expect(surface.dataset.pdfPage).toBe("1");
+      expect(Number(surface.dataset.pdfPageFraction)).toBeCloseTo(0.55, 2);
+    });
+
+    const expectedBeforeHide = surface.scrollTop;
+    expect(expectedBeforeHide).toBeGreaterThan(300);
+
+    // Hide document, then simulate iOS resetting scrollTop to 0 before pagehide fires.
+    act(() => {
+      setDocumentHidden(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    surface.scrollTop = 0;
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(Number(surface.dataset.pdfPageFraction)).toBeCloseTo(0.55, 2);
+
+    // Return to foreground -> exact mid-page scrollTop is restored and synthetic drift scroll is rejected.
+    act(() => {
+      setDocumentHidden(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(Math.abs(surface.scrollTop - expectedBeforeHide)).toBeLessThanOrEqual(2);
+
+    surface.scrollTop = 0;
+    fireEvent.scroll(surface);
+    expect(Math.abs(surface.scrollTop - expectedBeforeHide)).toBeLessThanOrEqual(2);
+
+    view.unmount();
+  });
 });

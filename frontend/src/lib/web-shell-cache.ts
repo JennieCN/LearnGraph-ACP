@@ -1,6 +1,6 @@
 const CACHE_SCRIPT = '/learngraph-sw.js'
-export const WEB_SHELL_VERSION = 'v17'
-export const WEB_SHELL_CACHE_BUSTER = '2026-12-17-ios-pwa-v17'
+export const WEB_SHELL_VERSION = 'v18'
+export const WEB_SHELL_CACHE_BUSTER = '2026-12-17-ios-pwa-v18'
 const RELOAD_GUARD_KEY = 'lg:sw-controllerchange-reloaded'
 
 export interface WebShellUpdateSnapshot {

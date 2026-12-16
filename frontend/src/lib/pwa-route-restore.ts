@@ -147,6 +147,42 @@ export function isSourcesRoutePath(routePath: string): boolean {
   return /^\/w\/[^/]+\/sources\/?$/.test(pathname);
 }
 
+export function isFallbackLandingRoute(workspaceId: string, routePath: string): boolean {
+  if (!workspaceId) return false;
+  const { pathname } = splitPathnameAndSearch(routePath);
+  const normalized = pathname.replace(/\/+$/, "");
+  return (
+    normalized === `/w/${workspaceId}/chats` ||
+    normalized === `/w/${workspaceId}/chat/new`
+  );
+}
+
+export function isDeepWorkspaceRoute(workspaceId: string, routePath: string): boolean {
+  if (!workspaceId) return false;
+  const { pathname } = splitPathnameAndSearch(routePath);
+  const normalized = pathname.replace(/\/+$/, "");
+  const prefix = `/w/${workspaceId}/`;
+  if (!normalized.startsWith(prefix)) return false;
+  const rest = normalized.slice(prefix.length);
+  const segments = rest.split("/").filter(Boolean);
+  if (segments.length < 2) return false;
+  const [primary, child] = segments;
+  if (primary === "chat") return Boolean(child && child !== "new");
+  return primary === "documents" || primary === "graphs";
+}
+
+export function shouldPreserveSavedRouteOnInitialLanding(
+  workspaceId: string,
+  nextRoute: string,
+  savedRoute: string | null,
+): boolean {
+  if (!savedRoute) return false;
+  return (
+    isFallbackLandingRoute(workspaceId, nextRoute) &&
+    isDeepWorkspaceRoute(workspaceId, savedRoute)
+  );
+}
+
 /**
  * Normalizes a route key for scroll & retention tracking.
  * Chat session routes (`/w/:wid/chat/:sessionId`) collapse temporary query
@@ -679,6 +715,9 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
     authenticated: auth.authenticated,
     workspaceId: auth.workspaceId,
     routeKey,
+    previousValidRouteKey: null as string | null,
+    skipRouteOverwrite: false,
+    flushedInHiddenCycle: false,
     restorePending: false,
     userInteracted: false,
     ignoreScrollUntil: 0,
@@ -694,7 +733,25 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
     if (!auth.authenticated || !auth.workspaceId) return;
     if (!isValidWorkspaceRoute(auth.workspaceId, routeKey)) return;
 
-    saveLastWorkspaceRoute(auth.workspaceId, routeKey);
+    const isInitialColdLanding =
+      stateRef.current.previousValidRouteKey === null &&
+      !stateRef.current.userInteracted;
+    const existingSaved = isInitialColdLanding
+      ? readLastWorkspaceRoute(auth.workspaceId)
+      : null;
+    const preserveSavedDeepRoute =
+      isInitialColdLanding &&
+      shouldPreserveSavedRouteOnInitialLanding(
+        auth.workspaceId,
+        routeKey,
+        existingSaved,
+      );
+
+    stateRef.current.previousValidRouteKey = routeKey;
+    stateRef.current.skipRouteOverwrite = preserveSavedDeepRoute;
+    if (!preserveSavedDeepRoute) {
+      saveLastWorkspaceRoute(auth.workspaceId, routeKey);
+    }
 
     stateRef.current.userInteracted = false;
     stateRef.current.restorePending = false;
@@ -749,12 +806,28 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
       cancelThrottle();
       if (!isMobileOrPwaRetentionActive()) return;
 
-      const { authenticated, workspaceId, routeKey: activeRoute, restorePending, userInteracted } =
-        stateRef.current;
+      const {
+        authenticated,
+        workspaceId,
+        routeKey: activeRoute,
+        skipRouteOverwrite,
+        flushedInHiddenCycle,
+        restorePending,
+        userInteracted,
+      } = stateRef.current;
       if (!authenticated || !workspaceId) return;
       if (!isValidWorkspaceRoute(workspaceId, activeRoute)) return;
 
-      saveLastWorkspaceRoute(workspaceId, activeRoute);
+      if (!skipRouteOverwrite || userInteracted) {
+        saveLastWorkspaceRoute(workspaceId, activeRoute);
+      }
+
+      // Avoid clobbering a clean pre-background scroll position on late pagehide
+      // or unmount after visibilitychange:hidden already flushed once.
+      if (flushedInHiddenCycle) return;
+      if (document.visibilityState === "hidden") {
+        stateRef.current.flushedInHiddenCycle = true;
+      }
 
       // Avoid clobbering a saved non-zero position while restore is still
       // waiting for async content and the user has not interacted yet.
@@ -762,6 +835,7 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
 
       const container = resolvePrimaryScrollContainer(activeRoute);
       if (!container) return;
+      if (container.clientHeight <= 0 || container.scrollHeight <= 0) return;
       const snapshot = captureElementScrollPosition(container);
       saveScrollPosition(activeRoute, snapshot);
       lastWrittenAt = Date.now();
@@ -769,12 +843,23 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
 
     const onUserScrollIntent = () => {
       if (!isMobileOrPwaRetentionActive()) return;
+      if (document.visibilityState === "hidden") return;
       stateRef.current.userInteracted = true;
+      stateRef.current.skipRouteOverwrite = false;
       stateRef.current.ignoreScrollUntil = 0;
+    };
+
+    const onForegroundReset = () => {
+      if (document.visibilityState !== "hidden") {
+        stateRef.current.flushedInHiddenCycle = false;
+      }
     };
 
     const onScrollCapture = (event: Event) => {
       if (!isMobileOrPwaRetentionActive()) return;
+      if (document.visibilityState === "hidden" || stateRef.current.flushedInHiddenCycle) {
+        return;
+      }
       const { authenticated, workspaceId, routeKey: activeRoute, restorePending, userInteracted, ignoreScrollUntil } =
         stateRef.current;
       if (!authenticated || !workspaceId) return;
@@ -795,6 +880,9 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
       } else if (throttleTimer === null) {
         throttleTimer = setTimeout(() => {
           throttleTimer = null;
+          if (document.visibilityState === "hidden" || stateRef.current.flushedInHiddenCycle) {
+            return;
+          }
           const liveContainer = resolvePrimaryScrollContainer(stateRef.current.routeKey);
           if (!liveContainer) return;
           if (!isValidWorkspaceRoute(stateRef.current.workspaceId ?? "", stateRef.current.routeKey)) {
@@ -812,6 +900,8 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
     document.addEventListener("scroll", onScrollCapture, { capture: true, passive: true });
     document.addEventListener("touchstart", onUserScrollIntent, { capture: true, passive: true });
     document.addEventListener("wheel", onUserScrollIntent, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", onForegroundReset);
+    window.addEventListener("pageshow", onForegroundReset);
 
     const uninstallRetention = installMobileBackgroundRetention({
       queryClient,
@@ -819,11 +909,15 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
     });
 
     return () => {
-      flushCurrentRouteAndScroll();
+      if (document.visibilityState !== "hidden" && !stateRef.current.flushedInHiddenCycle) {
+        flushCurrentRouteAndScroll();
+      }
       cancelThrottle();
       document.removeEventListener("scroll", onScrollCapture, true);
       document.removeEventListener("touchstart", onUserScrollIntent, true);
       document.removeEventListener("wheel", onUserScrollIntent, true);
+      document.removeEventListener("visibilitychange", onForegroundReset);
+      window.removeEventListener("pageshow", onForegroundReset);
       uninstallRetention();
     };
   }, [queryClient]);

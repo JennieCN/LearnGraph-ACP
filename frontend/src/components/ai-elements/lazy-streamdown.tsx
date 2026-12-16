@@ -4,6 +4,7 @@ import "streamdown/styles.css";
 import { Streamdown, defaultRehypePlugins } from "streamdown";
 import { FluentEmoji } from "@/components/chat/answer-icon";
 import { getFluentEmoji } from "@/lib/fluent-emoji";
+import { normalizeLatexDelimiters } from "@/lib/markdown";
 import { rehypeFluentEmoji } from "@/lib/rehype-fluent-emoji";
 import { cjk } from "@streamdown/cjk";
 import { code } from "@streamdown/code";
@@ -118,6 +119,10 @@ export function LazyStreamdown({
     return () => { cancelled = true; };
   }, [hasMermaid]);
 
+  const normalizedChildren = useMemo(
+    () => (typeof children === "string" ? normalizeLatexDelimiters(children) : ""),
+    [children],
+  );
   const plugins = pluginsByMode[codeHighlight];
   return (
     <Streamdown
@@ -131,7 +136,7 @@ export function LazyStreamdown({
       rehypePlugins={rehypePlugins}
       remend={resolvedRemend}
     >
-      {typeof children === "string" ? children : ""}
+      {normalizedChildren}
     </Streamdown>
   );
 }

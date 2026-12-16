@@ -590,6 +590,7 @@ function ContinuousPdfPages({
   );
   const backgroundAnchorRef = useRef<{ page: number; fraction: number } | null>(null);
   const foregroundSuppressUntilRef = useRef(0);
+  const userInteractedSinceForegroundRef = useRef(true);
   const previous = useRef<{ offsets: number[]; page: number; jump: typeof jumpTo }>(undefined);
   useEffect(() => {
     if (!fitToWidth) {
@@ -665,9 +666,25 @@ function ContinuousPdfPages({
   );
   useEffect(() => {
     let restoreFrame = 0;
+    let restoreFollowUpTimer: ReturnType<typeof setTimeout> | null = null;
     const captureBackgroundAnchor = () => {
-      isHiddenRef.current = true;
       const element = surface.current;
+      // If we already captured a clean anchor during this hidden cycle (e.g.
+      // visibilitychange:hidden followed by pagehide), re-flush it without
+      // re-sampling a potentially zeroed/shifted scrollTop.
+      if (isHiddenRef.current && backgroundAnchorRef.current) {
+        if (element) {
+          syncDomPosition(
+            element,
+            backgroundAnchorRef.current.page,
+            backgroundAnchorRef.current.fraction,
+            true,
+            true,
+          );
+        }
+        return;
+      }
+      isHiddenRef.current = true;
       let anchor = {
         page: visiblePage.current,
         fraction: visibleFractionRef.current,
@@ -675,7 +692,10 @@ function ContinuousPdfPages({
       if (element) {
         if (!hasUserScrolledRef.current && pendingRestoreRef.current) {
           anchor = pendingRestoreRef.current;
-        } else if (element.scrollTop > 0 || visiblePage.current === 1) {
+        } else if (
+          element.scrollTop > 0 ||
+          (visiblePage.current === 1 && visibleFractionRef.current <= 0.02)
+        ) {
           anchor = positionFromTop(element.scrollTop, offsetsRef.current);
         }
         visiblePage.current = anchor.page;
@@ -686,14 +706,22 @@ function ContinuousPdfPages({
     };
     const restoreForegroundAnchor = () => {
       isHiddenRef.current = false;
-      foregroundSuppressUntilRef.current = Date.now() + 250;
+      userInteractedSinceForegroundRef.current = false;
+      foregroundSuppressUntilRef.current = Date.now() + 600;
       const anchor = backgroundAnchorRef.current;
       const element = surface.current;
       if (!anchor || !element) return;
       const applyAnchor = () => {
         const currentElement = surface.current;
         const currentAnchor = backgroundAnchorRef.current;
-        if (!currentElement || !currentAnchor || isHiddenRef.current) return;
+        if (
+          !currentElement ||
+          !currentAnchor ||
+          isHiddenRef.current ||
+          userInteractedSinceForegroundRef.current
+        ) {
+          return;
+        }
         const expectedTop = scrollTopFor(offsetsRef.current, currentAnchor.page, currentAnchor.fraction);
         if (Math.abs(currentElement.scrollTop - expectedTop) > 2) {
           programmaticTargetTopRef.current = expectedTop;
@@ -706,6 +734,13 @@ function ContinuousPdfPages({
       applyAnchor();
       cancelAnimationFrame(restoreFrame);
       restoreFrame = requestAnimationFrame(applyAnchor);
+      if (restoreFollowUpTimer !== null) {
+        clearTimeout(restoreFollowUpTimer);
+      }
+      restoreFollowUpTimer = setTimeout(() => {
+        restoreFollowUpTimer = null;
+        applyAnchor();
+      }, 150);
     };
     const onVisibilityChange = () => {
       if (document.hidden || document.visibilityState === "hidden") {
@@ -727,6 +762,9 @@ function ContinuousPdfPages({
     window.addEventListener("pageshow", onPageShow);
     return () => {
       cancelAnimationFrame(restoreFrame);
+      if (restoreFollowUpTimer !== null) {
+        clearTimeout(restoreFollowUpTimer);
+      }
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pageshow", onPageShow);
@@ -793,7 +831,9 @@ function ContinuousPdfPages({
       } else if (
         backgroundAnchorRef.current &&
         (isHiddenRef.current ||
-          (element.scrollTop === 0 && backgroundAnchorRef.current.page > 1))
+          !userInteractedSinceForegroundRef.current ||
+          (element.scrollTop === 0 &&
+            (backgroundAnchorRef.current.page > 1 || backgroundAnchorRef.current.fraction > 0.02)))
       ) {
         anchor = backgroundAnchorRef.current;
       } else {
@@ -801,7 +841,7 @@ function ContinuousPdfPages({
         if (
           liveTop === 0 &&
           scrollTopRef.current > 0 &&
-          visiblePage.current > 1 &&
+          (visiblePage.current > 1 || visibleFractionRef.current > 0.02) &&
           (isHiddenRef.current || Date.now() < foregroundSuppressUntilRef.current)
         ) {
           anchor = {
@@ -841,7 +881,17 @@ function ContinuousPdfPages({
     : Math.min(pdf.numPages, visibleLast + 1);
   return (
     <div ref={surface} className="document-pdf-surface document-pdf-surface--continuous" data-theme={theme} data-tool={ink?.tool}
+      onTouchStart={() => {
+        userInteractedSinceForegroundRef.current = true;
+        foregroundSuppressUntilRef.current = 0;
+      }}
+      onWheel={() => {
+        userInteractedSinceForegroundRef.current = true;
+        foregroundSuppressUntilRef.current = 0;
+      }}
       onPointerDownCapture={event => {
+        userInteractedSinceForegroundRef.current = true;
+        foregroundSuppressUntilRef.current = 0;
         if (ink?.tool !== "hand" || event.button !== 0 || !event.isPrimary) return;
         event.preventDefault();
         event.stopPropagation();
@@ -881,21 +931,27 @@ function ContinuousPdfPages({
           }
           programmaticTargetTopRef.current = null;
         }
-        if (Date.now() < foregroundSuppressUntilRef.current && top === 0 && visiblePage.current > 1) {
+        if (
+          Date.now() < foregroundSuppressUntilRef.current &&
+          !userInteractedSinceForegroundRef.current &&
+          (backgroundAnchorRef.current || visiblePage.current > 1 || visibleFractionRef.current > 0.02)
+        ) {
           const anchor = backgroundAnchorRef.current ?? {
             page: visiblePage.current,
             fraction: visibleFractionRef.current,
           };
           const restoredTop = scrollTopFor(offsets, anchor.page, anchor.fraction);
-          programmaticTargetTopRef.current = restoredTop;
-          element.scrollTop = restoredTop;
-          scrollTopRef.current = restoredTop;
-          return;
+          if (Math.abs(top - restoredTop) > 2) {
+            programmaticTargetTopRef.current = restoredTop;
+            element.scrollTop = restoredTop;
+            scrollTopRef.current = restoredTop;
+            return;
+          }
         }
         if (
           !hasUserScrolledRef.current &&
           pendingRestoreRef.current &&
-          pendingRestoreRef.current.page > 1 &&
+          (pendingRestoreRef.current.page > 1 || pendingRestoreRef.current.fraction > 0.02) &&
           top === 0
         ) {
           const restoredTop = scrollTopFor(

@@ -266,24 +266,25 @@ describe("Track B: P1-5 mobile hot-mount window, history collapse threshold, and
     expect(phoneInFlight.backgroundTrimmed).toBe(false);
   });
 
-  it("marks non-last-2 rows as backgroundTrimmed when phone document is hidden, preserving last 2", () => {
-    const total = 10;
-    // Index 7 (3rd from end) -> trimmed on hidden phone
+  it("keeps <= 40 rows untrimmed on hidden phone (0px hot-switch drift) and for > 40 rows only trims strictly below readingAnchorRowIndex outside last 2", () => {
+    // Normal conversation (<= 40 rows): never backgroundTrimmed so app switch produces 0px drift.
     expect(
       computeLazyMessageMountPolicy({
         isPhoneViewport: true,
         isDocumentHidden: true,
         messageIndex: 7,
-        totalVisibleRows: total,
+        totalVisibleRows: 10,
         role: "assistant",
         isMessageInFlight: false,
         hasActiveVoiceTask: false,
         isEditing: false,
       }).backgroundTrimmed,
-    ).toBe(true);
+    ).toBe(false);
 
-    // Index 8 & 9 (last 2) -> preserved
-    for (const idx of [8, 9]) {
+    // Very long conversation (> 40 rows) with readingAnchorRowIndex = 20:
+    const total = 45;
+    // Row above or at reading anchor (index 10, 20) -> NEVER trimmed (prevents upward reflow).
+    for (const idx of [10, 20]) {
       expect(
         computeLazyMessageMountPolicy({
           isPhoneViewport: true,
@@ -294,6 +295,39 @@ describe("Track B: P1-5 mobile hot-mount window, history collapse threshold, and
           isMessageInFlight: false,
           hasActiveVoiceTask: false,
           isEditing: false,
+          readingAnchorRowIndex: 20,
+        }).backgroundTrimmed,
+      ).toBe(false);
+    }
+
+    // Row strictly below reading anchor & outside ±2 & outside last 2 (index 30) -> trimmed
+    expect(
+      computeLazyMessageMountPolicy({
+        isPhoneViewport: true,
+        isDocumentHidden: true,
+        messageIndex: 30,
+        totalVisibleRows: total,
+        role: "assistant",
+        isMessageInFlight: false,
+        hasActiveVoiceTask: false,
+        isEditing: false,
+        readingAnchorRowIndex: 20,
+      }).backgroundTrimmed,
+    ).toBe(true);
+
+    // Index 43 & 44 (last 2) -> preserved
+    for (const idx of [43, 44]) {
+      expect(
+        computeLazyMessageMountPolicy({
+          isPhoneViewport: true,
+          isDocumentHidden: true,
+          messageIndex: idx,
+          totalVisibleRows: total,
+          role: "assistant",
+          isMessageInFlight: false,
+          hasActiveVoiceTask: false,
+          isEditing: false,
+          readingAnchorRowIndex: 20,
         }).backgroundTrimmed,
       ).toBe(false);
     }
@@ -303,7 +337,7 @@ describe("Track B: P1-5 mobile hot-mount window, history collapse threshold, and
       computeLazyMessageMountPolicy({
         isPhoneViewport: false,
         isDocumentHidden: true,
-        messageIndex: 1,
+        messageIndex: 30,
         totalVisibleRows: total,
         role: "assistant",
         isMessageInFlight: false,
@@ -316,13 +350,14 @@ describe("Track B: P1-5 mobile hot-mount window, history collapse threshold, and
     const nearAnchor = computeLazyMessageMountPolicy({
       isPhoneViewport: true,
       isDocumentHidden: true,
-      messageIndex: 2,
+      messageIndex: 22,
       totalVisibleRows: total,
       role: "assistant",
       isMessageInFlight: false,
       hasActiveVoiceTask: false,
       isEditing: false,
       isNearReadingAnchor: true,
+      readingAnchorRowIndex: 20,
     });
     expect(nearAnchor.eagerMount).toBe(true);
     expect(nearAnchor.backgroundTrimmed).toBe(false);

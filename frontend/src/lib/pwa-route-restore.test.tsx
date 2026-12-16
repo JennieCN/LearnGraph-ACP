@@ -528,5 +528,92 @@ describe("pwa-route-restore", () => {
       window.removeEventListener(CONVERSATION_RESTORE_SCROLL_EVENT, onRestore);
       window.removeEventListener("learngraph:conversation-scroll-bottom", onScrollBottom);
     });
+
+    it("does not overwrite a saved /chat/:id or /documents/:id route on initial cold-start landing at /chats, and blocks hidden-cycle scroll clobber", () => {
+      setMatchMedia({ "(max-width: 1023px)": true });
+      const queryClient = new QueryClient();
+      saveLastWorkspaceRoute("ws-1", "/w/ws-1/chat/sess-reading");
+
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <AuthContext.Provider value={makeAuthValue()}>
+            <MemoryRouter initialEntries={["/w/ws-1/chats"]}>
+              <MobileRetentionBridge queryClient={queryClient} />
+              <div data-mobile-primary-scroll="chats" data-testid="chats-scroller" />
+            </MemoryRouter>
+          </AuthContext.Provider>
+        </QueryClientProvider>,
+      );
+
+      // Cold-start landing on /chats must NOT clobber the saved /chat/sess-reading route!
+      expect(readLastWorkspaceRoute("ws-1")).toBe("/w/ws-1/chat/sess-reading");
+
+      // Even if backgrounded immediately before any user interaction, saved deep route stays intact.
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "hidden",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("pagehide"));
+      expect(readLastWorkspaceRoute("ws-1")).toBe("/w/ws-1/chat/sess-reading");
+
+      // Once user actually interacts on /chats, saving /chats resumes normally.
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      document.dispatchEvent(new Event("touchstart", { bubbles: true }));
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "hidden",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(readLastWorkspaceRoute("ws-1")).toBe("/w/ws-1/chats");
+
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      view.unmount();
+    });
+
+    it("ignores synthetic drift scroll events after visibilitychange:hidden and prevents duplicate pagehide overwrite", () => {
+      setMatchMedia({ "(max-width: 1023px)": true });
+      const queryClient = new QueryClient();
+
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <AuthContext.Provider value={makeAuthValue()}>
+            <MemoryRouter initialEntries={["/w/ws-1/sources"]}>
+              <MobileRetentionBridge queryClient={queryClient} />
+              <div data-mobile-primary-scroll="sources" data-testid="sources-scroller" />
+            </MemoryRouter>
+          </AuthContext.Provider>
+        </QueryClientProvider>,
+      );
+
+      const scroller = screen.getByTestId("sources-scroller");
+      setScrollMetrics(scroller, { scrollTop: 940, scrollHeight: 3000, clientHeight: 700 });
+
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "hidden",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(readSavedScrollPosition("/w/ws-1/sources")?.scrollTop).toBe(940);
+
+      // Simulate iOS WebKit resetting scrollTop to 0 during backgrounding before pagehide fires.
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+      window.dispatchEvent(new Event("pagehide"));
+      expect(readSavedScrollPosition("/w/ws-1/sources")?.scrollTop).toBe(940);
+
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      view.unmount();
+    });
   });
 });

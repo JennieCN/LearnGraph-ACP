@@ -13,7 +13,10 @@ import {
   isHtmlCodeLanguage,
 } from "@/components/chat/html-code-preview";
 import { ExpandableContent } from "@/components/shared/expandable-content";
-import { normalizeLatexDelimiters } from "@/lib/markdown";
+import {
+  hasUnclosedDisplayMath,
+  normalizeLatexDelimiters,
+} from "@/lib/markdown";
 
 /**
  * Parser-level incremental markdown rendering for an append-only stream.
@@ -215,48 +218,82 @@ export class IncrementalMarkdownParser {
     text: string,
     regionStart = 0,
   ): IncrementalBlocks {
-    const blocks = tree.children;
+    // remark-parse + remark-gfm does not know about `$$...$$` / `\[...\]`
+    // display math blocks. Merge adjacent blocks whenever an earlier non-code
+    // block leaves display math unclosed (e.g. a multi-line `$$\begin{aligned}`
+    // containing a blank line), so we never freeze one half of a formula.
+    const rawBlocks = tree.children;
+    const blocks: PositionedBlock[] = [];
+    let openMathGroup: PositionedBlock | null = null;
+    for (let index = 0; index < rawBlocks.length; index += 1) {
+      const node = rawBlocks[index];
+      const relStart = node.position?.start.offset;
+      const relEnd = node.position?.end.offset;
+      const absStart = regionStart + (relStart ?? 0);
+      const absEnd = regionStart + (relEnd ?? text.length);
+      const key = regionStart + (relStart ?? -(index + 1));
+
+      if (openMathGroup !== null) {
+        const mergedEnd = absEnd;
+        const mergedSlice = text.slice(openMathGroup.start, mergedEnd);
+        const mergedNode = {
+          type: "paragraph",
+          children: [],
+          position: {
+            start: { offset: openMathGroup.start - regionStart },
+            end: { offset: mergedEnd - regionStart },
+          },
+        } as unknown as RootContent;
+        openMathGroup = {
+          node: mergedNode,
+          start: openMathGroup.start,
+          end: mergedEnd,
+          key: openMathGroup.key,
+        };
+        blocks[blocks.length - 1] = openMathGroup;
+        if (!hasUnclosedDisplayMath(mergedSlice)) {
+          openMathGroup = null;
+        }
+        continue;
+      }
+
+      const positioned: PositionedBlock = {
+        node,
+        start: absStart,
+        end: absEnd,
+        key,
+      };
+      blocks.push(positioned);
+      if (node.type !== "code" && hasUnclosedDisplayMath(text.slice(absStart, absEnd))) {
+        openMathGroup = positioned;
+      }
+    }
+
     // All but the trailing UNSTABLE_TAIL_BLOCKS are final now. The safety
     // margin keeps the second-to-last block in the unstable region so a
     // frontier reshape (e.g. a list item absorbing a following line) can
     // never corrupt a block we already froze.
-    let firstUnstable = Math.max(0, blocks.length - UNSTABLE_TAIL_BLOCKS);
-    for (const node of blocks.slice(0, firstUnstable)) {
-      const start = node.position?.start.offset;
-      const end = node.position?.end.offset;
-      this.stable.push({
-        node,
-        start: regionStart + (start ?? 0),
-        end: regionStart + (end ?? 0),
-        key: regionStart + (start ?? 0),
-      });
+    const firstUnstable = Math.max(0, blocks.length - UNSTABLE_TAIL_BLOCKS);
+    for (const block of blocks.slice(0, firstUnstable)) {
+      this.stable.push(block);
     }
     // Advance the parse frontier to the first unstable block's start.
     const frontier = blocks[firstUnstable];
-    if (frontier !== undefined && frontier.position?.start.offset !== undefined) {
-      this.activeStart = regionStart + frontier.position.start.offset;
+    if (frontier !== undefined) {
+      this.activeStart = frontier.start;
     } else if (firstUnstable > 0) {
       // No frontier block (empty tail) — everything parsed is final.
       const last = blocks[blocks.length - 1];
-      if (last?.position?.end.offset !== undefined) {
-        this.activeStart = regionStart + last.position.end.offset;
+      if (last !== undefined) {
+        this.activeStart = last.end;
       }
     } else {
       // Whole region is the unstable tail; keep the frontier where it was so
       // the same region re-parses next frame (it is still growing).
     }
-    const tail = blocks.slice(firstUnstable).map((node, index) => {
-      const start = node.position?.start.offset;
-      const end = node.position?.end.offset;
-      return {
-        node,
-        start: regionStart + (start ?? 0),
-        end: regionStart + (end ?? text.length),
-        key: regionStart + (start ?? -(index + 1)),
-      };
-    });
+    const tail = blocks.slice(firstUnstable);
     this.cached = { frozen: [...this.stable], tail, generation: this.generation };
-      return this.cached!;
+    return this.cached!;
   }
 }
 
@@ -518,7 +555,12 @@ class IncrementalRenderer {
     // growing stream never re-parses an unbounded container on each chunk.
     const customList = node.type === "list" && src.length <= MAX_ACTIVE_PARSE_CHARS &&
       this.components?.[node.ordered ? "ol" : "ul"];
-    if (!customList && depth < MAX_CONTAINER_DEPTH && isContainerBlock(node)) {
+    if (
+      !customList &&
+      depth < MAX_CONTAINER_DEPTH &&
+      isContainerBlock(node) &&
+      !hasUnclosedDisplayMath(src)
+    ) {
       return this.renderContainer(text, block, node, depth, appendOnly, streamingBlock);
     }
     // Leaf block: render its source slice through the exact streamdown
@@ -569,6 +611,18 @@ class IncrementalRenderer {
         start: positionBase + start,
         end: positionBase + end,
         key: positionBase + start,
+      });
+    }
+    // Never split a container whose child slices leave display math unclosed.
+    if (items.some((item) => hasUnclosedDisplayMath(text.slice(item.start, item.end)))) {
+      return createElement(LazyStreamdown, {
+        codeHighlight: this.codeHighlight,
+        components: this.components,
+        isAnimating: streamingBlock,
+        parseIncompleteMarkdown: streamingBlock,
+        remend: STREAMING_REMEND_OPTIONS,
+        key: String(block.key),
+        children: normalizeLatexDelimiters(text.slice(block.start, block.end)),
       });
     }
     // Stable items hit the shared block cache (zero re-render); the active

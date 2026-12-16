@@ -6,8 +6,8 @@
  * enough to reopen the UI during a short outage, while API data continues to
  * use the app's own persistence.
  */
-const SHELL_CACHE = 'learngraph-shell-v17'
-const ASSET_CACHE = 'learngraph-assets-v17'
+const SHELL_CACHE = 'learngraph-shell-v18'
+const ASSET_CACHE = 'learngraph-assets-v18'
 const MAX_CACHED_ASSETS = 240
 const NAVIGATE_NETWORK_TIMEOUT_MS = 600
 const ROUTES = ['/', '/auth/login', '/auth/change-password']

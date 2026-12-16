@@ -145,6 +145,7 @@ export function installMobileBackgroundRetention(
 
   const { queryClient, onFlushState, trimDelayMs = MOBILE_BACKGROUND_TRIM_DELAY_MS } = options;
   let trimTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushedWhileHidden = false;
   let trimmedWhileHidden = false;
 
   const cancelTrimTimer = () => {
@@ -156,6 +157,7 @@ export function installMobileBackgroundRetention(
 
   const restorePersistenceOnForeground = () => {
     cancelTrimTimer();
+    flushedWhileHidden = false;
     trimmedWhileHidden = false;
     setPersistedQueryCachePaused(queryClient, false);
   };
@@ -184,7 +186,8 @@ export function installMobileBackgroundRetention(
     }
 
     if (document.visibilityState === "hidden") {
-      if (!trimmedWhileHidden) {
+      if (!flushedWhileHidden && !trimmedWhileHidden) {
+        flushedWhileHidden = true;
         flushAllNow();
       }
       cancelTrimTimer();
@@ -207,7 +210,10 @@ export function installMobileBackgroundRetention(
       // paused so pagehide never overwrites localStorage with the trimmed RAM state.
       return;
     }
-    flushAllNow();
+    if (!flushedWhileHidden) {
+      flushedWhileHidden = true;
+      flushAllNow();
+    }
     trimForBackgroundNow();
   };
 

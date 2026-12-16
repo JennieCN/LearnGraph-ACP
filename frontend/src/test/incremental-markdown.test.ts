@@ -34,4 +34,34 @@ describe("IncrementalMarkdownParser", () => {
     expect(code && "streamInitial" in code.node).toBe(false);
     expect(closed.tail.some((block) => block.node.type === "paragraph")).toBe(true);
   });
+
+  it("never splits a multi-line $$...$$ display math block containing blank lines across frozen blocks", () => {
+    const parser = new IncrementalMarkdownParser();
+    const epoch = {};
+    const doc = [
+      "Intro paragraph.",
+      "",
+      "$$\\begin{aligned}",
+      "a &= 1 \\\\",
+      "",
+      "b &= 2",
+      "\\end{aligned}$$",
+      "",
+      "After one.",
+      "",
+      "After two.",
+      "",
+      "After three.",
+    ].join("\n");
+
+    const parsed = parser.update(doc, epoch);
+    const allBlocks = [...parsed.frozen, ...parsed.tail];
+    const mathBlock = allBlocks.find((block) =>
+      doc.slice(block.start, block.end).includes("\\begin{aligned}"),
+    );
+    expect(mathBlock).toBeDefined();
+    const mathSlice = doc.slice(mathBlock!.start, mathBlock!.end);
+    expect(mathSlice).toContain("\\begin{aligned}");
+    expect(mathSlice).toContain("\\end{aligned}$$");
+  });
 });

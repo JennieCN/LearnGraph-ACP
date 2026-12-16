@@ -2359,6 +2359,12 @@ export function shouldThrottleForegroundResume(
 export const DESKTOP_EAGER_MOUNT_WINDOW = 16;
 export const MOBILE_EAGER_MOUNT_WINDOW = 6;
 export const MOBILE_BACKGROUND_KEEP_TAIL = 2;
+/**
+ * Only background-trim rows strictly below the active reading position in very
+ * long threads (> 40 rows). Normal sessions (<= 40 rows) keep their mounted DOM
+ * intact across app switches so returning from another app produces 0px drift.
+ */
+export const MOBILE_BACKGROUND_TRIM_ROW_THRESHOLD = 40;
 export const DESKTOP_HISTORY_COLLAPSE_THRESHOLD = 120;
 export const MOBILE_HISTORY_COLLAPSE_THRESHOLD = 40;
 
@@ -2379,6 +2385,8 @@ export interface LazyMessageMountPolicyInput {
   isEditing: boolean;
   /** True when this row is within ±2 of the active reading/restore anchor. */
   isNearReadingAnchor?: boolean;
+  /** Index of the active reading anchor row; rows at or above it are never trimmed. */
+  readingAnchorRowIndex?: number;
 }
 
 export interface LazyMessageMountPolicy {
@@ -2399,6 +2407,7 @@ export function computeLazyMessageMountPolicy(
     hasActiveVoiceTask,
     isEditing,
     isNearReadingAnchor = false,
+    readingAnchorRowIndex = -1,
   } = input;
   const eagerWindow = isPhoneViewport
     ? MOBILE_EAGER_MOUNT_WINDOW
@@ -2410,11 +2419,15 @@ export function computeLazyMessageMountPolicy(
     isPinned || inEagerTail || (!isPhoneViewport && role === "user");
   const inBackgroundKeepTail =
     messageIndex >= totalVisibleRows - MOBILE_BACKGROUND_KEEP_TAIL;
+  const isAtOrAboveReadingAnchor =
+    readingAnchorRowIndex >= 0 && messageIndex <= readingAnchorRowIndex;
   const backgroundTrimmed =
     isPhoneViewport &&
     isDocumentHidden &&
+    totalVisibleRows > MOBILE_BACKGROUND_TRIM_ROW_THRESHOLD &&
     !isPinned &&
-    !inBackgroundKeepTail;
+    !inBackgroundKeepTail &&
+    !isAtOrAboveReadingAnchor;
   return { eagerMount, backgroundTrimmed };
 }
 
@@ -2654,6 +2667,12 @@ export function LazyMessageMount({
       (entries) => {
         const entry = entries[0];
         if (!entry) return;
+        // Ignore transient intersection drops emitted while the document is
+        // hidden (iOS app-switcher snapshots) so mounted rows never unmount or
+        // lose their measured height across background/foreground transitions.
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          return;
+        }
         if (entry.isIntersecting) {
           const measured = Math.round(node.getBoundingClientRect().height);
           measuredHeightRef.current = Math.max(
@@ -4041,7 +4060,7 @@ export function ChatCanvasPage() {
         started: false,
         done: false,
       };
-      anchorWriteSuppressUntilRef.current = Date.now() + 3_000;
+      anchorWriteSuppressUntilRef.current = Date.now() + 5_500;
       setReadingAnchorMessageId(saved.anchorMessageId);
       resetConversation({ initialMode: "MANUAL_READING" });
     } else {
@@ -4691,13 +4710,13 @@ export function ChatCanvasPage() {
   }, [isPhoneViewport]);
 
   // Message-ID scroll anchor persistence (250ms scroll throttle + hidden/pagehide/unmount)
-  // and background/foreground stabilization so backgroundTrimmed never unmounts or drifts
-  // the user's current reading region.
+  // and background/foreground stabilization so app switches produce 0px drift.
   useEffect(() => {
     if (typeof window === "undefined" || typeof document === "undefined") return;
     const activeScope = `${workspaceId}:${sessionId}`;
     let throttleTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSavedAt = 0;
+    let capturedInHiddenCycle = false;
 
     const cancelThrottle = () => {
       if (throttleTimer !== null) {
@@ -4706,8 +4725,13 @@ export function ChatCanvasPage() {
       }
     };
 
-    const recordAnchorNow = (): ChatScrollAnchorRecord | null => {
+    const recordAnchorNow = (
+      options: { allowWhenHidden?: boolean } = {},
+    ): ChatScrollAnchorRecord | null => {
       if (!workspaceId || !sessionId || sessionId === "new") return null;
+      if (!options.allowWhenHidden && document.visibilityState === "hidden") {
+        return null;
+      }
       const pending = pendingAnchorRestoreRef.current;
       if (pending && pending.scope === activeScope && !pending.done) {
         return null;
@@ -4734,6 +4758,7 @@ export function ChatCanvasPage() {
       if (!(target instanceof HTMLElement) || !target.hasAttribute("data-conversation-scroll")) {
         return;
       }
+      if (capturedInHiddenCycle || document.visibilityState === "hidden") return;
       const pending = pendingAnchorRestoreRef.current;
       if (pending && pending.scope === activeScope && !pending.done) return;
       if (Date.now() < anchorWriteSuppressUntilRef.current) return;
@@ -4746,6 +4771,7 @@ export function ChatCanvasPage() {
       } else if (throttleTimer === null) {
         throttleTimer = setTimeout(() => {
           throttleTimer = null;
+          if (capturedInHiddenCycle || document.visibilityState === "hidden") return;
           recordAnchorNow();
         }, 250 - elapsed);
       }
@@ -4754,46 +4780,75 @@ export function ChatCanvasPage() {
     const onUserScrollIntent = () => {
       // User manually scrolled/touched: lift write suppression so their new
       // reading position is recorded promptly.
+      if (capturedInHiddenCycle || document.visibilityState === "hidden") return;
       anchorWriteSuppressUntilRef.current = 0;
     };
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
-        cancelThrottle();
-        const captured = recordAnchorNow();
-        const activeAnchor =
-          captured ??
-          (pendingAnchorRestoreRef.current?.scope === activeScope
-            ? pendingAnchorRestoreRef.current.anchor
-            : backgroundReadingAnchorRef.current);
-        if (activeAnchor) {
-          backgroundReadingAnchorRef.current = activeAnchor;
-          if (!activeAnchor.atBottom && activeAnchor.anchorMessageId) {
-            setReadingAnchorMessageId(activeAnchor.anchorMessageId);
-          }
-        }
-        if (isPhoneViewport) {
-          setIsDocumentHidden(true);
+    const captureForBackgroundOnce = () => {
+      cancelThrottle();
+      if (capturedInHiddenCycle) {
+        // Already captured a clean pre-background anchor during this hidden cycle.
+        // Re-persist it on late pagehide without re-sampling a potentially shifted DOM.
+        const existing = backgroundReadingAnchorRef.current;
+        if (existing && workspaceId && sessionId && sessionId !== "new") {
+          saveChatScrollAnchor(workspaceId, sessionId, existing);
         }
         return;
       }
+      const captured = recordAnchorNow({ allowWhenHidden: true });
+      const activeAnchor =
+        captured ??
+        (pendingAnchorRestoreRef.current?.scope === activeScope
+          ? pendingAnchorRestoreRef.current.anchor
+          : backgroundReadingAnchorRef.current ??
+            (sessionId !== "new" ? readChatScrollAnchor(workspaceId, sessionId) : null));
+      capturedInHiddenCycle = true;
+      // Block any background layout-shift scroll events from clobbering storage.
+      anchorWriteSuppressUntilRef.current = Number.POSITIVE_INFINITY;
+      if (activeAnchor) {
+        backgroundReadingAnchorRef.current = activeAnchor;
+        if (workspaceId && sessionId && sessionId !== "new") {
+          saveChatScrollAnchor(workspaceId, sessionId, activeAnchor);
+        }
+        if (!activeAnchor.atBottom && activeAnchor.anchorMessageId) {
+          setReadingAnchorMessageId(activeAnchor.anchorMessageId);
+        }
+      }
+    };
 
-      // Returning to foreground: suppress drift scroll writes for 400ms and
-      // reconcile back to the saved reading anchor before backgroundTrimmed
-      // remounts can drift the viewport.
-      anchorWriteSuppressUntilRef.current = Date.now() + 400;
+    const reconcileOnForeground = () => {
+      if (document.visibilityState === "hidden") return;
+      const wasHidden = capturedInHiddenCycle;
+      capturedInHiddenCycle = false;
+      // Suppress transient drift scroll writes while foreground layout settles;
+      // cancelled immediately on real user touch/wheel input.
+      anchorWriteSuppressUntilRef.current = Date.now() + 1_200;
       if (isPhoneViewport) {
         setIsDocumentHidden(false);
       }
+      const pending = pendingAnchorRestoreRef.current;
+      if (pending && pending.scope === activeScope && !pending.done) {
+        return;
+      }
       const savedBg = backgroundReadingAnchorRef.current;
-      if (savedBg && !savedBg.atBottom && savedBg.anchorMessageId) {
+      if (wasHidden && savedBg && !savedBg.atBottom && savedBg.anchorMessageId) {
         foregroundAnchorCancelRef.current?.();
         foregroundAnchorCancelRef.current = restoreToMessageAnchor(
           savedBg.anchorMessageId,
           savedBg.offsetPx,
           {
-            maxWaitMs: 400,
-            stableChecks: 1,
+            offsetTopRatio: savedBg.offsetTopRatio,
+            messageHeight: savedBg.messageHeight,
+            blockIndex: savedBg.blockIndex,
+            blockTag: savedBg.blockTag,
+            blockTextHint: savedBg.blockTextHint,
+            blockOffsetPx: savedBg.blockOffsetPx,
+            maxWaitMs: 1_500,
+            stableChecks: 2,
+            postRestoreHoldMs: 1_500,
+            onRestored: () => {
+              anchorWriteSuppressUntilRef.current = Date.now() + 400;
+            },
             onCancelled: () => {
               anchorWriteSuppressUntilRef.current = 0;
             },
@@ -4802,9 +4857,23 @@ export function ChatCanvasPage() {
       }
     };
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        captureForBackgroundOnce();
+        if (isPhoneViewport) {
+          setIsDocumentHidden(true);
+        }
+        return;
+      }
+      reconcileOnForeground();
+    };
+
     const onPageHide = () => {
-      cancelThrottle();
-      recordAnchorNow();
+      captureForBackgroundOnce();
+    };
+
+    const onPageShow = () => {
+      reconcileOnForeground();
     };
 
     const canvasNode = chatCanvasRef.current;
@@ -4813,10 +4882,13 @@ export function ChatCanvasPage() {
     canvasNode?.addEventListener("wheel", onUserScrollIntent, { capture: true, passive: true });
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
 
     return () => {
       cancelThrottle();
-      recordAnchorNow();
+      if (!capturedInHiddenCycle && document.visibilityState !== "hidden") {
+        recordAnchorNow();
+      }
       foregroundAnchorCancelRef.current?.();
       foregroundAnchorCancelRef.current = null;
       canvasNode?.removeEventListener("scroll", onScrollCapture, true);
@@ -4824,6 +4896,7 @@ export function ChatCanvasPage() {
       canvasNode?.removeEventListener("wheel", onUserScrollIntent, true);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
     };
   }, [isPhoneViewport, restoreToMessageAnchor, sessionId, workspaceId]);
 
@@ -4959,11 +5032,16 @@ export function ChatCanvasPage() {
     );
     if (!scroller) return;
     const onScroll = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const pending = pendingAnchorRestoreRef.current;
+      if (pending && pending.scope === `${workspaceId}:${sessionId}` && !pending.done) {
+        return;
+      }
       if (scroller.scrollTop < 120) void loadOlderMessages();
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => scroller.removeEventListener("scroll", onScroll);
-  }, [historyHasMoreBefore, loadOlderMessages, sessionId]);
+  }, [historyHasMoreBefore, loadOlderMessages, sessionId, workspaceId]);
 
   // Track recently viewed sessions so we keep a tiny warm cache window without
   // retaining every visited agent thread's full message history.
@@ -5779,7 +5857,7 @@ export function ChatCanvasPage() {
 
   // Cold-start & session-switch message-ID anchor restoration: once history is
   // loaded and contains the saved anchorMessageId, wait for its real mounted DOM
-  // height to stabilize and restore exact scrollTop in MANUAL_READING mode.
+  // height & sub-block to stabilize and restore exact scrollTop in MANUAL_READING mode.
   useEffect(() => {
     if (!sessionId || sessionId === "new" || !history.isSuccess) return;
     const pending = pendingAnchorRestoreRef.current;
@@ -5791,6 +5869,11 @@ export function ChatCanvasPage() {
       (message) => message.id === pending.anchor.anchorMessageId,
     );
     if (!hasAnchor) {
+      // Stale cached messages may not include the newest persisted turn yet;
+      // wait until the fresh post-mount fetch settles before giving up.
+      if (history.isFetching || !history.isFetchedAfterMount) {
+        return;
+      }
       pending.done = true;
       anchorWriteSuppressUntilRef.current = 0;
       return;
@@ -5801,9 +5884,18 @@ export function ChatCanvasPage() {
       pending.anchor.anchorMessageId,
       pending.anchor.offsetPx,
       {
+        offsetTopRatio: pending.anchor.offsetTopRatio,
+        messageHeight: pending.anchor.messageHeight,
+        blockIndex: pending.anchor.blockIndex,
+        blockTag: pending.anchor.blockTag,
+        blockTextHint: pending.anchor.blockTextHint,
+        blockOffsetPx: pending.anchor.blockOffsetPx,
+        maxWaitMs: 5_000,
+        stableChecks: 3,
+        postRestoreHoldMs: 3_500,
         onRestored: () => {
           pending.done = true;
-          anchorWriteSuppressUntilRef.current = Date.now() + 400;
+          anchorWriteSuppressUntilRef.current = Date.now() + 600;
         },
         onCancelled: () => {
           pending.done = true;
@@ -5811,7 +5903,15 @@ export function ChatCanvasPage() {
         },
       },
     );
-  }, [history.isSuccess, messages, restoreToMessageAnchor, sessionId, workspaceId]);
+  }, [
+    history.isFetchedAfterMount,
+    history.isFetching,
+    history.isSuccess,
+    messages,
+    restoreToMessageAnchor,
+    sessionId,
+    workspaceId,
+  ]);
 
   // Phone-only debounced selectionchange listener (120ms): powers the bottom
   // fixed selection action bar without relying on onMouseUp or losing selection
@@ -12921,8 +13021,9 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                       )
                     : 0;
                 const collapseCut =
-                  readingAnchorMessageIndex >= 0
-                    ? Math.min(rawCollapseCut, Math.max(0, readingAnchorMessageIndex - 2))
+                  readingAnchorMessageIndex >= 0 &&
+                  readingAnchorMessageIndex < rawCollapseCut
+                    ? Math.max(0, readingAnchorMessageIndex - 2)
                     : rawCollapseCut;
                 const visibleMessages =
                   collapseCut > 0 ? messages.slice(collapseCut) : messages;
@@ -12993,6 +13094,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                     hasActiveVoiceTask,
                     isEditing: editingMessageId === message.id,
                     isNearReadingAnchor,
+                    readingAnchorRowIndex,
                   });
                 if (message.role === "user")
                   return (

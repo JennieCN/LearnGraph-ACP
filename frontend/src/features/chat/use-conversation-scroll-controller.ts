@@ -42,6 +42,31 @@ export interface ChatScrollAnchorRecord {
   offsetPx: number;
   atBottom: boolean;
   updatedAt: number;
+  /** Measured height (px) of the anchor message at capture time to detect incomplete cold-start mounts. */
+  messageHeight?: number;
+  /** Intra-message atomic block index for ultra-long replies (4,000-6,000px+). */
+  blockIndex?: number;
+  /** Lowercase tag name of the anchored sub-block (e.g. "h2", "p", "li", "pre"). */
+  blockTag?: string;
+  /** Normalized leading text fingerprint (<= 64 chars) to re-find the sub-block even if blocks shift above it. */
+  blockTextHint?: string;
+  /** Pixel offset from the anchored sub-block's top edge to the scroller's top edge. */
+  blockOffsetPx?: number;
+}
+
+export interface RestoreMessageAnchorOptions {
+  offsetTopRatio?: number;
+  messageHeight?: number;
+  blockIndex?: number;
+  blockTag?: string;
+  blockTextHint?: string;
+  blockOffsetPx?: number;
+  maxWaitMs?: number;
+  stableChecks?: number;
+  /** Keep re-aligning on late async layout growth (fonts/KaTeX/chunks/images) until user input or timeout. */
+  postRestoreHoldMs?: number;
+  onRestored?: () => void;
+  onCancelled?: () => void;
 }
 
 type ChatScrollAnchorMap = Record<string, ChatScrollAnchorRecord>;
@@ -84,13 +109,40 @@ function readChatScrollAnchorMap(): ChatScrollAnchorMap {
       ) {
         continue;
       }
-      result[key] = {
+      const entryRecord: ChatScrollAnchorRecord = {
         anchorMessageId: candidate.anchorMessageId,
         offsetTopRatio: candidate.offsetTopRatio,
         offsetPx: candidate.offsetPx,
         atBottom: candidate.atBottom,
         updatedAt: candidate.updatedAt,
       };
+      if (
+        typeof candidate.messageHeight === "number" &&
+        Number.isFinite(candidate.messageHeight) &&
+        candidate.messageHeight > 0
+      ) {
+        entryRecord.messageHeight = Math.round(candidate.messageHeight);
+      }
+      if (
+        typeof candidate.blockIndex === "number" &&
+        Number.isInteger(candidate.blockIndex) &&
+        candidate.blockIndex >= 0
+      ) {
+        entryRecord.blockIndex = candidate.blockIndex;
+      }
+      if (typeof candidate.blockTag === "string" && candidate.blockTag.length > 0) {
+        entryRecord.blockTag = candidate.blockTag.slice(0, 24);
+      }
+      if (typeof candidate.blockTextHint === "string" && candidate.blockTextHint.length > 0) {
+        entryRecord.blockTextHint = candidate.blockTextHint.slice(0, 64);
+      }
+      if (
+        typeof candidate.blockOffsetPx === "number" &&
+        Number.isFinite(candidate.blockOffsetPx)
+      ) {
+        entryRecord.blockOffsetPx = Math.round(candidate.blockOffsetPx);
+      }
+      result[key] = entryRecord;
     }
     return result;
   } catch {
@@ -136,7 +188,7 @@ export function saveChatScrollAnchor(
   if (!workspaceId || !sessionId || sessionId === "new") return;
   if (!record.anchorMessageId) return;
   const map = readChatScrollAnchorMap();
-  map[chatScrollAnchorKey(workspaceId, sessionId)] = {
+  const nextRecord: ChatScrollAnchorRecord = {
     anchorMessageId: record.anchorMessageId,
     offsetTopRatio: Number.isFinite(record.offsetTopRatio)
       ? record.offsetTopRatio
@@ -145,6 +197,33 @@ export function saveChatScrollAnchor(
     atBottom: Boolean(record.atBottom),
     updatedAt: record.updatedAt ?? Date.now(),
   };
+  if (
+    typeof record.messageHeight === "number" &&
+    Number.isFinite(record.messageHeight) &&
+    record.messageHeight > 0
+  ) {
+    nextRecord.messageHeight = Math.round(record.messageHeight);
+  }
+  if (
+    typeof record.blockIndex === "number" &&
+    Number.isInteger(record.blockIndex) &&
+    record.blockIndex >= 0
+  ) {
+    nextRecord.blockIndex = record.blockIndex;
+  }
+  if (typeof record.blockTag === "string" && record.blockTag.length > 0) {
+    nextRecord.blockTag = record.blockTag.slice(0, 24);
+  }
+  if (typeof record.blockTextHint === "string" && record.blockTextHint.length > 0) {
+    nextRecord.blockTextHint = record.blockTextHint.slice(0, 64);
+  }
+  if (
+    typeof record.blockOffsetPx === "number" &&
+    Number.isFinite(record.blockOffsetPx)
+  ) {
+    nextRecord.blockOffsetPx = Math.round(record.blockOffsetPx);
+  }
+  map[chatScrollAnchorKey(workspaceId, sessionId)] = nextRecord;
   writeChatScrollAnchorMap(map);
 }
 
@@ -160,15 +239,149 @@ export function clearChatScrollAnchor(
   writeChatScrollAnchorMap(map);
 }
 
+const MESSAGE_BLOCK_SELECTOR =
+  "h1, h2, h3, h4, h5, h6, p, li, pre, blockquote, table, .katex-display, hr";
+
+function normalizeBlockTextHint(text: string | null | undefined): string {
+  if (!text) return "";
+  return text.replace(/\s+/g, " ").trim().slice(0, 64);
+}
+
+function collectMessageBlocks(messageEl: HTMLElement): HTMLElement[] {
+  const root =
+    messageEl.querySelector<HTMLElement>("[data-message-content]") ?? messageEl;
+  const raw = root.querySelectorAll<HTMLElement>(MESSAGE_BLOCK_SELECTOR);
+  const blocks: HTMLElement[] = [];
+  for (const el of raw) {
+    // Skip wrapper list items / blockquotes that contain finer atomic blocks so
+    // an ultra-long <li> with multiple paragraphs anchors to the exact paragraph.
+    if (
+      (el.tagName === "LI" || el.tagName === "BLOCKQUOTE") &&
+      el.querySelector(MESSAGE_BLOCK_SELECTOR)
+    ) {
+      continue;
+    }
+    blocks.push(el);
+  }
+  return blocks;
+}
+
+interface VisibleMessageBlock {
+  element: HTMLElement;
+  blockIndex: number;
+  blockTag: string;
+  blockTextHint: string;
+  blockOffsetPx: number;
+}
+
+function findVisibleMessageBlock(
+  messageEl: HTMLElement,
+  scrollerRect: DOMRect,
+): VisibleMessageBlock | null {
+  const blocks = collectMessageBlocks(messageEl);
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index]!;
+    const rect = block.getBoundingClientRect();
+    if (rect.height <= 0 && rect.width <= 0) continue;
+    if (rect.bottom <= scrollerRect.top + 4) continue;
+    if (rect.top >= scrollerRect.bottom - 4) break;
+    return {
+      element: block,
+      blockIndex: index,
+      blockTag: block.tagName.toLowerCase(),
+      blockTextHint: normalizeBlockTextHint(block.textContent),
+      blockOffsetPx: Math.round(scrollerRect.top - rect.top),
+    };
+  }
+  return null;
+}
+
+function resolveMessageBlock(
+  messageEl: HTMLElement,
+  hint: {
+    blockIndex?: number;
+    blockTag?: string;
+    blockTextHint?: string;
+  },
+): HTMLElement | null {
+  const hasIndex =
+    typeof hint.blockIndex === "number" &&
+    Number.isInteger(hint.blockIndex) &&
+    hint.blockIndex >= 0;
+  const targetHint = hint.blockTextHint ? normalizeBlockTextHint(hint.blockTextHint) : "";
+  const targetTag = hint.blockTag?.toLowerCase();
+  if (!hasIndex && !targetHint) return null;
+
+  const blocks = collectMessageBlocks(messageEl);
+  if (blocks.length === 0) return null;
+
+  if (hasIndex && hint.blockIndex! < blocks.length) {
+    const direct = blocks[hint.blockIndex!]!;
+    const directTagOk = !targetTag || direct.tagName.toLowerCase() === targetTag;
+    if (!targetHint) {
+      if (directTagOk) return direct;
+    } else {
+      const directText = normalizeBlockTextHint(direct.textContent);
+      if (
+        directTagOk &&
+        (directText === targetHint ||
+          (targetHint.length >= 12 &&
+            (directText.startsWith(targetHint.slice(0, 24)) ||
+              targetHint.startsWith(directText.slice(0, 24)))))
+      ) {
+        return direct;
+      }
+    }
+  }
+
+  if (targetHint) {
+    const preferredIndex = hasIndex ? hint.blockIndex! : 0;
+    let bestExact: { el: HTMLElement; dist: number } | null = null;
+    let bestPartial: { el: HTMLElement; dist: number } | null = null;
+    const prefix = targetHint.slice(0, Math.min(24, targetHint.length));
+    for (let i = 0; i < blocks.length; i += 1) {
+      const el = blocks[i]!;
+      const text = normalizeBlockTextHint(el.textContent);
+      if (!text) continue;
+      const dist = Math.abs(i - preferredIndex);
+      if (text === targetHint) {
+        if (!bestExact || dist < bestExact.dist) {
+          bestExact = { el, dist };
+        }
+      } else if (
+        prefix.length >= 10 &&
+        (text.startsWith(prefix) || targetHint.startsWith(text.slice(0, Math.min(24, text.length))))
+      ) {
+        if (!bestPartial || dist < bestPartial.dist) {
+          bestPartial = { el, dist };
+        }
+      }
+    }
+    if (bestExact) return bestExact.el;
+    if (bestPartial) return bestPartial.el;
+  }
+
+  if (hasIndex && hint.blockIndex! < blocks.length) {
+    const fallback = blocks[hint.blockIndex!]!;
+    if (!targetTag || fallback.tagName.toLowerCase() === targetTag) {
+      return fallback;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Scan `[data-conversation-scroll]` for the visible `[data-message-id]` element
  * closest to the top of the viewport and compute its offset relative to the
- * scroller top plus whether the user is currently near the bottom (`<= 48px`).
+ * scroller top plus an intra-message sub-block anchor for ultra-long replies
+ * and whether the user is currently near the bottom (`<= 48px`).
  */
 export function captureVisibleMessageAnchor(
   scroller: HTMLElement | null,
 ): Omit<ChatScrollAnchorRecord, "updatedAt"> | null {
   if (!scroller) return null;
+  if (scroller.clientHeight <= 0 || scroller.scrollHeight <= 0) return null;
   const scrollerRect = scroller.getBoundingClientRect();
   const distanceFromBottom =
     scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight);
@@ -210,12 +423,25 @@ export function captureVisibleMessageAnchor(
     chosenRect.height > 0
       ? Number(clamp(offsetPx / chosenRect.height, -1, 2).toFixed(4))
       : 0;
-  return {
+  const record: Omit<ChatScrollAnchorRecord, "updatedAt"> = {
     anchorMessageId,
     offsetTopRatio,
     offsetPx,
     atBottom,
   };
+  if (chosenRect.height > 0) {
+    record.messageHeight = Math.round(chosenRect.height);
+  }
+  const visibleBlock = findVisibleMessageBlock(chosen, scrollerRect);
+  if (visibleBlock) {
+    record.blockIndex = visibleBlock.blockIndex;
+    record.blockTag = visibleBlock.blockTag;
+    if (visibleBlock.blockTextHint) {
+      record.blockTextHint = visibleBlock.blockTextHint;
+    }
+    record.blockOffsetPx = visibleBlock.blockOffsetPx;
+  }
+  return record;
 }
 
 interface ReadingAnchor {
@@ -262,12 +488,7 @@ export interface ConversationScrollController {
   restoreToMessageAnchor: (
     anchorMessageId: string,
     offsetPx: number,
-    options?: {
-      maxWaitMs?: number;
-      stableChecks?: number;
-      onRestored?: () => void;
-      onCancelled?: () => void;
-    },
+    options?: RestoreMessageAnchorOptions,
   ) => () => void;
   /**
    * Trailing space (px) reserved below the content so the active turn anchor is
@@ -302,6 +523,10 @@ function findMessageAnchor(messageId: string) {
     document.querySelector<HTMLElement>(`[data-message-mount-id="${CSS.escape(messageId)}"]`);
 }
 
+function relativeTop(element: HTMLElement, scroller: HTMLElement) {
+  return element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+}
+
 function findVisibleReadingAnchor(element: HTMLElement) {
   const scrollerRect = element.getBoundingClientRect();
   // Message-mount wrappers come first: they stay in the DOM when a lazy row
@@ -314,6 +539,13 @@ function findVisibleReadingAnchor(element: HTMLElement) {
     const rect = message.getBoundingClientRect();
     if (rect.bottom <= scrollerRect.top + 8) continue;
     if (rect.top >= scrollerRect.bottom - 8) break;
+    // When reading inside an ultra-long message whose top edge is far above the
+    // viewport, anchor to the visible atomic sub-block so growth in earlier
+    // paragraphs/math inside the same message is still compensated.
+    if (rect.top < scrollerRect.top - 8) {
+      const innerBlock = findVisibleMessageBlock(message, scrollerRect);
+      if (innerBlock) return innerBlock.element;
+    }
     if (!fallback) fallback = message;
     if (rect.top >= scrollerRect.top - 8) return message;
   }
@@ -347,6 +579,10 @@ export function useConversationScrollController(): ConversationScrollController 
   const messageAnchorRestoreActiveRef = useRef(false);
   const messageAnchorRestoreGuardUntilRef = useRef(0);
   const activeAnchorRestoreCancelRef = useRef<(() => void) | null>(null);
+  const postRestoreHoldRef = useRef<{
+    realign: () => void;
+    cancel: () => void;
+  } | null>(null);
 
   const [mode, setModeState] = useState<ConversationScrollMode>(
     "FOLLOW_ACTIVITY",
@@ -523,7 +759,7 @@ export function useConversationScrollController(): ConversationScrollController 
           desiredViewportTop;
         setScrollTop(correctedTop, reason);
         refreshAtBottom();
-        anchor.viewportTop = live.getBoundingClientRect().top;
+        anchor.viewportTop = relativeTop(live, scroller);
         lastScrollTopRef.current = scroller.scrollTop;
         // A freshly reserved tail is committed one frame later; re-run while the
         // clamp still truncated the requested position.
@@ -563,10 +799,10 @@ export function useConversationScrollController(): ConversationScrollController 
     if (live !== previousElement) {
       // Re-resolved after a remount: adopt where the replacement sits right
       // now, so the swap itself never moves the viewport.
-      anchor.viewportTop = live.getBoundingClientRect().top;
+      anchor.viewportTop = relativeTop(live, element);
       return false;
     }
-    const nextTop = live.getBoundingClientRect().top;
+    const nextTop = relativeTop(live, element);
     const delta = nextTop - anchor.viewportTop;
     if (Math.abs(delta) < 0.5) return false;
     const nextScrollTop = clamp(
@@ -604,8 +840,17 @@ export function useConversationScrollController(): ConversationScrollController 
     if (layoutFrameRef.current !== null) return;
     layoutFrameRef.current = window.requestAnimationFrame(() => {
       layoutFrameRef.current = null;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       const element = scrollElementRef.current;
       if (!element) return;
+      if (postRestoreHoldRef.current && modeRef.current === "MANUAL_READING") {
+        postRestoreHoldRef.current.realign();
+        lastContentHeightRef.current = element.scrollHeight;
+        refreshAtBottom();
+        return;
+      }
       refreshTurnFloor();
       const nextHeight = element.scrollHeight;
       const previousHeight = lastContentHeightRef.current;
@@ -657,7 +902,7 @@ export function useConversationScrollController(): ConversationScrollController 
         if (target !== undefined) setScrollTop(target, "user-message");
         updateReadingAnchor({
           element,
-          viewportTop: element.getBoundingClientRect().top,
+          viewportTop: relativeTop(element, scroller),
           resolve: () => findMessageAnchor(turn.messageId),
         });
         lastAnchorOffsetRef.current = null;
@@ -673,6 +918,10 @@ export function useConversationScrollController(): ConversationScrollController 
 
   const notifyUserTurnStarted = useCallback(
     (messageId: string) => {
+      activeAnchorRestoreCancelRef.current?.();
+      activeAnchorRestoreCancelRef.current = null;
+      postRestoreHoldRef.current?.cancel();
+      postRestoreHoldRef.current = null;
       processedAnswerTurnRef.current = null;
       updateReadingAnchor(null);
       setHasCommittedAnswer(false);
@@ -707,7 +956,7 @@ export function useConversationScrollController(): ConversationScrollController 
     }
     updateReadingAnchor({
       element: visible,
-      viewportTop: visible.getBoundingClientRect().top,
+      viewportTop: relativeTop(visible, element),
       resolve: () => findVisibleReadingAnchor(element),
     });
   }, [updateReadingAnchor]);
@@ -823,6 +1072,8 @@ export function useConversationScrollController(): ConversationScrollController 
           direction,
         })
       ) {
+        postRestoreHoldRef.current?.cancel();
+        postRestoreHoldRef.current = null;
         enterManualReading();
       }
       if (event.pointerType === "touch") {
@@ -849,6 +1100,8 @@ export function useConversationScrollController(): ConversationScrollController 
     (options?: { initialMode?: ConversationScrollMode }) => {
       activeAnchorRestoreCancelRef.current?.();
       activeAnchorRestoreCancelRef.current = null;
+      postRestoreHoldRef.current?.cancel();
+      postRestoreHoldRef.current = null;
       if (adoptRafRef.current !== null) {
         window.cancelAnimationFrame(adoptRafRef.current);
         adoptRafRef.current = null;
@@ -864,7 +1117,7 @@ export function useConversationScrollController(): ConversationScrollController 
         // Message-ID anchor restoration owns this session mount: lock MANUAL_READING
         // so ResizeObserver / activity-follow never slams the viewport to the bottom,
         // and shield against stale pixel-based restore events while mounting.
-        messageAnchorRestoreGuardUntilRef.current = performance.now() + 1_500;
+        messageAnchorRestoreGuardUntilRef.current = performance.now() + 2_500;
         setMode("MANUAL_READING");
         setIsAtBottom(false);
         return;
@@ -889,22 +1142,35 @@ export function useConversationScrollController(): ConversationScrollController 
     (
       anchorMessageId: string,
       offsetPx: number,
-      options?: {
-        maxWaitMs?: number;
-        stableChecks?: number;
-        onRestored?: () => void;
-        onCancelled?: () => void;
-      },
+      options?: RestoreMessageAnchorOptions,
     ) => {
       activeAnchorRestoreCancelRef.current?.();
       activeAnchorRestoreCancelRef.current = null;
+      postRestoreHoldRef.current?.cancel();
+      postRestoreHoldRef.current = null;
 
       if (!anchorMessageId || typeof window === "undefined" || typeof document === "undefined") {
         return () => undefined;
       }
 
-      const maxWaitMs = options?.maxWaitMs ?? 2_500;
+      const maxWaitMs = options?.maxWaitMs ?? 4_000;
       const requiredStableChecks = options?.stableChecks ?? 2;
+      const postRestoreHoldMs = options?.postRestoreHoldMs ?? 3_000;
+      const expectedMessageHeight =
+        typeof options?.messageHeight === "number" &&
+        Number.isFinite(options.messageHeight) &&
+        options.messageHeight > 0
+          ? options.messageHeight
+          : 0;
+      const hasSubBlockHint =
+        Boolean(options?.blockTextHint) ||
+        (typeof options?.blockIndex === "number" &&
+          Number.isInteger(options.blockIndex) &&
+          options.blockIndex >= 0);
+      const blockOffsetPx =
+        typeof options?.blockOffsetPx === "number" && Number.isFinite(options.blockOffsetPx)
+          ? options.blockOffsetPx
+          : 0;
       const startedAt = Date.now();
       let finished = false;
       let rafId: number | null = null;
@@ -921,6 +1187,155 @@ export function useConversationScrollController(): ConversationScrollController 
       setHasNewContent(false);
       messageAnchorRestoreActiveRef.current = true;
       messageAnchorRestoreGuardUntilRef.current = performance.now() + maxWaitMs + 600;
+
+      const findTargetMessage = (scroller: HTMLElement): HTMLElement | null => {
+        const el = scroller.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(anchorMessageId)}"]`,
+        );
+        return el && isAnchorAttached(el, scroller) ? el : null;
+      };
+
+      const computeAlignment = (scroller: HTMLElement, targetEl: HTMLElement) => {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const targetRect = targetEl.getBoundingClientRect();
+        const matchedBlock = hasSubBlockHint
+          ? resolveMessageBlock(targetEl, {
+              blockIndex: options?.blockIndex,
+              blockTag: options?.blockTag,
+              blockTextHint: options?.blockTextHint,
+            })
+          : null;
+        if (matchedBlock && isAnchorAttached(matchedBlock, scroller)) {
+          const blockRect = matchedBlock.getBoundingClientRect();
+          if (blockRect.height > 0 || blockRect.width > 0) {
+            const desiredTop =
+              scroller.scrollTop + (blockRect.top - scrollerRect.top) + blockOffsetPx;
+            return {
+              pinEl: matchedBlock,
+              matchedBlock: true,
+              desiredTop,
+              expectedRelTop: -blockOffsetPx,
+              targetHeight: targetRect.height,
+            };
+          }
+        }
+        // Fallback when sub-block is absent or not yet rendered: use offsetPx
+        // (or proportional offsetTopRatio only if message height changed dramatically
+        // on orientation/width change while still near full height).
+        let effectiveOffsetPx = offsetPx;
+        if (
+          expectedMessageHeight > 300 &&
+          targetRect.height > expectedMessageHeight * 0.7 &&
+          typeof options?.offsetTopRatio === "number" &&
+          Number.isFinite(options.offsetTopRatio) &&
+          options.offsetTopRatio > 0 &&
+          Math.abs(targetRect.height - expectedMessageHeight) > expectedMessageHeight * 0.25
+        ) {
+          effectiveOffsetPx = Math.round(options.offsetTopRatio * targetRect.height);
+        }
+        const desiredTop =
+          scroller.scrollTop + (targetRect.top - scrollerRect.top) + effectiveOffsetPx;
+        return {
+          pinEl: targetEl,
+          matchedBlock: false,
+          desiredTop,
+          expectedRelTop: -effectiveOffsetPx,
+          targetHeight: targetRect.height,
+        };
+      };
+
+      const applyAlignment = (scroller: HTMLElement, targetEl: HTMLElement) => {
+        const info = computeAlignment(scroller, targetEl);
+        const maxTop = maxScrollTop(scroller);
+        const clampedTop = clamp(info.desiredTop, 0, maxTop);
+        if (Math.abs(scroller.scrollTop - clampedTop) > 1.5) {
+          setScrollTop(clampedTop, "message-jump");
+        } else {
+          lastScrollTopRef.current = scroller.scrollTop;
+        }
+        const wasClamped = info.desiredTop > maxTop + 2;
+        const afterRelTop = relativeTop(info.pinEl, scroller);
+        const aligned =
+          !wasClamped &&
+          (Math.abs(afterRelTop - info.expectedRelTop) <= 2.5 ||
+            (info.desiredTop <= 0 && clampedTop === 0));
+        return { ...info, clampedTop, wasClamped, aligned };
+      };
+
+      const startPostRestoreHold = (scroller: HTMLElement) => {
+        if (postRestoreHoldMs <= 0) return;
+        let holdActive = true;
+        let holdTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const cancelHold = () => {
+          if (!holdActive) return;
+          holdActive = false;
+          if (holdTimer !== null) {
+            clearTimeout(holdTimer);
+            holdTimer = null;
+          }
+          document.removeEventListener("touchstart", cancelHold, true);
+          document.removeEventListener("wheel", cancelHold, true);
+          document.removeEventListener("keydown", onHoldKeyDown, true);
+          if (postRestoreHoldRef.current?.cancel === cancelHold) {
+            postRestoreHoldRef.current = null;
+          }
+        };
+
+        const onHoldKeyDown = (event: KeyboardEvent) => {
+          if (
+            event.key === "PageUp" ||
+            event.key === "PageDown" ||
+            event.key === "Home" ||
+            event.key === "End" ||
+            event.key === "ArrowUp" ||
+            event.key === "ArrowDown" ||
+            event.key === " "
+          ) {
+            cancelHold();
+          }
+        };
+
+        const realign = () => {
+          if (!holdActive) return;
+          if (document.visibilityState === "hidden") return;
+          const liveScroller = scrollElementRef.current ?? scroller;
+          if (!liveScroller || modeRef.current !== "MANUAL_READING") return;
+          const targetEl = findTargetMessage(liveScroller);
+          if (!targetEl) return;
+          const result = applyAlignment(liveScroller, targetEl);
+          updateReadingAnchor({
+            element: result.pinEl,
+            viewportTop: relativeTop(result.pinEl, liveScroller),
+            resolve: () => {
+              const msg = findTargetMessage(liveScroller);
+              if (!msg) return findMessageAnchor(anchorMessageId);
+              if (hasSubBlockHint) {
+                const blk = resolveMessageBlock(msg, {
+                  blockIndex: options?.blockIndex,
+                  blockTag: options?.blockTag,
+                  blockTextHint: options?.blockTextHint,
+                });
+                if (blk) return blk;
+              }
+              return msg;
+            },
+          });
+          lastScrollTopRef.current = liveScroller.scrollTop;
+          lastContentHeightRef.current = liveScroller.scrollHeight;
+        };
+
+        postRestoreHoldRef.current = { realign, cancel: cancelHold };
+        document.addEventListener("touchstart", cancelHold, { capture: true, passive: true });
+        document.addEventListener("wheel", cancelHold, { capture: true, passive: true });
+        document.addEventListener("keydown", onHoldKeyDown, { capture: true });
+        if (typeof document.fonts?.ready?.then === "function") {
+          void document.fonts.ready.then(() => {
+            if (holdActive) realign();
+          });
+        }
+        holdTimer = setTimeout(cancelHold, postRestoreHoldMs);
+      };
 
       const cleanup = () => {
         if (rafId !== null && typeof window.cancelAnimationFrame === "function") {
@@ -939,6 +1354,8 @@ export function useConversationScrollController(): ConversationScrollController 
         if (finished) return;
         finished = true;
         cleanup();
+        postRestoreHoldRef.current?.cancel();
+        postRestoreHoldRef.current = null;
         messageAnchorRestoreActiveRef.current = false;
         if (userTriggered) {
           messageAnchorRestoreGuardUntilRef.current = 0;
@@ -954,7 +1371,7 @@ export function useConversationScrollController(): ConversationScrollController 
       const cancelRefFn = () => cancel(false);
       const onUserInput = () => cancel(true);
 
-      const finishRestored = (scroller: HTMLElement, targetEl: HTMLElement) => {
+      const finishRestored = (scroller: HTMLElement, pinEl: HTMLElement) => {
         if (finished) return;
         finished = true;
         cleanup();
@@ -964,16 +1381,26 @@ export function useConversationScrollController(): ConversationScrollController 
           activeAnchorRestoreCancelRef.current = null;
         }
         updateReadingAnchor({
-          element: targetEl,
-          viewportTop: targetEl.getBoundingClientRect().top,
-          resolve: () =>
-            scroller.querySelector<HTMLElement>(
-              `[data-message-id="${CSS.escape(anchorMessageId)}"]`,
-            ) ?? findMessageAnchor(anchorMessageId),
+          element: pinEl,
+          viewportTop: relativeTop(pinEl, scroller),
+          resolve: () => {
+            const msg = findTargetMessage(scroller);
+            if (!msg) return findMessageAnchor(anchorMessageId);
+            if (hasSubBlockHint) {
+              const blk = resolveMessageBlock(msg, {
+                blockIndex: options?.blockIndex,
+                blockTag: options?.blockTag,
+                blockTextHint: options?.blockTextHint,
+              });
+              if (blk) return blk;
+            }
+            return msg;
+          },
         });
         lastScrollTopRef.current = scroller.scrollTop;
         lastContentHeightRef.current = scroller.scrollHeight;
         refreshAtBottom();
+        startPostRestoreHold(scroller);
         options?.onRestored?.();
       };
 
@@ -999,24 +1426,33 @@ export function useConversationScrollController(): ConversationScrollController 
         const elapsed = Date.now() - startedAt;
 
         if (scroller) {
-          const targetEl = scroller.querySelector<HTMLElement>(
-            `[data-message-id="${CSS.escape(anchorMessageId)}"]`,
-          );
-          if (targetEl && isAnchorAttached(targetEl, scroller)) {
-            const scrollerRect = scroller.getBoundingClientRect();
+          const targetEl = findTargetMessage(scroller);
+          if (targetEl) {
             const targetRect = targetEl.getBoundingClientRect();
             if (targetRect.height > 0 || elapsed >= maxWaitMs) {
-              const targetTop = clamp(
-                scroller.scrollTop + (targetRect.top - scrollerRect.top) + offsetPx,
-                0,
-                maxScrollTop(scroller),
-              );
-              setScrollTop(targetTop, "message-jump");
+              const result = applyAlignment(scroller, targetEl);
               positionedOnce = true;
 
-              const currentHeight = Math.round(targetRect.height);
+              const currentHeight = Math.round(result.targetHeight);
               const currentScrollHeight = Math.round(scroller.scrollHeight);
+
+              // Detect incomplete cold-start placeholder state (e.g. LazyStreamdown /
+              // Suspense / KaTeX chunks still expanding from ~60px to 5,000px).
+              const stillPlaceholderHeight =
+                expectedMessageHeight > 300 &&
+                currentHeight < Math.min(expectedMessageHeight * 0.7, expectedMessageHeight - 150);
+              const waitingForSubBlock = hasSubBlockHint && !result.matchedBlock;
+              const hasSuspensePlaceholder = Boolean(
+                targetEl.querySelector(".answer-preview-placeholder"),
+              );
+              const contentReady =
+                !stillPlaceholderHeight &&
+                !waitingForSubBlock &&
+                !hasSuspensePlaceholder &&
+                !result.wasClamped;
+
               if (
+                contentReady &&
                 currentHeight === lastTargetHeight &&
                 currentScrollHeight === lastScrollHeight
               ) {
@@ -1024,17 +1460,11 @@ export function useConversationScrollController(): ConversationScrollController 
               } else {
                 lastTargetHeight = currentHeight;
                 lastScrollHeight = currentScrollHeight;
-                stableCount = 1;
+                stableCount = contentReady ? 1 : 0;
               }
 
-              const afterRect = targetEl.getBoundingClientRect();
-              const aligned =
-                Math.abs(afterRect.top - (scrollerRect.top - offsetPx)) <= 2 ||
-                targetTop === 0 ||
-                targetTop >= maxScrollTop(scroller) - 1;
-
-              if ((stableCount >= requiredStableChecks && aligned) || elapsed >= maxWaitMs) {
-                finishRestored(scroller, targetEl);
+              if ((stableCount >= requiredStableChecks && result.aligned) || elapsed >= maxWaitMs) {
+                finishRestored(scroller, result.pinEl);
                 return;
               }
             }
@@ -1043,11 +1473,10 @@ export function useConversationScrollController(): ConversationScrollController 
 
         if (elapsed >= maxWaitMs) {
           if (positionedOnce && scroller) {
-            const targetEl = scroller.querySelector<HTMLElement>(
-              `[data-message-id="${CSS.escape(anchorMessageId)}"]`,
-            );
-            if (targetEl && isAnchorAttached(targetEl, scroller)) {
-              finishRestored(scroller, targetEl);
+            const targetEl = findTargetMessage(scroller);
+            if (targetEl) {
+              const finalResult = applyAlignment(scroller, targetEl);
+              finishRestored(scroller, finalResult.pinEl);
               return;
             }
           }
@@ -1077,6 +1506,10 @@ export function useConversationScrollController(): ConversationScrollController 
   );
 
   const returnToLatest = useCallback(() => {
+    activeAnchorRestoreCancelRef.current?.();
+    activeAnchorRestoreCancelRef.current = null;
+    postRestoreHoldRef.current?.cancel();
+    postRestoreHoldRef.current = null;
     if (adoptRafRef.current !== null) {
       window.cancelAnimationFrame(adoptRafRef.current);
       adoptRafRef.current = null;
@@ -1093,6 +1526,10 @@ export function useConversationScrollController(): ConversationScrollController 
 
   const scrollMessageIntoView = useCallback(
     (messageId: string, block: "start" | "center" = "center") => {
+      activeAnchorRestoreCancelRef.current?.();
+      activeAnchorRestoreCancelRef.current = null;
+      postRestoreHoldRef.current?.cancel();
+      postRestoreHoldRef.current = null;
       const element = findMessageAnchor(messageId);
       const scroller = scrollElementRef.current;
       if (!element || !scroller) return;
@@ -1248,6 +1685,8 @@ export function useConversationScrollController(): ConversationScrollController 
     () => () => {
       activeAnchorRestoreCancelRef.current?.();
       activeAnchorRestoreCancelRef.current = null;
+      postRestoreHoldRef.current?.cancel();
+      postRestoreHoldRef.current = null;
       contentObserverRef.current?.disconnect();
       if (layoutFrameRef.current !== null) {
         window.cancelAnimationFrame(layoutFrameRef.current);
