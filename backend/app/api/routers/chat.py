@@ -198,12 +198,14 @@ def _detached_sse_transport(
     on_disconnect: Callable[[], None] | None = None,
     lease: AdmissionTicket | None = None,
     keepalive_interval_seconds: float | None = None,
+    subscriber_active: threading.Event | None = None,
 ):
     output: queue.Queue[str | object | _DetachedStreamFailure] = queue.Queue(
         maxsize=2048
     )
-    subscriber_active = threading.Event()
-    subscriber_active.set()
+    if subscriber_active is None:
+        subscriber_active = threading.Event()
+        subscriber_active.set()
 
     def publish(item: str | object | _DetachedStreamFailure) -> None:
         while subscriber_active.is_set():
@@ -358,6 +360,7 @@ def _detached_message_stream(
     session_factory: sessionmaker,
     lease: AdmissionTicket | None = None,
     location_resolver: LocationResolver | None = None,
+    force_detached: bool = False,
 ):
     """Run generation independently from the HTTP subscriber.
 
@@ -365,6 +368,11 @@ def _detached_message_stream(
     generator must keep its own database session and continue persisting
     events so a later subscriber can follow the same idempotent submission.
     """
+    subscriber_active = threading.Event()
+    subscriber_active.set()
+    detached_probe = (
+        (lambda: True) if force_detached else (lambda: not subscriber_active.is_set())
+    )
 
     def produce():
         # Count this generation as an active stream so non-urgent scheduler
@@ -400,6 +408,7 @@ def _detached_message_stream(
                             provider_id=payload.provider_id,
                         ),
                     )
+                    worker_service.client_detached_probe = detached_probe
                 else:
                     worker_service = service(
                         worker_db,
@@ -412,6 +421,7 @@ def _detached_message_stream(
                         agent_mode=payload.agent_mode,
                     )
                     worker_service.location_resolver = location_resolver
+                    worker_service.client_detached_probe = detached_probe
                 yield from worker_service.create_stream(
                     session_id,
                     payload,
@@ -426,6 +436,7 @@ def _detached_message_stream(
         session_id=session_id,
         thread_name=f"learngraph-message-{session_id[:8]}",
         lease=lease,
+        subscriber_active=subscriber_active,
     )
 
 
@@ -440,6 +451,10 @@ def _detached_retry_stream(
     lease: AdmissionTicket | None = None,
     location_resolver: LocationResolver | None = None,
 ):
+    subscriber_active = threading.Event()
+    subscriber_active.set()
+    detached_probe = lambda: not subscriber_active.is_set()
+
     def produce():
         # Retry streams are full generations too — count them as active so
         # background sweeps defer (P3-S1).
@@ -470,6 +485,7 @@ def _detached_retry_stream(
                     search_route=payload.search_route,
                 )
                 worker_service.location_resolver = location_resolver
+                worker_service.client_detached_probe = detached_probe
                 yield from worker_service.retry_message(
                     session_id,
                     message_id,
@@ -483,6 +499,7 @@ def _detached_retry_stream(
         session_id=session_id,
         thread_name=f"learngraph-retry-{message_id[:8]}",
         lease=lease,
+        subscriber_active=subscriber_active,
     )
 
 
@@ -1822,6 +1839,7 @@ def async_message(
             expire_on_commit=False,
         ),
         lease=lease,
+        force_detached=True,
     )
 
     def drain() -> None:

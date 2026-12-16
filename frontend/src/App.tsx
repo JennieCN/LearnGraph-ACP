@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-quer
 import { createBrowserRouter, RouterProvider, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { ProductMark } from '@/components/shared/product-mark'
 import { AppToaster } from '@/components/shared/app-toaster'
+import { ServiceWorkerPushBridge, WebShellUpdateBanner } from '@/components/shared/web-shell-update-banner'
 import { IosViewportGuard } from '@/lib/ios-viewport-guard'
 
 import { WorkspaceShell } from '@/components/layout/workspace-shell'
@@ -179,7 +180,7 @@ function LegacySettingsRedirect({ target }: { target: string }) {
 
 function AppRoutes() {
   return (
-    <RouteErrorBoundary><MobileRetentionBridge queryClient={queryClient} /><Suspense fallback={<RouteLoading />}><Routes>
+    <RouteErrorBoundary><MobileRetentionBridge queryClient={queryClient} /><ServiceWorkerPushBridge /><Suspense fallback={<RouteLoading />}><Routes>
       <Route element={<RootRedirect />} path="/" />
       <Route element={<LoginPage />} path="/auth/login" />
       <Route element={<ChangePasswordPage />} path="/auth/change-password" />
@@ -258,6 +259,7 @@ export default function App() {
             <RouterProvider router={router} />
           </VoiceSessionProvider>
           <AppToaster />
+          <WebShellUpdateBanner />
         </AuthProvider>
       </TooltipProvider>
     </QueryClientProvider>

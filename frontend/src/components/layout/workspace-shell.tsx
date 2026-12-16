@@ -35,6 +35,7 @@ import {
   CalendarDays,
   Cat,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   CircleDot,
   Files,
@@ -54,6 +55,7 @@ import {
   Package,
   Pencil,
   Play,
+  RefreshCw,
   Save,
   Search,
   Settings,
@@ -99,6 +101,7 @@ import { cn } from "@/lib/utils";
 import { defaultUserAvatar } from "@/lib/user-avatar";
 import { useCanLogOut } from "@/lib/deployment-profile";
 import { NativeConnectionMenuItem } from "@/features/mobile/native-connection-menu-item";
+import { WebPushDrawerAction } from "@/components/shared/web-push-controls";
 import { workspaceQueryKey } from "@/lib/query-keys";
 import {
   useSessionGraphBinding,
@@ -116,6 +119,8 @@ import { RouteMotion } from "@/components/shared/route-motion";
 import { NativeActions } from "@/features/mobile/NativeActions";
 import { PendingShareConsumer } from "@/features/mobile/PendingShareConsumer";
 import {
+  isSecondaryDetailRoute,
+  resolveDetailParentRoute,
   setDrawerLayerOpen,
   setDrawerProgress,
   setDrawerScrollLock,
@@ -384,6 +389,7 @@ function SidebarNav({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [creatingConversation, setCreatingConversation] = useState(false);
+  const [refreshingSidebar, setRefreshingSidebar] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [projects, setProjects] = useState<SidebarProject[]>([]);
   const [ungroupedSessions, setUngroupedSessions] = useState<SidebarSession[]>(
@@ -1884,6 +1890,30 @@ function SidebarNav({
         )}
         {collapsed && !mobile && <SidebarVersion isSystemAdmin={isSystemAdmin} compact />}
         <div className="sidebar-nav__top-actions">
+          {mobile ? (
+            <Button
+              aria-label={tx("刷新会话列表", "Refresh conversations")}
+              disabled={refreshingSidebar}
+              onClick={() => {
+                if (refreshingSidebar) return;
+                setRefreshingSidebar(true);
+                void Promise.allSettled([
+                  sessionNavigator.refetch(),
+                  projectPages.refetch(),
+                  queryClient.invalidateQueries({
+                    queryKey: workspaceQueryKey(workspaceId, "sessions"),
+                  }),
+                ]).finally(() => {
+                  window.setTimeout(() => setRefreshingSidebar(false), 320);
+                });
+              }}
+              size="icon-sm"
+              title={tx("刷新会话列表", "Refresh conversations")}
+              variant="ghost"
+            >
+              <RefreshCw className={cn("size-4", refreshingSidebar && "animate-spin")} />
+            </Button>
+          ) : null}
           <Tooltip>
             <TooltipTrigger asChild>
               <Button aria-label={tx("搜索文件、会话和消息", "Search files, chats, and messages")} aria-haspopup="dialog" className="sidebar-nav__search" onClick={() => setSearchOpen(true)} size="icon-sm" variant="ghost"><Search className="size-4.5" /></Button>
@@ -1915,6 +1945,16 @@ function SidebarNav({
       ) : null}
 
       <div className="sidebar-nav__scroll">
+        {mobile ? (
+          <div className="mb-2">
+            <WebPushDrawerAction
+              onOpenSettings={() => {
+                onNavigate?.();
+                navigate(`/w/${workspaceId}/settings/general`);
+              }}
+            />
+          </div>
+        ) : null}
         {scrollNav.length || moreNav.length ? (
           <nav
             aria-label={tx("主导航", "Primary navigation")}
@@ -3864,11 +3904,97 @@ function WorkspaceShellContent() {
   const isSettings = pathname.includes("/settings/");
   const isMemory = pathname.includes("/memory");
   const mobileKeyboardOpen = useMobileKeyboardVisibility();
+  const isPracticeSession = pathname.includes("/practice/session/");
   const mobileTabBarHidden = shouldHideMobileTabBar({
     isSettings,
     isChat,
     keyboardOpen: mobileKeyboardOpen,
+    pathname,
+    isDocumentReader,
+    isPracticeSession,
   });
+  const queryClient = useQueryClient();
+  const mainScrollRef = useRef<HTMLElement>(null);
+  const [pullRefreshDistance, setPullRefreshDistance] = useState(0);
+  const [pullRefreshing, setPullRefreshing] = useState(false);
+  const supportsMainPullRefresh =
+    !isChat && !isChannels && !isSources && !isDocumentReader && !isSettings && !pathname.includes("/graphs");
+  useEffect(() => {
+    const main = mainScrollRef.current;
+    if (!main || !supportsMainPullRefresh) return;
+    let startY: number | null = null;
+    let startX = 0;
+    let activePull = 0;
+    const PULL_THRESHOLD = 64;
+
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1 || main.scrollTop > 0) {
+        startY = null;
+        return;
+      }
+      if (window.matchMedia && !window.matchMedia("(max-width: 1023px)").matches) {
+        startY = null;
+        return;
+      }
+      startY = event.touches[0].clientY;
+      startX = event.touches[0].clientX;
+      activePull = 0;
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (startY === null || event.touches.length !== 1) return;
+      if (main.scrollTop > 0) {
+        startY = null;
+        if (activePull > 0) {
+          activePull = 0;
+          setPullRefreshDistance(0);
+        }
+        return;
+      }
+      const dy = event.touches[0].clientY - startY;
+      const dx = Math.abs(event.touches[0].clientX - startX);
+      if (dy <= 0 || dx > dy) {
+        if (activePull > 0) {
+          activePull = 0;
+          setPullRefreshDistance(0);
+        }
+        return;
+      }
+      activePull = Math.min(84, Math.round(dy * 0.45));
+      setPullRefreshDistance(activePull);
+    };
+
+    const onTouchEnd = () => {
+      if (startY === null) return;
+      startY = null;
+      const shouldRefresh = activePull >= PULL_THRESHOLD;
+      activePull = 0;
+      setPullRefreshDistance(0);
+      if (shouldRefresh) {
+        setPullRefreshing(true);
+        void queryClient
+          .invalidateQueries({
+            predicate: (query) =>
+              query.queryKey[0] === "workspace" && query.queryKey[1] === workspaceId,
+          })
+          .finally(() => {
+            window.setTimeout(() => setPullRefreshing(false), 450);
+          });
+      }
+    };
+
+    main.addEventListener("touchstart", onTouchStart, { passive: true });
+    main.addEventListener("touchmove", onTouchMove, { passive: true });
+    main.addEventListener("touchend", onTouchEnd, { passive: true });
+    main.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      main.removeEventListener("touchstart", onTouchStart);
+      main.removeEventListener("touchmove", onTouchMove);
+      main.removeEventListener("touchend", onTouchEnd);
+      main.removeEventListener("touchcancel", onTouchEnd);
+      setPullRefreshDistance(0);
+    };
+  }, [queryClient, supportsMainPullRefresh, workspaceId]);
   const lastChatStorageKey = workspaceId
     ? `learngraph:last-chat-session:${workspaceId}`
     : null;
@@ -4061,10 +4187,20 @@ function WorkspaceShellContent() {
     }
     setGraphDrawerOpen(open);
   }, []);
-  // 全屏手势：右滑拉出左侧导航，左滑拉出右侧图谱抽屉；在面板/遮罩上反向拖拽收起。
+  const edgeBackEnabled = isSecondaryDetailRoute(pathname);
+  const handleEdgeBack = useCallback(() => {
+    if (window.history.length > 1 && locationKey !== "default") {
+      navigate(-1);
+      return;
+    }
+    navigate(resolveDetailParentRoute(workspaceId, pathname));
+  }, [locationKey, navigate, pathname, workspaceId]);
+  // 全屏手势：右滑拉出左侧导航，左滑拉出右侧图谱抽屉；二级详情页左边缘右滑返回上一页。
   useMobileDrawerDrag({
+    edgeBackEnabled,
     leftAvailable: true,
     onCommit: commitDrawerDrag,
+    onEdgeBack: handleEdgeBack,
     rightAvailable: railAvailable,
   });
   return (
@@ -4102,7 +4238,30 @@ function WorkspaceShellContent() {
           isSources && "workspace-main--sources",
           isDocumentReader && "workspace-main--document-reader",
         )}
+        ref={mainScrollRef}
       >
+        {supportsMainPullRefresh && (pullRefreshDistance > 10 || pullRefreshing) ? (
+          <div
+            aria-live="polite"
+            className="mobile-pull-refresh-pill lg:hidden"
+            role="status"
+            style={{
+              transform: `translate3d(-50%, ${pullRefreshing ? 8 : Math.max(-24, pullRefreshDistance - 48)}px, 0)`,
+            }}
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={cn("size-3.5", pullRefreshing && "animate-spin")}
+            />
+            <span>
+              {pullRefreshing
+                ? translateUi("正在刷新…", "Refreshing…")
+                : pullRefreshDistance >= 64
+                  ? translateUi("松手刷新", "Release to refresh")
+                  : translateUi("下拉刷新", "Pull to refresh")}
+            </span>
+          </div>
+        ) : null}
         {isSettings ? (
           <SettingsModal
             open
@@ -4116,12 +4275,7 @@ function WorkspaceShellContent() {
           </SettingsModal>
         ) : (
           <>
-            {isDocumentReader ? (
-              <header className="document-reader-mobile-topbar sticky top-0 z-30 flex min-h-14 items-center gap-2 border-b bg-background/85 px-3 pt-[env(safe-area-inset-top,0px)] backdrop-blur-xl lg:hidden">
-                <MobileNavTrigger onOpen={openNavDrawer} />
-                <span className="text-sm font-semibold">LearnGraph</span>
-              </header>
-            ) : isChannels || isSources ? null : (
+            {isDocumentReader || isChannels || isSources ? null : (
               <TopBar
                 graphOpen={graphDrawerOpen}
                 onNewChat={
@@ -4143,6 +4297,9 @@ function WorkspaceShellContent() {
           </>
         )}
       </main>
+      <div aria-hidden="true" className="mobile-edge-back-indicator lg:hidden">
+        <ChevronLeft className="size-4" />
+      </div>
       <MobileTabBar
         activeChatSessionId={lastChatSessionId}
         hidden={mobileTabBarHidden}

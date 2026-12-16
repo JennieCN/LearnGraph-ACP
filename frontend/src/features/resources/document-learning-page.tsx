@@ -18,6 +18,7 @@ import {
   BookOpenText,
   FileQuestion,
   LoaderCircle,
+  Menu,
   PanelLeft,
   PanelRight,
   Check,
@@ -966,7 +967,16 @@ function DocumentLearningWorkspace() {
       onWheelCapture={interruptMarkNavigation}
       onKeyDownCapture={interruptMarkNavigation}
     >
-      <header className="z-20 flex flex-wrap items-center gap-3 border-b bg-background/95 px-4 py-3 backdrop-blur">
+      <header className="document-learning-header z-20 flex flex-wrap items-center gap-2 border-b bg-background/95 px-3 py-2.5 backdrop-blur sm:gap-3 sm:px-4 sm:py-3">
+        <Button
+          aria-label={translateUi("打开导航", "Open navigation")}
+          className="lg:hidden"
+          onClick={() => window.dispatchEvent(new CustomEvent("learngraph:open-mobile-nav"))}
+          size="icon-sm"
+          variant="ghost"
+        >
+          <Menu className="size-4" />
+        </Button>
         <Button aria-label={returnToPreview ? "返回来源" : "返回资料库"} onClick={returnToLibrary} size="icon-sm" variant="ghost">
           <ArrowLeft />
         </Button>

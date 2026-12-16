@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -85,6 +85,51 @@ class ImageChatService:
         self.images = ImageGenerationService(
             db, workspace_id, actor_id, settings
         )
+        self.client_detached_probe: Callable[[], bool] | None = None
+
+    def _notify_turn_terminal_push(
+        self,
+        *,
+        session_id: str,
+        status: str,
+        started_monotonic: float,
+    ) -> None:
+        try:
+            from sqlalchemy.orm import sessionmaker as _sessionmaker
+            from app.domain.models import ChatSession
+            from app.services.web_push import schedule_chat_completion_push
+
+            client_detached = (
+                bool(self.client_detached_probe())
+                if callable(self.client_detached_probe)
+                else False
+            )
+            elapsed_seconds = max(0.0, time.monotonic() - started_monotonic)
+            session_title = None
+            try:
+                session_title = self.db.scalar(
+                    select(ChatSession.title).where(ChatSession.id == session_id)
+                )
+            except Exception:
+                session_title = None
+            schedule_chat_completion_push(
+                session_factory=_sessionmaker(
+                    bind=self.db.get_bind(),
+                    autoflush=False,
+                    expire_on_commit=False,
+                ),
+                settings=self.settings,
+                user_id=self.actor_id,
+                workspace_id=self.workspace_id,
+                session_id=session_id,
+                status=status,
+                session_title=session_title,
+                reply_text="图片已生成" if status == "completed" else None,
+                client_detached=client_detached,
+                elapsed_seconds=elapsed_seconds,
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _hash(value: str) -> str:
@@ -399,6 +444,7 @@ class ImageChatService:
         idempotency_key: str | None,
         last_event_id: str | None,
     ) -> Iterable[str]:
+        generation_started_monotonic = time.monotonic()
         self.preflight_create_stream(
             session_id,
             payload,
@@ -892,6 +938,11 @@ class ImageChatService:
                     payload={"status": "completed", "provider_trace": trace},
                 )
                 yield self._encode(completed_event)
+                self._notify_turn_terminal_push(
+                    session_id=session_id,
+                    status="completed",
+                    started_monotonic=generation_started_monotonic,
+                )
             except _ImageCancellationRequested:
                 attempt.status = "cancelled"
                 self.images.cancel(task.id)
@@ -1056,6 +1107,11 @@ class ImageChatService:
                     },
                 )
                 yield self._encode(failed)
+                self._notify_turn_terminal_push(
+                    session_id=session_id,
+                    status="failed",
+                    started_monotonic=generation_started_monotonic,
+                )
             finally:
                 close = getattr(provider_stream, "close", None)
                 if callable(close):

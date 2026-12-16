@@ -1,5 +1,5 @@
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
-import { CloudUpload, RefreshCw, WifiOff } from 'lucide-react'
+import { CloudUpload, RefreshCw, Wifi, WifiOff } from 'lucide-react'
 
 import { useNetworkQuality } from '@/lib/network-quality'
 import { offlineOutbox, useOfflineOutbox } from '@/lib/offline-outbox'
@@ -53,6 +53,15 @@ export function NetworkStatus() {
             </button>
           </span>
         ) : null}
+      </div>
+    )
+  }
+
+  if (tier === 'weak') {
+    return (
+      <div className="network-status network-status--weak" role="status" aria-live="polite">
+        <Wifi size={15} aria-hidden="true" />
+        <span>{translateUi('网络较弱，自动重试中', 'Weak connection, retrying automatically')}</span>
       </div>
     )
   }

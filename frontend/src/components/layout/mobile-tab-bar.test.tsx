@@ -125,7 +125,7 @@ describe("MobileTabBar", () => {
     vi.useRealTimers();
   });
 
-  it("hides the mobile tab bar on chat routes and keeps it visible on non-chat routes", () => {
+  it("hides the mobile tab bar on chat, settings, keyboard, practice session, and document routes", () => {
     expect(
       shouldHideMobileTabBar({ isSettings: false, isChat: true, keyboardOpen: false }),
     ).toBe(true);
@@ -136,7 +136,36 @@ describe("MobileTabBar", () => {
       shouldHideMobileTabBar({ isSettings: false, isChat: false, keyboardOpen: true }),
     ).toBe(true);
     expect(
-      shouldHideMobileTabBar({ isSettings: false, isChat: false, keyboardOpen: false }),
+      shouldHideMobileTabBar({
+        isSettings: false,
+        isChat: false,
+        keyboardOpen: false,
+        pathname: "/w/ws-1/practice/session/ps-1",
+      }),
+    ).toBe(true);
+    expect(
+      shouldHideMobileTabBar({
+        isSettings: false,
+        isChat: false,
+        keyboardOpen: false,
+        pathname: "/w/ws-1/documents/doc-1",
+      }),
+    ).toBe(true);
+    expect(
+      shouldHideMobileTabBar({
+        isSettings: false,
+        isChat: false,
+        keyboardOpen: false,
+        pathname: "/w/ws-1/practice",
+      }),
+    ).toBe(false);
+    expect(
+      shouldHideMobileTabBar({
+        isSettings: false,
+        isChat: false,
+        keyboardOpen: false,
+        pathname: "/w/ws-1/sources",
+      }),
     ).toBe(false);
   });
 

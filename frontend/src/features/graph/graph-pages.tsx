@@ -43,6 +43,7 @@ import {
   Save,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Split,
   SquareCheck,
@@ -976,6 +977,21 @@ function useDockedInspector() {
   return docked;
 }
 
+function useMobileGraphViewport() {
+  const [isMobile, setIsMobile] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia("(max-width: 767px)").matches,
+  );
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 767px)");
+    const handle = () => setIsMobile(query.matches);
+    query.addEventListener("change", handle);
+    return () => query.removeEventListener("change", handle);
+  }, []);
+  return isMobile;
+}
+
 /** Small type chip shared by search results and relation rows. */
 function NodeTypeChip({ typeId }: { typeId: NodeTypeId }) {
   const profile = NODE_TYPE_PROFILES[typeId];
@@ -992,6 +1008,8 @@ export function GraphWorkspacePage() {
   useUiLocale();
   const { graphId = "", workspaceId = "" } = useParams();
   const dockedInspector = useDockedInspector();
+  const isMobileGraphViewport = useMobileGraphViewport();
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
@@ -2461,194 +2479,220 @@ export function GraphWorkspacePage() {
             )}
           >
             <div className="graph-workbench-canvas__main">
-              <div className="graph-workbench-controls" aria-label="图谱视图控制">
-                <div className="graph-workbench-search">
-                  <Search className="size-3.5" />
-                  <Input
-                    aria-label={translateUi("搜索图谱节点", "Search graph nodes")}
-                    onBlur={() =>
-                      window.setTimeout(() => setSearchOpen(false), 140)
-                    }
-                    onChange={(event) => {
-                      setNodeSearch(event.target.value);
-                      setSearchCursor(0);
-                      setSearchOpen(true);
-                    }}
-                    onFocus={() => setSearchOpen(true)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape") {
-                        setNodeSearch("");
-                        setSearchOpen(false);
-                        return;
+              <div
+                className={cn(
+                  "graph-workbench-controls",
+                  mobileFiltersOpen && "is-mobile-expanded",
+                )}
+                aria-label="图谱视图控制"
+              >
+                <div className="graph-workbench-controls__primary">
+                  <div className="graph-workbench-search">
+                    <Search className="size-3.5" />
+                    <Input
+                      aria-label={translateUi("搜索图谱节点", "Search graph nodes")}
+                      onBlur={() =>
+                        window.setTimeout(() => setSearchOpen(false), 140)
                       }
-                      if (event.key === "Enter" && searchMatches.length) {
-                        const match =
-                          searchMatches[
-                            Math.min(searchCursor, searchMatches.length - 1)
-                          ];
-                        setSearchCursor(
-                          (current) => (current + 1) % searchMatches.length,
-                        );
-                        if (match) jumpToNode(match.id);
-                      }
-                    }}
-                    placeholder="搜索节点或定义"
-                    value={nodeSearch}
-                  />
-                  {searchOpen && nodeSearch.trim() ? (
-                    <div
-                      aria-label={translateUi("搜索结果", "Search results")}
-                      className="graph-search-results"
-                      role="listbox"
-                    >
-                      {searchMatches.length ? (
-                        <>
-                          <p className="graph-search-results__count">
-                             找到 {searchMatches.length} 个节点 · Enter 逐个定位
-                          </p>
-                          <div className="graph-search-results__list">
-                            {searchMatches.slice(0, 8).map((match) => {
-                              const view = nodeStatusViews.get(match.id);
-                              return (
-                                <button
-                                  className="graph-search-result"
-                                  key={match.id}
-                                  onClick={() => jumpToNode(match.id)}
-                                  type="button"
-                                >
-                                  <span className="graph-search-result__label">
-                                    {match.label}
-                                  </span>
-                                  <span className="graph-search-result__meta">
-                                    <NodeTypeChip
-                                      typeId={
-                                        view?.typeId ??
-                                        resolveNodeTypeProfile(match.node_type, {
-                                          root: match.node_type === "root",
-                                        }).id
-                                      }
-                                    />
-                                    <span
-                                      className={cn(
-                                        "graph-search-result__status",
-                                        `is-${view?.statusId ?? "unlearned"}`,
-                                      )}
-                                    >
-                                      {view?.statusLabel ?? "未学习"}
-                                    </span>
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                          {searchMatches.length > 8 ? (
-                            <p className="graph-search-results__more">
-                              还有 {searchMatches.length - 8} 个结果，继续输入可缩小范围
+                      onChange={(event) => {
+                        setNodeSearch(event.target.value);
+                        setSearchCursor(0);
+                        setSearchOpen(true);
+                      }}
+                      onFocus={() => setSearchOpen(true)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          setNodeSearch("");
+                          setSearchOpen(false);
+                          return;
+                        }
+                        if (event.key === "Enter" && searchMatches.length) {
+                          const match =
+                            searchMatches[
+                              Math.min(searchCursor, searchMatches.length - 1)
+                            ];
+                          setSearchCursor(
+                            (current) => (current + 1) % searchMatches.length,
+                          );
+                          if (match) jumpToNode(match.id);
+                        }
+                      }}
+                      placeholder="搜索节点或定义"
+                      value={nodeSearch}
+                    />
+                    {searchOpen && nodeSearch.trim() ? (
+                      <div
+                        aria-label={translateUi("搜索结果", "Search results")}
+                        className="graph-search-results"
+                        role="listbox"
+                      >
+                        {searchMatches.length ? (
+                          <>
+                            <p className="graph-search-results__count">
+                               找到 {searchMatches.length} 个节点 · Enter 逐个定位
                             </p>
-                          ) : null}
-                        </>
-                      ) : (
-                        <p className="graph-search-results__empty">
-                          {translateUi("没有匹配的节点", "No matching nodes")}
-                        </p>
-                      )}
-                    </div>
-                  ) : null}
-                </div>
-                <Select
-                  onValueChange={setNodeStateFilter}
-                  value={nodeStateFilter}
-                >
-                  <SelectTrigger aria-label="筛选节点状态" className="w-32">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">全部状态</SelectItem>
-                    <SelectItem value="unlearned">未学习</SelectItem>
-                    <SelectItem value="learning">学习中</SelectItem>
-                    <SelectItem value="mastered">已掌握</SelectItem>
-                    <SelectItem value="due">{translateUi("待复习", "Review due")}</SelectItem>
-                    <SelectItem value="locked">{translateUi("未解锁", "Locked")}</SelectItem>
-                    <SelectItem value="focused">重点节点</SelectItem>
-                  </SelectContent>
-                </Select>
-                <div
-                  aria-label="展开层级"
-                  className="graph-depth-control"
-                  role="group"
-                >
+                            <div className="graph-search-results__list">
+                              {searchMatches.slice(0, 8).map((match) => {
+                                const view = nodeStatusViews.get(match.id);
+                                return (
+                                  <button
+                                    className="graph-search-result"
+                                    key={match.id}
+                                    onClick={() => jumpToNode(match.id)}
+                                    type="button"
+                                  >
+                                    <span className="graph-search-result__label">
+                                      {match.label}
+                                    </span>
+                                    <span className="graph-search-result__meta">
+                                      <NodeTypeChip
+                                        typeId={
+                                          view?.typeId ??
+                                          resolveNodeTypeProfile(match.node_type, {
+                                            root: match.node_type === "root",
+                                          }).id
+                                        }
+                                      />
+                                      <span
+                                        className={cn(
+                                          "graph-search-result__status",
+                                          `is-${view?.statusId ?? "unlearned"}`,
+                                        )}
+                                      >
+                                        {view?.statusLabel ?? "未学习"}
+                                      </span>
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {searchMatches.length > 8 ? (
+                              <p className="graph-search-results__more">
+                                还有 {searchMatches.length - 8} 个结果，继续输入可缩小范围
+                              </p>
+                            ) : null}
+                          </>
+                        ) : (
+                          <p className="graph-search-results__empty">
+                            {translateUi("没有匹配的节点", "No matching nodes")}
+                          </p>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
                   <Button
-                    aria-label="减少展开层级"
-                    disabled={effectiveDepthLimit <= 0}
-                    onClick={() =>
-                      setDepthLimit(Math.max(0, effectiveDepthLimit - 1))
+                    aria-expanded={mobileFiltersOpen}
+                    aria-label={translateUi("切换图谱筛选栏", "Toggle graph filters")}
+                    className="graph-mobile-filter-toggle md:hidden"
+                    onClick={() => setMobileFiltersOpen((current) => !current)}
+                    size="sm"
+                    type="button"
+                    variant={
+                      mobileFiltersOpen || nodeStateFilter !== "all" || editMode || multiSelect
+                        ? "secondary"
+                        : "outline"
                     }
-                    size="icon-xs"
-                    title="收起一层"
-                    variant="ghost"
                   >
-                    <Minus />
-                  </Button>
-                  <span title="当前展开的图谱层级">
-                    <Layers className="size-3" />
-                    L{effectiveDepthLimit}/{maximumDepth}
-                  </span>
-                  <Button
-                    aria-label="增加展开层级"
-                    disabled={effectiveDepthLimit >= maximumDepth}
-                    onClick={() =>
-                      setDepthLimit(
-                        Math.min(maximumDepth, effectiveDepthLimit + 1),
-                      )
-                    }
-                    size="icon-xs"
-                    title="展开一层"
-                    variant="ghost"
-                  >
-                    <Plus />
+                    <SlidersHorizontal className="size-3.5" />
+                    <span>{translateUi("筛选", "Filter")}</span>
                   </Button>
                 </div>
-                <Button
-                  aria-pressed={editMode}
-                  className="graph-toolbar-label"
-                  onClick={() => {
-                    const next = !editMode;
-                    setEditMode(next);
-                    if (!next) setEditingNode(false);
-                    else if (selectedNode) {
-                      setInspectorOpen(true);
-                      setEditingNode(true);
-                    }
-                  }}
-                  size="sm"
-                  title={editMode ? "退出编辑模式" : "进入编辑模式，手动修订节点"}
-                  variant={editMode ? "secondary" : "outline"}
-                >
-                  <Pencil className="size-3.5" />
-                  <span>{editMode ? "编辑中" : "编辑模式"}</span>
-                </Button>
-                <Button
-                  aria-label={multiSelect ? translateUi("退出多选", "Exit selection") : "进入多选"}
-                  aria-pressed={multiSelect}
-                  onClick={() => {
-                    const nextMultiSelect = !multiSelect;
-                    setMultiSelect(nextMultiSelect);
-                    setSelectedNodeIds(
-                      nextMultiSelect
-                        ? selectedNode && selectedNode.node_type !== "root"
-                          ? [selectedNode.id]
-                          : []
-                        : selectedNode
-                          ? [selectedNode.id]
-                          : [],
-                    );
-                  }}
-                  size="icon-sm"
-                  title={multiSelect ? translateUi("退出多选", "Exit selection") : "多选多个节点做联合学习"}
-                  variant={multiSelect ? "secondary" : "outline"}
-                >
-                  <MousePointer2 className="size-3.5" />
-                </Button>
+                <div className="graph-workbench-controls__secondary">
+                  <Select
+                    onValueChange={setNodeStateFilter}
+                    value={nodeStateFilter}
+                  >
+                    <SelectTrigger aria-label="筛选节点状态" className="w-32">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">全部状态</SelectItem>
+                      <SelectItem value="unlearned">未学习</SelectItem>
+                      <SelectItem value="learning">学习中</SelectItem>
+                      <SelectItem value="mastered">已掌握</SelectItem>
+                      <SelectItem value="due">{translateUi("待复习", "Review due")}</SelectItem>
+                      <SelectItem value="locked">{translateUi("未解锁", "Locked")}</SelectItem>
+                      <SelectItem value="focused">重点节点</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <div
+                    aria-label="展开层级"
+                    className="graph-depth-control"
+                    role="group"
+                  >
+                    <Button
+                      aria-label="减少展开层级"
+                      disabled={effectiveDepthLimit <= 0}
+                      onClick={() =>
+                        setDepthLimit(Math.max(0, effectiveDepthLimit - 1))
+                      }
+                      size="icon-xs"
+                      title="收起一层"
+                      variant="ghost"
+                    >
+                      <Minus />
+                    </Button>
+                    <span title="当前展开的图谱层级">
+                      <Layers className="size-3" />
+                      L{effectiveDepthLimit}/{maximumDepth}
+                    </span>
+                    <Button
+                      aria-label="增加展开层级"
+                      disabled={effectiveDepthLimit >= maximumDepth}
+                      onClick={() =>
+                        setDepthLimit(
+                          Math.min(maximumDepth, effectiveDepthLimit + 1),
+                        )
+                      }
+                      size="icon-xs"
+                      title="展开一层"
+                      variant="ghost"
+                    >
+                      <Plus />
+                    </Button>
+                  </div>
+                  <Button
+                    aria-pressed={editMode}
+                    className="graph-toolbar-label"
+                    onClick={() => {
+                      const next = !editMode;
+                      setEditMode(next);
+                      if (!next) setEditingNode(false);
+                      else if (selectedNode) {
+                        setInspectorOpen(true);
+                        setEditingNode(true);
+                      }
+                    }}
+                    size="sm"
+                    title={editMode ? "退出编辑模式" : "进入编辑模式，手动修订节点"}
+                    variant={editMode ? "secondary" : "outline"}
+                  >
+                    <Pencil className="size-3.5" />
+                    <span>{editMode ? "编辑中" : "编辑模式"}</span>
+                  </Button>
+                  <Button
+                    aria-label={multiSelect ? translateUi("退出多选", "Exit selection") : "进入多选"}
+                    aria-pressed={multiSelect}
+                    onClick={() => {
+                      const nextMultiSelect = !multiSelect;
+                      setMultiSelect(nextMultiSelect);
+                      setSelectedNodeIds(
+                        nextMultiSelect
+                          ? selectedNode && selectedNode.node_type !== "root"
+                            ? [selectedNode.id]
+                            : []
+                          : selectedNode
+                            ? [selectedNode.id]
+                            : [],
+                      );
+                    }}
+                    size="icon-sm"
+                    title={multiSelect ? translateUi("退出多选", "Exit selection") : "多选多个节点做联合学习"}
+                    variant={multiSelect ? "secondary" : "outline"}
+                  >
+                    <MousePointer2 className="size-3.5" />
+                  </Button>
+                </div>
               </div>
               <div className="graph-workbench-canvas__graph">
                 {activeGraph.nodes.length === 1 &&
@@ -2804,9 +2848,20 @@ export function GraphWorkspacePage() {
             }}
             open={!planPanelOpen && inspectorOpen && Boolean(selectedNode)}
           >
-            <SheetContent className="graph-node-sheet overflow-y-auto sm:max-w-[360px]">
+            <SheetContent
+              className={cn(
+                "graph-node-sheet overflow-y-auto",
+                isMobileGraphViewport
+                  ? "graph-node-sheet--bottom max-h-[70dvh] rounded-t-2xl pb-[max(1rem,env(safe-area-inset-bottom))]"
+                  : "sm:max-w-[360px]",
+              )}
+              side={isMobileGraphViewport ? "bottom" : "right"}
+            >
+              {isMobileGraphViewport ? (
+                <div aria-hidden="true" className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-muted-foreground/30" />
+              ) : null}
               <SheetTitle className="sr-only">节点详情</SheetTitle>
-              <div className="p-5 pt-12">{nodeInspector}</div>
+              <div className={isMobileGraphViewport ? "p-4 pt-2" : "p-5 pt-12"}>{nodeInspector}</div>
             </SheetContent>
           </Sheet>
           <Sheet
@@ -2815,9 +2870,20 @@ export function GraphWorkspacePage() {
             }}
             open={planPanelOpen}
           >
-            <SheetContent className="graph-node-sheet overflow-y-auto sm:max-w-[400px]">
+            <SheetContent
+              className={cn(
+                "graph-node-sheet overflow-y-auto",
+                isMobileGraphViewport
+                  ? "graph-node-sheet--bottom max-h-[72dvh] rounded-t-2xl pb-[max(1rem,env(safe-area-inset-bottom))]"
+                  : "sm:max-w-[400px]",
+              )}
+              side={isMobileGraphViewport ? "bottom" : "right"}
+            >
+              {isMobileGraphViewport ? (
+                <div aria-hidden="true" className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-muted-foreground/30" />
+              ) : null}
               <SheetTitle className="sr-only">{translateUi("学习计划", "Learning plan")}</SheetTitle>
-              <div className="p-5 pt-12">{planInspector}</div>
+              <div className={isMobileGraphViewport ? "p-4 pt-2" : "p-5 pt-12"}>{planInspector}</div>
             </SheetContent>
           </Sheet>
         </>

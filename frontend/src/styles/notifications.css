@@ -18,6 +18,15 @@
   background: var(--popover); color: var(--popover-foreground); font-size: 13px; line-height: 1.6;
   box-shadow: 0 3px 8px rgb(0 0 0 / .06);
 }
+@media (max-width: 1023px) {
+  .network-status {
+    inset-block-start: calc(52px + env(safe-area-inset-top, 0px));
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+}
 .network-status--weak {
   border-color: color-mix(in srgb, var(--warning-foreground, #b45309) 35%, var(--border));
 }

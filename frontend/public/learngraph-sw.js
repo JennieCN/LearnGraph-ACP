@@ -4,8 +4,8 @@
  * resources are cache-first; local caches stay enough to reopen the UI during a
  * short outage, while API data continues to use the app's own persistence.
  */
-const SHELL_CACHE = 'learngraph-shell-v8'
-const ASSET_CACHE = 'learngraph-assets-v8'
+const SHELL_CACHE = 'learngraph-shell-v9'
+const ASSET_CACHE = 'learngraph-assets-v9'
 const MAX_CACHED_ASSETS = 240
 const ROUTES = ['/', '/auth/login', '/auth/change-password']
 const CACHEABLE_STATUS = 200
@@ -135,4 +135,113 @@ self.addEventListener('fetch', (event) => {
   } else if (isHashedAsset(url.pathname)) {
     event.respondWith(cacheFirst(request))
   }
+})
+
+const DEFAULT_NOTIFICATION_ICON = '/icons/icon-192.png?v=icon-v2'
+
+function parsePushPayload(event) {
+  const fallback = {
+    title: 'LearnGraph',
+    body: '后台任务已完成，点此查看结果。',
+    url: '/',
+    tag: 'learngraph-default',
+  }
+  if (!event.data) return fallback
+  try {
+    const parsed = event.data.json()
+    if (parsed && typeof parsed === 'object') {
+      return {
+        title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : fallback.title,
+        body: typeof parsed.body === 'string' ? parsed.body : fallback.body,
+        url: typeof parsed.url === 'string' && parsed.url.trim() ? parsed.url.trim() : fallback.url,
+        tag: typeof parsed.tag === 'string' && parsed.tag.trim() ? parsed.tag.trim() : fallback.tag,
+      }
+    }
+  } catch {
+    try {
+      const text = event.data.text()
+      if (text && text.trim()) {
+        return { ...fallback, body: text.trim() }
+      }
+    } catch {
+      // Ignore unreadable payload and show fallback notification.
+    }
+  }
+  return fallback
+}
+
+function resolveSameOriginTarget(rawUrl) {
+  try {
+    const resolved = new URL(rawUrl || '/', self.location.origin)
+    if (resolved.origin !== self.location.origin) {
+      return new URL('/', self.location.origin)
+    }
+    return resolved
+  } catch {
+    return new URL('/', self.location.origin)
+  }
+}
+
+self.addEventListener('push', (event) => {
+  const payload = parsePushPayload(event)
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: DEFAULT_NOTIFICATION_ICON,
+      badge: DEFAULT_NOTIFICATION_ICON,
+      tag: payload.tag,
+      data: { url: payload.url },
+    }),
+  )
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  const rawUrl = event.notification?.data?.url || '/'
+  const target = resolveSameOriginTarget(rawUrl)
+  const relativeTarget = `${target.pathname}${target.search}${target.hash}`
+
+  event.waitUntil((async () => {
+    const windowClients = await self.clients.matchAll({
+      type: 'window',
+      includeUncontrolled: true,
+    })
+    const sameOriginClients = windowClients.filter((client) => {
+      try {
+        return new URL(client.url).origin === self.location.origin
+      } catch {
+        return false
+      }
+    })
+    const existing =
+      sameOriginClients.find((client) => client.focused) ||
+      sameOriginClients.find((client) => client.visibilityState === 'visible') ||
+      sameOriginClients[0]
+
+    if (existing) {
+      try {
+        if ('focus' in existing) await existing.focus()
+      } catch {
+        // Focus may fail on locked screens; still attempt navigation.
+      }
+      try {
+        existing.postMessage({ type: 'learngraph:push-navigate', url: relativeTarget })
+      } catch {
+        // Best-effort SPA navigation hint.
+      }
+      if ('navigate' in existing && existing.url !== target.href) {
+        try {
+          await existing.navigate(target.href)
+          return
+        } catch {
+          // If navigate() is restricted in standalone WebKit, postMessage handles SPA routing.
+        }
+      }
+      return
+    }
+
+    if (self.clients.openWindow) {
+      await self.clients.openWindow(target.href)
+    }
+  })())
 })

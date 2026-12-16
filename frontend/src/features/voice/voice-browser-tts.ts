@@ -81,6 +81,13 @@ export function chooseSystemVoice(text: string, selected: string, voices: Speech
     ?? voices.find(matches);
 }
 
+export function isIosWebKitSpeechRuntime(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  return navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
 /** Per-connection queue: canceled jobs can finish computing, but cannot reach the speakers. */
 export class BrowserTTSPlayback {
   private context: AudioContext | null = null;
@@ -99,6 +106,10 @@ export class BrowserTTSPlayback {
   private prefetched: { job: BrowserSpeechCommand; audio: Promise<PCM | null> } | null = null;
   private firstPCM = true;
   private speaking = false;
+  private activeSystemJob: BrowserSpeechCommand | null = null;
+  private activeSystemText = "";
+  private activeSystemCharIndex = 0;
+  private iosPausedSystemJob: { job: BrowserSpeechCommand; remainingText: string } | null = null;
   get active() { return this.speaking; }
   get blocked() { return !!this.context && this.context.state !== "running"; }
 
@@ -171,15 +182,50 @@ export class BrowserTTSPlayback {
     }
   }
 
+  private pauseNativeSafely() {
+    if (this.settings.engine !== "browser-native" || !systemVoiceSupported()) return;
+    if (isIosWebKitSpeechRuntime()) {
+      // iOS WebKit speechSynthesis.pause() frequently deadlocks the speech queue.
+      // Save the current position and cancel cleanly so we can resume from the
+      // remaining slice without dropping the turn.
+      if (!this.activeSystemJob || this.iosPausedSystemJob) return;
+      const offset = Math.max(0, Math.min(this.activeSystemCharIndex, this.activeSystemText.length));
+      const remaining = this.activeSystemText.slice(offset).trim() || this.activeSystemText;
+      this.iosPausedSystemJob = { job: this.activeSystemJob, remainingText: remaining };
+      this.token++;
+      this.busy = this.speaking = false;
+      this.activeSystemJob = null;
+      this.activeSystemText = "";
+      this.activeSystemCharIndex = 0;
+      this.clearOutput();
+      return;
+    }
+    if (this.speaking) window.speechSynthesis.pause();
+  }
+
+  private resumeNativeSafely() {
+    if (this.settings.engine !== "browser-native" || !systemVoiceSupported()) return;
+    if (isIosWebKitSpeechRuntime()) {
+      if (this.iosPausedSystemJob) {
+        const paused = this.iosPausedSystemJob;
+        this.iosPausedSystemJob = null;
+        this.queue.unshift({ ...paused.job, text: paused.remainingText });
+      }
+      this.pump();
+      return;
+    }
+    if (this.speaking) window.speechSynthesis.resume();
+  }
+
   setDucked(ducked: boolean) {
     if (this.ducked === ducked) return;
     this.ducked = ducked;
     this.applyGain();
     // System engines cannot change a live utterance's gain. Some browsers also
     // cannot pause a live utterance reliably; confirmed barge-in always cancels.
-    if (this.speaking && this.settings.engine === "browser-native" && systemVoiceSupported()) {
-      if (ducked || this.muted) window.speechSynthesis.pause();
-      else window.speechSynthesis.resume();
+    if (this.settings.engine === "browser-native" && systemVoiceSupported()) {
+      if (ducked || this.muted) this.pauseNativeSafely();
+      else this.resumeNativeSafely();
     }
     if (!ducked && !this.muted) this.pump();
   }
@@ -189,8 +235,8 @@ export class BrowserTTSPlayback {
     this.muted = muted;
     this.applyGain();
     if (this.settings.engine === "browser-native" && systemVoiceSupported()) {
-      if (muted && this.speaking) window.speechSynthesis.pause();
-      else if (!muted && !this.ducked && this.speaking) window.speechSynthesis.resume();
+      if (muted) this.pauseNativeSafely();
+      else if (!this.ducked) this.resumeNativeSafely();
     }
     if (!muted && !this.ducked) this.pump();
   }
@@ -201,6 +247,10 @@ export class BrowserTTSPlayback {
     this.prefetched = null;
     this.firstPCM = true;
     this.busy = this.speaking = false;
+    this.activeSystemJob = null;
+    this.activeSystemText = "";
+    this.activeSystemCharIndex = 0;
+    this.iosPausedSystemJob = null;
     this.clearOutput();
   }
 
@@ -245,6 +295,9 @@ export class BrowserTTSPlayback {
         return;
       }
       this.speaking = this.busy = false;
+      this.activeSystemJob = null;
+      this.activeSystemText = "";
+      this.activeSystemCharIndex = 0;
       this.clearOutput();
       this.receipt({ ...identity, phase, duration_ms: startedAt ? Math.round(performance.now() - startedAt) : undefined });
       if (phase === "failed") this.cancelTurn(job.turn_id);
@@ -256,11 +309,12 @@ export class BrowserTTSPlayback {
         this.prefetched = null;
         void this.playPCM(job.text, token, notify, audio).catch(() => notify("failed"));
         this.prefetch();
-      } else this.playSystem(job.text, notify);
+      } else this.playSystem(job, notify);
     } catch { notify("failed"); }
   }
 
-  private playSystem(text: string, notify: (phase: BrowserSpeechReceipt["phase"]) => void) {
+  private playSystem(job: BrowserSpeechCommand, notify: (phase: BrowserSpeechReceipt["phase"]) => void) {
+    const text = job.text;
     if (!systemVoiceSupported()) throw new Error("System TTS unavailable");
     const synth = window.speechSynthesis;
     // Web Speech cannot cancel one queued utterance without canceling its owner.
@@ -269,6 +323,9 @@ export class BrowserTTSPlayback {
     const voice = chooseSystemVoice(text, this.settings.systemVoice, this.systemVoiceFilter ? voices.filter(this.systemVoiceFilter) : voices);
     if (this.systemVoiceFilter && !voice) throw new Error("No eligible system voice is available");
     if (synth.paused) synth.resume();
+    this.activeSystemJob = job;
+    this.activeSystemText = text;
+    this.activeSystemCharIndex = 0;
     const utterance = new SpeechSynthesisUtterance(text);
     if (voice) utterance.voice = voice;
     utterance.lang = voice?.lang ?? (/\p{Script=Han}/u.test(text) ? "zh-CN" : "en-US");
@@ -278,7 +335,7 @@ export class BrowserTTSPlayback {
     let timeout = setTimeout(() => notify("failed"), 20_000);
     this.stop = () => {
       clearTimeout(timeout);
-      utterance.onstart = utterance.onend = utterance.onerror = null;
+      utterance.onstart = utterance.onend = utterance.onerror = utterance.onboundary = null;
       if (systemSpeechOwners.get(synth) !== owner) return;
       systemSpeechOwners.delete(synth);
       if (synth.speaking || synth.pending || synth.paused) synth.cancel();
@@ -288,6 +345,11 @@ export class BrowserTTSPlayback {
       clearTimeout(timeout);
       timeout = setTimeout(() => notify("failed"), playTimeoutMs);
       notify("started");
+    };
+    utterance.onboundary = (event) => {
+      if (typeof event.charIndex === "number" && event.charIndex >= 0) {
+        this.activeSystemCharIndex = event.charIndex;
+      }
     };
     utterance.onend = () => notify("ended");
     utterance.onerror = () => notify("failed");

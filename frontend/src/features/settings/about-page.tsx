@@ -1,7 +1,15 @@
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
-import { useState, type ComponentType } from "react";
-import { BookOpen, Bug, Check, Copy, ExternalLink, Scale } from "lucide-react";
+import { useState, useSyncExternalStore, type ComponentType } from "react";
+import { BookOpen, Bug, Check, Copy, ExternalLink, LoaderCircle, RefreshCw, Scale } from "lucide-react";
 import { toast } from '@/lib/notifications';
+import {
+  applyPendingWebShellUpdate,
+  getWebShellUpdateSnapshot,
+  subscribeWebShellUpdate,
+  updateWebShellCache,
+  WEB_SHELL_VERSION,
+} from '@/lib/web-shell-cache';
+import { WebPushSettingsCard } from '@/components/shared/web-push-controls';
 
 import {
   PageFrame,
@@ -60,6 +68,33 @@ const links: Array<{
 export function AboutPage() {
   useUiLocale();
   const [copied, setCopied] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const shellUpdate = useSyncExternalStore(
+    subscribeWebShellUpdate,
+    getWebShellUpdateSnapshot,
+    getWebShellUpdateSnapshot,
+  );
+
+  const checkShellUpdate = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const registration = await updateWebShellCache();
+      if (!registration) {
+        toast.message(translateUi("当前环境未启用离线壳层缓存", "Web shell cache is not active in this context"));
+        return;
+      }
+      if (registration.waiting || getWebShellUpdateSnapshot().hasPendingUpdate) {
+        toast.success(translateUi("发现新版本，点击「立即更新」即可切换", "Update found — click Update now to reload"));
+      } else {
+        toast.success(translateUi(`当前已是最新 Web Shell（${WEB_SHELL_VERSION}）`, `Web Shell is up to date (${WEB_SHELL_VERSION})`));
+      }
+    } catch {
+      toast.error(translateUi("检查更新失败，请稍后重试", "Failed to check for updates"));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const copyRepoUrl = async () => {
     try {
@@ -79,6 +114,42 @@ export function AboutPage() {
         eyebrow="About"
         title={translateUi("关于 LearnGraph", "About LearnGraph")}
       />
+
+      <Surface className="p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <SectionHeading
+            description={translateUi(
+              `当前前端 Web Shell 版本：${WEB_SHELL_VERSION}（${shellUpdate.cacheBuster}）`,
+              `Current Web Shell version: ${WEB_SHELL_VERSION} (${shellUpdate.cacheBuster})`,
+            )}
+            title={translateUi("Web Shell 与离线更新", "Web Shell & updates")}
+          />
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {shellUpdate.hasPendingUpdate ? (
+              <Button onClick={applyPendingWebShellUpdate} size="sm" type="button">
+                <RefreshCw className="size-3.5" />
+                {translateUi("发现新版本，点此更新", "Update now")}
+              </Button>
+            ) : null}
+            <Button
+              disabled={checkingUpdate}
+              onClick={() => void checkShellUpdate()}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              {checkingUpdate ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="size-3.5" />
+              )}
+              {translateUi("检查更新", "Check for updates")}
+            </Button>
+          </div>
+        </div>
+      </Surface>
+
+      <WebPushSettingsCard compact />
 
       <Surface className="p-5">
         <SectionHeading

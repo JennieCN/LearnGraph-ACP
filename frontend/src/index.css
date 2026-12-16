@@ -1646,6 +1646,40 @@ body.is-resizing .workspace-resizer {
   backdrop-filter: blur(12px);
   z-index: 30;
 }
+.chat-scroll-to-bottom__dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow: 0 0 0 2px var(--background);
+  animation: lg-scroll-dot-pulse 1.6s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes lg-scroll-dot-pulse {
+  0%, 100% { opacity: 0.55; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+@media (max-width: 767px) {
+  .chat-scroll-to-bottom {
+    width: 2.5rem;
+    height: 2.5rem;
+  }
+  .chat-scroll-to-bottom::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: 999px;
+  }
+  .chat-scroll-to-bottom__dot {
+    top: 5px;
+    right: 5px;
+    width: 8px;
+    height: 8px;
+  }
+}
 /* 主聊天按钮 portal 到 dock：输入框收缩、附件或工具栏变化时仍紧贴其上方。
    使用绝对定位，不参与 dock 高度测量，也不改变消息滚动高度。 */
 .chat-composer-dock > .chat-scroll-to-bottom {
@@ -2752,6 +2786,11 @@ body.is-resizing .workspace-resizer {
 /* Keep the last header cell clear of the in-box controls. */
 [data-streamdown="table-wrapper"]:has(> div:first-child:not(:only-child)) [data-streamdown="table-header-cell"]:last-child {
   padding-right: 5.5rem;
+}
+@media (max-width: 767px) {
+  [data-streamdown="table-wrapper"]:has(> div:first-child:not(:only-child)) [data-streamdown="table-header-cell"]:last-child {
+    padding-right: 0.75rem;
+  }
 }
 
 /* ===========================================================================
@@ -4149,6 +4188,43 @@ body.is-resizing .workspace-resizer {
   gap: 10px;
 }
 .graph-workbench-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.graph-workbench-controls__primary,
+.graph-workbench-controls__secondary { display: contents; }
+@media (max-width: 767px) {
+  .graph-workbench-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .graph-workbench-controls__primary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+  }
+  .graph-workbench-controls__primary .graph-workbench-search {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+  }
+  .graph-workbench-controls__secondary {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  .graph-workbench-controls.is-mobile-expanded .graph-workbench-controls__secondary {
+    display: flex;
+  }
+  .graph-workbench-controls.is-mobile-expanded .graph-depth-control {
+    margin-left: 0;
+  }
+  .graph-workbench-canvas__graph,
+  .graph-workbench-canvas__graph .graph-canvas {
+    min-height: min(560px, 68dvh);
+  }
+}
 .graph-workbench-search { position: relative; flex: 1 1 220px; min-width: 180px; max-width: 360px; }
 .graph-workbench-search > svg { position: absolute; top: 50%; left: 10px; z-index: 1; transform: translateY(-50%); color: #777d79; pointer-events: none; }
 .graph-workbench-search input { padding-left: 30px; }
@@ -9630,4 +9706,120 @@ html.is-pwa-standalone body {
       transition: none !important;
     }
   }
+}
+
+/* ===========================================================================
+   Web Shell Non-Disruptive Update Banner, Edge-Back Indicator, Pull Refresh & Exercise Math
+   =========================================================================== */
+.web-shell-update-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(16px + var(--mobile-tab-bar-offset, env(safe-area-inset-bottom, 0px)));
+  transform: translateX(-50%);
+  z-index: 920;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100vw - 24px);
+  padding: 4px 6px 4px 12px;
+  border: 0.5px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  border-radius: 999px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.web-shell-update-banner__apply {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+.web-shell-update-banner__dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.web-shell-update-banner__dismiss:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.mobile-edge-back-indicator {
+  position: fixed;
+  left: 0;
+  top: 50%;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 44px;
+  border-radius: 0 999px 999px 0;
+  border: 0.5px solid var(--border);
+  border-left: 0;
+  background: color-mix(in srgb, var(--popover) 92%, transparent);
+  color: var(--foreground);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: none;
+  opacity: clamp(0, var(--lg-edge-back-progress, 0) * 1.4, 1);
+  transform: translate3d(
+    calc(-100% + var(--lg-edge-back-progress, 0) * 100%),
+    -50%,
+    0
+  );
+  transition: transform 180ms ease-out, opacity 180ms ease-out;
+}
+html[data-edge-back-dragging="true"] .mobile-edge-back-indicator {
+  transition: none;
+}
+
+.mobile-pull-refresh-pill {
+  position: fixed;
+  top: calc(52px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 0.5px solid var(--border);
+  border-radius: 999px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.exercise-markdown .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+  margin: 0.35rem 0;
+}
+.exercise-markdown--inline p {
+  margin: 0;
+}
+.exercise-markdown p:first-child {
+  margin-top: 0;
+}
+.exercise-markdown p:last-child {
+  margin-bottom: 0;
 }

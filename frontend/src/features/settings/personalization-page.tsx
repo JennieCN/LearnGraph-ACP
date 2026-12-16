@@ -5,6 +5,7 @@ import { toast } from '@/lib/notifications';
 import { AppearanceSettings } from './appearance-settings';
 import { LanguageSettings } from './language-settings';
 import { LocationSettings } from '@/features/chat/location-controls';
+import { WebPushSettingsCard } from '@/components/shared/web-push-controls';
 import { useSettingsDirty } from '@/lib/settings-dirty';
 import { useI18n } from '@/lib/i18n';
 import { listSettings, updateSetting } from "@/api";
@@ -75,6 +76,7 @@ export function PersonalizationPage() {
 
       <LanguageSettings />
       <AppearanceSettings />
+      <WebPushSettingsCard />
       <LocationSettings />
       <Surface className="p-5">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">

@@ -1636,11 +1636,27 @@ let pendingInitialLowLatencyMode: boolean | undefined;
  * the wording has to name the retry. Returns null for errors this mapping does
  * not know, which then fall through to the browser's message.
  */
+function isIosStandaloneContext(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const isIos =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1);
+  const nav = navigator as Navigator & { standalone?: boolean };
+  const standalone =
+    nav.standalone === true ||
+    Boolean(window.matchMedia?.("(display-mode: standalone)").matches);
+  return isIos && standalone;
+}
+
 function describeMicrophoneError(error: unknown): string | null {
   if (!(error instanceof DOMException)) return null;
   switch (error.name) {
     case "NotAllowedError":
     case "PermissionDeniedError":
+      if (isIosStandaloneContext()) {
+        return "未能获取麦克风权限。请在 iPhone 设置中为 Safari / LearnGraph 开启麦克风权限，然后点「重试连接」。";
+      }
       return "浏览器阻止了麦克风。请点地址栏的权限图标允许麦克风，然后点「重试连接」。";
     case "NotFoundError":
     case "DevicesNotFoundError":
@@ -1755,9 +1771,45 @@ let analyserTimer: number | null = null;
 let userAudioContext: AudioContext | null = null;
 let userAudioContextOwned = false;
 let userAnalyserTimer: number | null = null;
+let audioRecoveryBound = false;
 let lastBotLoudAt = 0;
 let botAudioLevel = 0;
 let userAudioLevel = 0;
+
+function resumeInterruptedAudioContexts() {
+  for (const ctx of [audioContext, userAudioContext]) {
+    if (!ctx) continue;
+    const state = ctx.state as string;
+    if (state === "suspended" || state === "interrupted") {
+      void ctx.resume().catch(() => undefined);
+    }
+  }
+  if (browserTTS?.blocked) {
+    void browserTTS.resume().catch(() => undefined);
+  }
+}
+
+function attachAudioContextRecovery(ctx: AudioContext) {
+  ctx.onstatechange = () => {
+    const state = ctx.state as string;
+    if (
+      (state === "suspended" || state === "interrupted") &&
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible" &&
+      snapshot.transport === "connected"
+    ) {
+      void ctx.resume().catch(() => undefined);
+    }
+  };
+  if (!audioRecoveryBound && typeof document !== "undefined") {
+    audioRecoveryBound = true;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && snapshot.transport === "connected") {
+        resumeInterruptedAudioContexts();
+      }
+    });
+  }
+}
 function playVoiceCue(frequency: number) {
   try { const Ctor = window.AudioContext; const ctx = new Ctor(); const osc = ctx.createOscillator(); const gain = ctx.createGain(); osc.frequency.value = frequency; gain.gain.setValueAtTime(0.045, ctx.currentTime); gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14); osc.connect(gain).connect(ctx.destination); void ctx.resume(); osc.start(); osc.stop(ctx.currentTime + 0.14); osc.onended = () => void ctx.close(); } catch { /* audio cue is best effort */ }
 }
@@ -1810,6 +1862,7 @@ function startUserAudioLevelMonitor(stream: MediaStream, sharedContext?: AudioCo
     const Ctor = window.AudioContext;
     userAudioContext = sharedContext ?? new Ctor();
     userAudioContextOwned = !sharedContext;
+    attachAudioContextRecovery(userAudioContext);
     const analyser = userAudioContext.createAnalyser();
     analyser.fftSize = 512;
     userAudioContext.createMediaStreamSource(stream).connect(analyser);
@@ -1842,6 +1895,7 @@ function startBotAudioLevelMonitor(stream: MediaStream) {
   try {
     const Ctor = window.AudioContext;
     audioContext = new Ctor();
+    attachAudioContextRecovery(audioContext);
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 1024;
     audioContext.createMediaStreamSource(stream).connect(analyser);
@@ -2303,10 +2357,25 @@ export const voiceSessionController = {
           flushIceCandidates();
         };
       }
-      const rawStream = await navigator.mediaDevices.getUserMedia({ audio: {
-        channelCount: { ideal: 1 }, sampleRate: { ideal: 48_000 },
-        echoCancellation: true, noiseSuppression: true, autoGainControl: false,
-      } });
+      let rawStream: MediaStream;
+      try {
+        // Avoid forcing sampleRate: 48000 so Bluetooth HFP headsets on iOS/macOS
+        // (16 kHz / 8 kHz) do not reject getUserMedia with OverconstrainedError.
+        rawStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: { ideal: 1 },
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: false,
+          },
+        });
+      } catch (micError) {
+        if (micError instanceof DOMException && micError.name === "OverconstrainedError") {
+          rawStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw micError;
+        }
+      }
       ownedStream = rawStream;
       checkCurrent();
       rawMicrophoneStream = rawStream;

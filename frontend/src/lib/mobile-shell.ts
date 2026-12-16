@@ -83,8 +83,51 @@ const COMMIT_RATIO = 0.5;
 /** 抽屉打开时锁页面滚动用的根节点类名（区别于 Radix 的 data-scroll-locked）。 */
 const SCROLL_LOCK_CLASS = "has-mobile-drawer";
 const DRAGGING_ATTR = "data-drawer-dragging";
+const EDGE_BACK_DRAGGING_ATTR = "data-edge-back-dragging";
+const EDGE_BACK_PROGRESS_VAR = "--lg-edge-back-progress";
+const EDGE_BACK_START_MAX_X = 28;
+const EDGE_BACK_TRAVEL_PX = 120;
+const EDGE_BACK_COMMIT_RATIO = 0.45;
 const SURFACE_ATTR = "data-drawer-surface";
 const SWIPE_HOOK_ATTR = "data-drawer-swipe";
+
+/**
+ * 判断当前路由是否属于移动端二级详情页：
+ * 在这些页面上，左边缘（<= 28px）右滑应执行「返回上一页」而非拉出主导航抽屉。
+ */
+export function isSecondaryDetailRoute(pathname: string): boolean {
+  return (
+    /\/documents\/[^/]+/.test(pathname) ||
+    /\/graphs\/[^/]+/.test(pathname) ||
+    /\/practice\/session\/[^/]+/.test(pathname)
+  );
+}
+
+/** 二级详情页缺少浏览器历史时，左滑返回应回到的父列表路由。 */
+export function resolveDetailParentRoute(
+  workspaceId: string,
+  pathname: string,
+): string {
+  const base = workspaceId ? `/w/${workspaceId}` : "";
+  if (/\/documents\/[^/]+/.test(pathname)) return `${base}/sources`;
+  if (/\/graphs\/[^/]+/.test(pathname)) return `${base}/graphs`;
+  if (/\/practice\/session\/[^/]+/.test(pathname)) return `${base}/practice`;
+  return `${base}/home`;
+}
+
+function setEdgeBackProgress(progress: number): void {
+  const value = String(clamp01(progress));
+  document.documentElement.style.setProperty(EDGE_BACK_PROGRESS_VAR, value);
+}
+
+function beginEdgeBackDrag(): void {
+  document.documentElement.setAttribute(EDGE_BACK_DRAGGING_ATTR, "true");
+}
+
+function endEdgeBackDrag(): void {
+  document.documentElement.removeAttribute(EDGE_BACK_DRAGGING_ATTR);
+  setEdgeBackProgress(0);
+}
 /**
  * 展开中的抽屉（`left` / `right`，可同时存在）写在 `<html>` 上：
  * Radix 的弹层一律 portal 到 `<body>`，层级写死在组件里（z-50），而抽屉是
@@ -266,7 +309,7 @@ type GestureTrack = {
   startY: number;
   /** 起手元素：方向锁定后才用它判排除（touchstart 阶段一律不做样式查询）。 */
   target: Element;
-  axis: "pending" | "horizontal" | "dead";
+  axis: "pending" | "horizontal" | "edge-back" | "dead";
   side: DrawerSide;
   base: number;
   width: number;
@@ -280,6 +323,10 @@ export type MobileDrawerDragOptions = {
   rightAvailable: boolean;
   /** 松手吸附结果：open=true 展开，false 收起。 */
   onCommit: (side: DrawerSide, open: boolean) => void;
+  /** 二级详情页启用左边缘（<= 28px）右滑返回上一页，替代拉出左侧导航抽屉。 */
+  edgeBackEnabled?: boolean;
+  /** 左边缘右滑达到阈值时触发返回上一页。 */
+  onEdgeBack?: () => void;
 };
 
 /* -------------------------------------------------------------------------- *
@@ -436,18 +483,38 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
         const surfaceElement = track.target.closest(`[${SURFACE_ATTR}]`);
         const surface = (surfaceElement?.getAttribute(SURFACE_ATTR) ??
           "canvas") as DrawerSurface;
-        const resolved = resolveDrag(surface, dx);
-        if (!resolved) {
-          track.axis = "dead";
-          return;
+        if (
+          surface === "canvas" &&
+          dx > 0 &&
+          track.startX <= EDGE_BACK_START_MAX_X &&
+          latest.current.edgeBackEnabled &&
+          latest.current.onEdgeBack
+        ) {
+          track.axis = "edge-back";
+          track.progress = 0;
+          setEdgeBackProgress(0);
+          beginEdgeBackDrag();
+        } else {
+          const resolved = resolveDrag(surface, dx);
+          if (!resolved) {
+            track.axis = "dead";
+            return;
+          }
+          track.axis = "horizontal";
+          track.side = resolved.side;
+          track.base = resolved.base;
+          track.width = measureWidth(resolved.side);
+          track.progress = resolved.base;
+          setDrawerProgress(track.side, resolved.base);
+          beginDrawerDrag(track.side);
         }
-        track.axis = "horizontal";
-        track.side = resolved.side;
-        track.base = resolved.base;
-        track.width = measureWidth(resolved.side);
-        track.progress = resolved.base;
-        setDrawerProgress(track.side, resolved.base);
-        beginDrawerDrag(track.side);
+      }
+      if (track.axis === "edge-back") {
+        const progress = clamp01(dx / EDGE_BACK_TRAVEL_PX);
+        track.progress = progress;
+        setEdgeBackProgress(progress);
+        if (event.cancelable) event.preventDefault();
+        return;
       }
       if (track.axis !== "horizontal") return;
 
@@ -465,6 +532,15 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       if (findTouch(event.touches, track.identifier)) return;
       const gesture = track;
       track = null;
+      if (gesture.axis === "edge-back") {
+        const shouldGoBack =
+          event.type === "touchend" && gesture.progress >= EDGE_BACK_COMMIT_RATIO;
+        endEdgeBackDrag();
+        if (shouldGoBack) {
+          latest.current.onEdgeBack?.();
+        }
+        return;
+      }
       if (gesture.axis !== "horizontal") return;
       const open = gesture.progress > COMMIT_RATIO;
       // 先解除「跟手免过渡」，再落到吸附位置：CSS 会从当前位置补间过去。
@@ -506,6 +582,7 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
         capture: true,
       });
       endDrawerDrag();
+      endEdgeBackDrag();
       cancelPendingCommit();
     };
   }, []);

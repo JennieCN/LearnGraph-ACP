@@ -2,8 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   __resetWebShellCacheForTests,
+  applyPendingWebShellUpdate,
+  dismissWebShellUpdate,
+  getWebShellUpdateSnapshot,
   registerWebShellCache,
+  subscribeWebShellUpdate,
   updateWebShellCache,
+  WEB_SHELL_CACHE_BUSTER,
+  WEB_SHELL_VERSION,
 } from './web-shell-cache'
 
 describe('web-shell-cache', () => {
@@ -58,8 +64,9 @@ describe('web-shell-cache', () => {
     expect(second).toBe(registration)
     expect(third).toBe(registration)
     expect(register).toHaveBeenCalledTimes(1)
+    expect(WEB_SHELL_VERSION).toBe('v9')
     expect(register).toHaveBeenCalledWith(
-      '/learngraph-sw.js?v=2026-12-16-ios-pwa-v8',
+      `/learngraph-sw.js?v=${WEB_SHELL_CACHE_BUSTER}`,
       { scope: '/', updateViaCache: 'none' },
     )
     expect(update).toHaveBeenCalledTimes(2)
@@ -87,7 +94,47 @@ describe('web-shell-cache', () => {
     expect(update).toHaveBeenCalledTimes(1)
   })
 
-  it('reloads once on controllerchange only when an older controller was active and guards against reload loops', async () => {
+  it('publishes hasPendingUpdate on controllerchange without forcing reload until user confirms', async () => {
+    const reload = vi.fn()
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, hostname: 'localhost', reload },
+    })
+    const registration = { update: vi.fn().mockResolvedValue(undefined) } as unknown as ServiceWorkerRegistration
+    const sw = Object.assign(new EventTarget(), {
+      controller: { scriptURL: 'https://example.com/learngraph-sw.js?v=old' },
+      register: vi.fn().mockResolvedValue(registration),
+    })
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: sw,
+    })
+
+    const listener = vi.fn()
+    const unsubscribe = subscribeWebShellUpdate(listener)
+
+    await registerWebShellCache()
+    sw.controller = { scriptURL: `https://example.com/learngraph-sw.js?v=${WEB_SHELL_CACHE_BUSTER}` }
+    sw.dispatchEvent(new Event('controllerchange'))
+
+    expect(reload).not.toHaveBeenCalled()
+    expect(getWebShellUpdateSnapshot().hasPendingUpdate).toBe(true)
+    expect(listener).toHaveBeenCalledTimes(1)
+
+    applyPendingWebShellUpdate()
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(getWebShellUpdateSnapshot().hasPendingUpdate).toBe(false)
+
+    // Subsequent boot with the same scriptURL stored in sessionStorage must not re-prompt.
+    __resetWebShellCacheForTests()
+    await registerWebShellCache()
+    sw.dispatchEvent(new Event('controllerchange'))
+    expect(getWebShellUpdateSnapshot().hasPendingUpdate).toBe(false)
+    expect(reload).toHaveBeenCalledTimes(1)
+    unsubscribe()
+  })
+
+  it('allows dismissing a pending update banner without reloading', async () => {
     const reload = vi.fn()
     Object.defineProperty(window, 'location', {
       configurable: true,
@@ -104,18 +151,16 @@ describe('web-shell-cache', () => {
     })
 
     await registerWebShellCache()
-    sw.controller = { scriptURL: 'https://example.com/learngraph-sw.js?v=2026-12-16-ios-pwa-v8' }
+    sw.controller = { scriptURL: 'https://example.com/learngraph-sw.js?v=next' }
     sw.dispatchEvent(new Event('controllerchange'))
-    expect(reload).toHaveBeenCalledTimes(1)
+    expect(getWebShellUpdateSnapshot().hasPendingUpdate).toBe(true)
 
-    // Subsequent boot with the same scriptURL stored in sessionStorage must not reload again.
-    __resetWebShellCacheForTests()
-    await registerWebShellCache()
-    sw.dispatchEvent(new Event('controllerchange'))
-    expect(reload).toHaveBeenCalledTimes(1)
+    dismissWebShellUpdate()
+    expect(getWebShellUpdateSnapshot().hasPendingUpdate).toBe(false)
+    expect(reload).not.toHaveBeenCalled()
   })
 
-  it('does not reload on initial controller takeover when no previous controller existed', async () => {
+  it('does not announce update on initial controller takeover when no previous controller existed', async () => {
     const reload = vi.fn()
     Object.defineProperty(window, 'location', {
       configurable: true,
@@ -132,8 +177,9 @@ describe('web-shell-cache', () => {
     })
 
     await registerWebShellCache()
-    sw.controller = { scriptURL: 'https://example.com/learngraph-sw.js?v=2026-12-16-ios-pwa-v8' }
+    sw.controller = { scriptURL: `https://example.com/learngraph-sw.js?v=${WEB_SHELL_CACHE_BUSTER}` }
     sw.dispatchEvent(new Event('controllerchange'))
+    expect(getWebShellUpdateSnapshot().hasPendingUpdate).toBe(false)
     expect(reload).not.toHaveBeenCalled()
   })
 })

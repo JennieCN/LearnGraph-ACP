@@ -801,6 +801,12 @@ class Settings(BaseSettings):
     # proxy; the ranges must never include real private networks.
     ssrf_fake_ip_ranges: str = ""
 
+    # ---- Web Push (RFC 8291 aes128gcm + RFC 8292 VAPID) --------------------
+    web_push_enabled: bool = True
+    vapid_public_key: str = ""
+    vapid_private_key: str = ""
+    vapid_subject: str = "mailto:noreply@learngraph.local"
+
     # ---- Realtime (full-duplex) voice pipeline ------------------------------
     # Turn-boundary tuning for the Pipecat pipeline. See
     # doc/LearnGraph_实时语音全双工管线接线设计_v1.0.md (§6.3/§8.1).

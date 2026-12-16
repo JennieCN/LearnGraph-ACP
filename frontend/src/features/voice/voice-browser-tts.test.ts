@@ -7,6 +7,7 @@ class Utterance {
   onstart: (() => void) | null = null;
   onend: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  onboundary: ((event: { charIndex: number }) => void) | null = null;
   constructor(readonly text: string) {}
 }
 const synth = { speak: vi.fn(), cancel: vi.fn(), getVoices: (): SpeechSynthesisVoice[] => [], pause: vi.fn(), resume: vi.fn(), speaking: true };
@@ -227,5 +228,46 @@ describe("browser voice output", () => {
     await vi.advanceTimersByTimeAsync(20_000);
     expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ phase: "failed", sentence_seq: 1 }));
     player.close();
+  });
+
+  it("uses cancel + resume from saved boundary instead of speechSynthesis.pause on iOS WebKit", () => {
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15",
+    });
+    const receipt = vi.fn<(message: BrowserSpeechReceipt) => void>();
+    const player = new BrowserTTSPlayback({ ...defaultVoiceTTS, engine: "browser-native" }, receipt);
+    try {
+      player.accept({
+        action: "speak",
+        sentence_seq: 1,
+        generation_id: 0,
+        turn_id: "ios-turn",
+        text: "Hello world from LearnGraph voice",
+      });
+      const first = synth.speak.mock.calls[0][0] as Utterance;
+      first.onstart?.();
+      first.onboundary?.({ charIndex: 12 });
+
+      player.setDucked(true);
+      expect(synth.pause).not.toHaveBeenCalled();
+      expect(synth.cancel).toHaveBeenCalledOnce();
+      expect(receipt.mock.calls.map(([r]) => r.phase)).toEqual(["started"]);
+
+      player.setDucked(false);
+      expect(synth.speak).toHaveBeenCalledTimes(2);
+      const resumed = synth.speak.mock.calls[1][0] as Utterance;
+      expect(resumed.text).toBe("from LearnGraph voice");
+      resumed.onstart?.();
+      resumed.onend?.();
+      expect(receipt.mock.calls.map(([r]) => r.phase)).toEqual(["started", "started", "ended"]);
+    } finally {
+      player.close();
+      Object.defineProperty(navigator, "userAgent", {
+        configurable: true,
+        value: originalUserAgent,
+      });
+    }
   });
 });

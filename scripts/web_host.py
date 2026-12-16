@@ -43,11 +43,13 @@ _PASSTHROUGH_EXACT = frozenset({
     "LEARNGRAPH_RUNTIME_LIBS_ROOT",
     "LEARNGRAPH_API_DOCS_ENABLED",
     "LEARNGRAPH_ENV",
+    "LEARNGRAPH_WEB_PUSH_ENABLED",
 })
 _PASSTHROUGH_PREFIXES = (
     "LEARNGRAPH_ACP_",
     "LEARNGRAPH_KEYRING_",
     "LEARNGRAPH_MASTER_KEY",
+    "LEARNGRAPH_VAPID_",
 )
 
 
@@ -116,6 +118,7 @@ def build_web_environment(
         "LEARNGRAPH_SANDBOX_EXECUTION_SCHEDULER_ENABLED": (
             preserved.get("LEARNGRAPH_SANDBOX_EXECUTION_SCHEDULER_ENABLED") or "false"
         ),
+        "LEARNGRAPH_WEB_PUSH_ENABLED": preserved.get("LEARNGRAPH_WEB_PUSH_ENABLED") or "true",
     }
     if runtime_libs_dir.is_dir() and "LEARNGRAPH_RUNTIME_LIBS_ROOT" not in preserved:
         updates["LEARNGRAPH_RUNTIME_LIBS_ROOT"] = str(runtime_libs_dir)

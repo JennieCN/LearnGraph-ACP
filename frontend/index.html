@@ -14,10 +14,132 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="LearnGraph" />
+    <!-- iOS Standalone PWA Startup Images (Light & Dark) -->
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1320x2868-light.png" media="(prefers-color-scheme: light) and (device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1320x2868-dark.png" media="(prefers-color-scheme: dark) and (device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1290x2796-light.png" media="(prefers-color-scheme: light) and (device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1290x2796-dark.png" media="(prefers-color-scheme: dark) and (device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1206x2622-light.png" media="(prefers-color-scheme: light) and (device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1206x2622-dark.png" media="(prefers-color-scheme: dark) and (device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1179x2556-light.png" media="(prefers-color-scheme: light) and (device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1179x2556-dark.png" media="(prefers-color-scheme: dark) and (device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1170x2532-light.png" media="(prefers-color-scheme: light) and (device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1170x2532-dark.png" media="(prefers-color-scheme: dark) and (device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1125x2436-light.png" media="(prefers-color-scheme: light) and (device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-1125x2436-dark.png" media="(prefers-color-scheme: dark) and (device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-828x1792-light.png" media="(prefers-color-scheme: light) and (device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-828x1792-dark.png" media="(prefers-color-scheme: dark) and (device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-750x1334-light.png" media="(prefers-color-scheme: light) and (device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" />
+    <link rel="apple-touch-startup-image" href="/icons/splash/iphone-750x1334-dark.png" media="(prefers-color-scheme: dark) and (device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" />
     <style>
-      html, body { background-color: #f7f7f7; }
-      @media (prefers-color-scheme: dark) { html:not(.light), html:not(.light) body { background-color: #0b0d10; } }
+      :root {
+        --boot-bg: #f7f7f7;
+        --boot-bar: rgba(248, 248, 249, 0.86);
+        --boot-border: rgba(0, 0, 0, 0.08);
+        --boot-shimmer: rgba(0, 0, 0, 0.07);
+        --boot-pill: rgba(0, 0, 0, 0.05);
+        --boot-ink: rgba(15, 23, 42, 0.72);
+      }
+      html, body { margin: 0; background-color: var(--boot-bg); }
+      @media (prefers-color-scheme: dark) {
+        html:not(.light) {
+          --boot-bg: #0b0d10;
+          --boot-bar: rgba(18, 20, 24, 0.84);
+          --boot-border: rgba(255, 255, 255, 0.1);
+          --boot-shimmer: rgba(255, 255, 255, 0.09);
+          --boot-pill: rgba(255, 255, 255, 0.07);
+          --boot-ink: rgba(241, 245, 249, 0.78);
+        }
+      }
+      html.dark {
+        --boot-bg: #0b0d10;
+        --boot-bar: rgba(18, 20, 24, 0.84);
+        --boot-border: rgba(255, 255, 255, 0.1);
+        --boot-shimmer: rgba(255, 255, 255, 0.09);
+        --boot-pill: rgba(255, 255, 255, 0.07);
+        --boot-ink: rgba(241, 245, 249, 0.78);
+      }
       html.dark, html.dark body { background-color: #0b0d10; }
+      .lg-boot-shell {
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        background: var(--boot-bg);
+        color: var(--boot-ink);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      }
+      .lg-boot-topbar {
+        height: calc(48px + env(safe-area-inset-top, 0px));
+        padding: env(safe-area-inset-top, 0px) 16px 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        background: var(--boot-bar);
+        border-bottom: 0.5px solid var(--boot-border);
+        backdrop-filter: saturate(180%) blur(20px);
+        -webkit-backdrop-filter: saturate(180%) blur(20px);
+      }
+      .lg-boot-dot {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: var(--boot-pill);
+      }
+      .lg-boot-pill {
+        width: 84px;
+        height: 28px;
+        border-radius: 999px;
+        background: var(--boot-pill);
+      }
+      .lg-boot-body {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 24px;
+      }
+      .lg-boot-mark {
+        width: 48px;
+        height: 48px;
+        border-radius: 14px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+      }
+      .lg-boot-lines {
+        width: min(280px, 76vw);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+      }
+      .lg-boot-line {
+        height: 10px;
+        border-radius: 999px;
+        background: var(--boot-shimmer);
+        animation: lg-boot-pulse 1.5s ease-in-out infinite;
+      }
+      .lg-boot-line--lg { width: 72%; }
+      .lg-boot-line--sm { width: 48%; animation-delay: 0.18s; }
+      .lg-boot-composer {
+        padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+        display: flex;
+        justify-content: center;
+      }
+      .lg-boot-composer-box {
+        width: min(680px, 100%);
+        height: 48px;
+        border-radius: 24px;
+        border: 0.5px solid var(--boot-border);
+        background: var(--boot-bar);
+      }
+      @keyframes lg-boot-pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .lg-boot-line { animation: none; opacity: 0.7; }
+      }
     </style>
     <script>
       try {
@@ -49,7 +171,25 @@
     <title>LearnGraph</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="lg-boot-shell" aria-busy="true" aria-label="正在加载 LearnGraph">
+        <div class="lg-boot-topbar">
+          <div class="lg-boot-dot"></div>
+          <div class="lg-boot-pill"></div>
+          <div class="lg-boot-dot"></div>
+        </div>
+        <div class="lg-boot-body">
+          <img class="lg-boot-mark" src="/icons/icon-192.png?v=icon-v2" alt="" width="48" height="48" />
+          <div class="lg-boot-lines">
+            <div class="lg-boot-line lg-boot-line--lg"></div>
+            <div class="lg-boot-line lg-boot-line--sm"></div>
+          </div>
+        </div>
+        <div class="lg-boot-composer">
+          <div class="lg-boot-composer-box"></div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

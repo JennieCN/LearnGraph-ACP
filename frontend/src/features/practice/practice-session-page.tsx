@@ -33,7 +33,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import { ExerciseResponseInput } from "@/features/learning/exercise-cards";
+import { ExerciseResponseInput, ExerciseRichText } from "@/features/learning/exercise-cards";
 import { questionTypeLabel } from "@/features/learning/exercise-labels";
 import { useAuth } from "@/features/auth/auth-context-value";
 import { workspaceQueryKey } from "@/lib/query-keys";
@@ -336,9 +336,10 @@ export function PracticeSessionPage() {
               />
             </div>
 
-            <p className="mt-4 text-base font-semibold leading-7 sm:text-lg">
-              {current.prompt}
-            </p>
+            <ExerciseRichText
+              className="mt-4 text-base font-semibold leading-7 sm:text-lg"
+              text={current.prompt}
+            />
 
             <div className="mt-4">
               <ExerciseResponseInput
@@ -357,7 +358,7 @@ export function PracticeSessionPage() {
                   <Lightbulb className="size-3.5" />
                   提示
                 </p>
-                <p className="mt-1 text-sm leading-6">{hint}</p>
+                <ExerciseRichText className="mt-1 text-sm leading-6" text={hint} />
               </div>
             ) : null}
 
@@ -418,9 +419,10 @@ export function PracticeSessionPage() {
                       {Array.isArray(answer) ? answer.join("、") : answer}
                     </p>
                     <p className="mt-3 text-xs font-medium">关键问题：</p>
-                    <p className="mt-1 text-sm leading-6">
-                      {feedback.feedback || "答案没有命中关键要点。"}
-                    </p>
+                    <ExerciseRichText
+                      className="mt-1 text-sm leading-6"
+                      text={feedback.feedback || "答案没有命中关键要点。"}
+                    />
                     {feedback.missing_points.length ? (
                       <ul className="mt-2 space-y-0.5 text-sm">
                         {feedback.missing_points.map((point) => (
@@ -439,17 +441,17 @@ export function PracticeSessionPage() {
                   <div className="mt-4 rounded-xl border bg-muted/25 p-4">
                     <p className="text-sm font-semibold">讲解</p>
                     {reveal.explanation ? (
-                      <p className="mt-2 text-sm leading-6">{reveal.explanation}</p>
+                      <ExerciseRichText className="mt-2 text-sm leading-6" text={reveal.explanation} />
                     ) : (
                       <p className="mt-2 text-sm text-muted-foreground">
                         这道题没有生成讲解内容。
                       </p>
                     )}
                     {reveal.answer_display ? (
-                      <p className="mt-2 text-sm">
-                        参考答案：
-                        <span className="font-medium">{reveal.answer_display}</span>
-                      </p>
+                      <div className="mt-2 flex flex-wrap items-baseline gap-1 text-sm">
+                        <span className="shrink-0">参考答案：</span>
+                        <ExerciseRichText className="font-medium" inline text={reveal.answer_display} />
+                      </div>
                     ) : null}
                     {current.source_refs.length ? (
                       <p className="mt-2 text-xs text-muted-foreground">

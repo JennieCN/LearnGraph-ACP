@@ -20,6 +20,12 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { createUuid } from "@/lib/uuid";
+import { compressImageForUpload } from "@/lib/image-upload-compress";
+import { prewarmDictationAudioContext } from "@/lib/provider-dictation";
+import {
+  ProviderQuotaCard,
+  shouldShowProviderQuotaCard,
+} from "@/components/chat/generation-config/provider-quota-card";
 import { StickerPicker } from "@/components/chat/sticker-picker";
 import { ComposerStickers } from "@/components/chat/composer-stickers";
 import type { Sticker } from "@/api/stickers";
@@ -7909,11 +7915,12 @@ export function ChatCanvasPage() {
   const uploadAndIndex = useCallback(
     async (file: File, options?: { agentMode?: boolean }) => {
       const agentMode = options?.agentMode ?? effectiveAgentMode;
+      const uploadableFile = await compressImageForUpload(file);
       let stored: FileRecord | null = null;
       try {
-        const digest = await hashFileSha256(file);
+        const digest = await hashFileSha256(uploadableFile);
         if (digest) {
-          stored = await lookupFile({ name: file.name, sha256: digest });
+          stored = await lookupFile({ name: uploadableFile.name, sha256: digest });
           toast.message(translateUi("已复用资料库文件「{v0}」", "Reused library file “{v0}”", { v0: String(stored.original_name) }));
         }
       } catch (error) {
@@ -7921,7 +7928,7 @@ export function ChatCanvasPage() {
           // Lookup and browser-digest failures fall back to normal upload.
         }
       }
-      if (!stored) stored = await uploadFile(file, { source: "chat_attachment" });
+      if (!stored) stored = await uploadFile(uploadableFile, { source: "chat_attachment" });
       await queryClient.invalidateQueries({ queryKey: workspaceQueryKey(workspaceId, "files") });
       return prepareStoredFile(stored, agentMode);
     },
@@ -9608,6 +9615,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
           })
         ).text;
       };
+      const prewarmedAudioContext = prewarmDictationAudioContext();
       setIsListening(true);
       startDictationOrchestrator({
         realtime:
@@ -9620,6 +9628,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
               }
             : undefined,
         adaptiveVad: asrVadAdaptive,
+        audioContext: prewarmedAudioContext,
         onLevel: setVoiceLevel,
         transcribeSegment,
         onPartial: (text) => {
@@ -9675,9 +9684,9 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     const SpeechRecognition =
       speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      toast.message(translateUi("当前浏览器不支持语音转写", "This browser does not support transcription"), {
+      toast.message(translateUi("当前浏览器不支持原生语音识别", "Native speech recognition is unavailable"), {
         description:
-          translateUi("语音输入需要 Chrome 或 Edge。也可以在工作区设置中配置转写模型，改由云端 ASR 提供语音输入。", "Voice input requires Chrome or Edge. You can also configure a transcription model in workspace settings to use cloud ASR."),
+          translateUi("你可以在工作区设置中配置语音转写模型，改由云端 ASR 在任意浏览器（含 iOS Safari / PWA）中提供语音输入。", "You can configure a transcription model in workspace settings to enable cloud ASR voice input in any browser, including iOS Safari and PWA."),
         duration: 8000,
         action: {
           label: translateUi("前往设置", "Open settings"),
@@ -9826,6 +9835,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     };
     if (asrAvailable && dictationOrchestratorSupported()) {
       const language = asrLanguage !== "auto" ? asrLanguage : undefined;
+      const prewarmedAudioContext = prewarmDictationAudioContext();
       hold.starting = startDictationOrchestrator({
         realtime: asrRealtimeConfigured && asrVadMode !== "local_only" ? {
           providerId: realtimeAudioTranscriptionProvider!.id,
@@ -9834,6 +9844,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
           hotwords: asrHotwords.map((item) => item.text),
         } : undefined,
         adaptiveVad: asrVadAdaptive,
+        audioContext: prewarmedAudioContext,
         transcribeSegment: async (segment) => {
           if (!storedAudioTranscriptionProvider) throw new Error(translateUi("尚未配置文件/分段转写模型", "No file or segment transcription model configured"));
           return (await transcribeDictationSegment(segment, {
@@ -9939,7 +9950,8 @@ ${detail.text!.trim()}` : detail.text!.trim(),
   const handleComposerPointerDown = (event: ReactPointerEvent<HTMLTextAreaElement>) => {
     if (composerHasDraft || voiceBarActive || isListening || holdFinalizing || dictationFinalizing || voiceBlocksComposer || sessionIsClosed || goalFlow.busy) return;
     if (holdRef.current.timer != null) return;
-    if (event.pointerType !== "mouse" || event.button !== 0) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (event.pointerType !== "mouse" && event.pointerType !== "touch" && event.pointerType !== "pen") return;
     const hold = holdRef.current;
     hold.startY = event.clientY;
     try {
@@ -10883,7 +10895,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
   const openAttachmentPicker = useCallback(() => {
     openFileDialogRef.current();
   }, []);
-  // 原生拍照即问（仅 APK）：相机照片 → 上传 → 加入待发送附件
+  // 原生拍照即问（仅 APK）：相机照片 → 压缩 → 上传 → 加入待发送附件
   const handleNativePhoto = useCallback(() => {
     takePhoto(async (dataUrl) => {
       if (!dataUrl) {
@@ -10891,7 +10903,8 @@ ${detail.text!.trim()}` : detail.text!.trim(),
         return;
       }
       try {
-        const file = dataUrlToFile(dataUrl, `photo-${Date.now()}.jpg`);
+        const rawFile = dataUrlToFile(dataUrl, `photo-${Date.now()}.jpg`);
+        const file = await compressImageForUpload(rawFile);
         const record = await uploadFile(file, { source: "chat_attachment" });
         setPendingFiles((current) =>
           current.some((item) => item.id === record.id)
@@ -10905,6 +10918,43 @@ ${detail.text!.trim()}` : detail.text!.trim(),
       }
     });
   }, [focusComposer, setPendingFiles, uiLocale()]);
+
+  const cameraSolveInputRef = useRef<HTMLInputElement | null>(null);
+  const appendCompressedFilesToComposer = useCallback(
+    async (incomingFiles: File[]) => {
+      if (!incomingFiles.length) return;
+      const prepared = await Promise.all(
+        incomingFiles.map((item) => compressImageForUpload(item)),
+      );
+      const maxCount = generationMode === "image" ? 4 : undefined;
+      setComposerFiles((current) => {
+        const capacity =
+          typeof maxCount === "number"
+            ? Math.max(0, maxCount - current.length)
+            : prepared.length;
+        const accepted = prepared.slice(0, capacity);
+        if (!accepted.length) return current;
+        return [
+          ...current,
+          ...accepted.map((file) => ({
+            filename: file.name,
+            localFile: file,
+            mediaType: file.type || "image/jpeg",
+            type: "file" as const,
+            url: URL.createObjectURL(file),
+          })),
+        ];
+      });
+      focusComposer();
+    },
+    [focusComposer, generationMode, setComposerFiles],
+  );
+  const openCameraSolvePicker = useCallback(() => {
+    const input = cameraSolveInputRef.current;
+    if (!input) return;
+    input.value = "";
+    input.click();
+  }, []);
 
 
   // Text, files and queued snapshots are now saved synchronously by composer-session-state.
@@ -12232,6 +12282,25 @@ ${detail.text!.trim()}` : detail.text!.trim(),
             </button>
           ) : null}
           <ChatComposerStart>
+            <input
+              accept="image/*"
+              aria-hidden="true"
+              capture="environment"
+              className="hidden"
+              data-testid="camera-solve-input"
+              onChange={(event) => {
+                const picked = event.currentTarget.files
+                  ? [...event.currentTarget.files]
+                  : [];
+                event.currentTarget.value = "";
+                if (picked.length > 0) {
+                  void appendCompressedFilesToComposer(picked);
+                }
+              }}
+              ref={cameraSolveInputRef}
+              tabIndex={-1}
+              type="file"
+            />
             <ComposerActionMenu>
                 <DropdownMenuLabel>{translateUi("上下文", "Context")}</DropdownMenuLabel>
                 <PromptInputActionAddAttachments
@@ -12243,6 +12312,20 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                   }
                   label={generationMode === "image" ? translateUi("添加参考图片", "Add reference images") : translateUi("添加资料", "Add sources")}
                 />
+                {isPhoneLayout ? (
+                  <PromptInputActionMenuItem
+                    disabled={
+                      sessionIsClosed ||
+                      voiceBlocksComposer ||
+                      goalFlow.busy ||
+                      (generationMode === "image" && !imageEditEnabled)
+                    }
+                    onSelect={openCameraSolvePicker}
+                  >
+                    <Camera className="size-4" />
+                    {translateUi("拍照解题", "Take photo to solve")}
+                  </PromptInputActionMenuItem>
+                ) : null}
                 {(["goal", "graph"] as const).map((id) => {
                   const command = composerCommands.find(
                     (item) => item.id === id,
@@ -12448,6 +12531,21 @@ ${detail.text!.trim()}` : detail.text!.trim(),
               }}
               onPaste={(event) => {
                 recentlyClearedSubmissionRef.current = null;
+                const items = event.clipboardData?.items;
+                if (items) {
+                  const pastedFiles: File[] = [];
+                  for (const item of items) {
+                    if (item.kind === "file") {
+                      const file = item.getAsFile();
+                      if (file) pastedFiles.push(file);
+                    }
+                  }
+                  if (pastedFiles.some((file) => file.type.startsWith("image/") || /\.(heic|heif)$/i.test(file.name))) {
+                    event.preventDefault();
+                    void appendCompressedFilesToComposer(pastedFiles);
+                    return;
+                  }
+                }
                 const text = event.clipboardData.getData("text");
                 if (Array.from(text).length > 10_000) {
                   // 大文本粘贴自动转为待发送附件：拦截默认插入，避免把上万
@@ -12502,17 +12600,25 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                    : responseMode === "fast"
                     ? tx("极速", "Fast")
                     : getThinkingLabel(thinkingMode);
-               // Phone top bar is tight: show only the two-character mode word
-               // (极速/思考/智能, or 绘图 for image mode) instead of the full
-               // label + arrow.
+               // Phone top bar pill: show mode word and explicit thinking effort
+               // when enabled (e.g. 智能 · 高 / 思考 · 中 / Neon · 高) while staying concise.
+               const phoneThinkingEffort =
+                 supportsThinkingMode && effectiveThinkingMode !== "off"
+                   ? getThinkingLabel(effectiveThinkingMode)
+                   : "";
+               const phoneBaseModeLabel = effectiveAgentMode
+                 ? tx("智能", "Agent")
+                 : activeModelProvider?.provider_type === "antigravity_acp"
+                   ? "Neon"
+                   : tx("思考", "Think");
                const phoneModelTriggerLabel =
                  generationMode === "image"
-                  ? tx("绘图", "Image")
+                   ? tx("绘图", "Image")
                    : responseMode === "fast"
-                    ? tx("极速", "Fast")
-                     : effectiveAgentMode
-                      ? tx("智能", "Agent")
-                      : getThinkingLabel(thinkingMode) || tx("思考", "Think");
+                     ? tx("极速", "Fast")
+                     : phoneThinkingEffort
+                       ? `${phoneBaseModeLabel} · ${phoneThinkingEffort}`
+                       : phoneBaseModeLabel;
                const modelTriggerButton = isPhoneLayout ? (
                  <Button
                    aria-label={modelTriggerAriaLabel}
@@ -12622,14 +12728,25 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                    modelSearch={modelSearch}
                    onModelSearchChange={setModelSearch}
                    extraContent={
-                     voiceModeOpen ? (
-                       <VoiceLowLatencyToggle
-                         enabled={Boolean(voiceSnapshotForGating.lowLatencyMode)}
-                         pending={voiceSnapshotForGating.lowLatencySaving}
-                         onCheckedChange={(enabled) =>
-                           void voiceSessionController.setLowLatencyMode(enabled)
-                         }
-                       />
+                     voiceModeOpen || shouldShowProviderQuotaCard(activeModelProvider) ? (
+                       <div className="space-y-1">
+                         {shouldShowProviderQuotaCard(activeModelProvider) ? (
+                           <ProviderQuotaCard
+                             open={modelMenuOpen}
+                             provider={activeModelProvider}
+                             workspaceId={workspaceId}
+                           />
+                         ) : null}
+                         {voiceModeOpen ? (
+                           <VoiceLowLatencyToggle
+                             enabled={Boolean(voiceSnapshotForGating.lowLatencyMode)}
+                             pending={voiceSnapshotForGating.lowLatencySaving}
+                             onCheckedChange={(enabled) =>
+                               void voiceSessionController.setLowLatencyMode(enabled)
+                             }
+                           />
+                         ) : null}
+                       </div>
                      ) : undefined
                    }
                  />

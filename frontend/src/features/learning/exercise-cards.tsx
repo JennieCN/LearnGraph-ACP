@@ -8,9 +8,32 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
 import { StatePill, Surface } from "@/components/shared/page-elements";
+import { LazyStreamdown } from "@/components/ai-elements/lazy-streamdown";
 import type { AnswerResult, Exercise } from "@/types/learning";
 import { cn } from "@/lib/utils";
 import { questionTypeLabel } from "./exercise-labels";
+
+export function ExerciseRichText({
+  text,
+  className,
+  inline = false,
+}: {
+  text: string;
+  className?: string;
+  inline?: boolean;
+}) {
+  return (
+    <div
+      className={cn(
+        "exercise-markdown min-w-0 break-words",
+        inline && "exercise-markdown--inline",
+        className,
+      )}
+    >
+      <LazyStreamdown codeHighlight="plain">{text}</LazyStreamdown>
+    </div>
+  );
+}
 
 export function QuestionTypeBadge({ type }: { type: string }) {
   const label = questionTypeLabel(type);
@@ -94,8 +117,9 @@ export function ExerciseResponseInput({
                   )
                 }
               />
-              <span className="flex-1 font-normal">
-                {String.fromCharCode(65 + index)}. {option}
+              <span className="flex flex-1 items-baseline gap-1.5 font-normal">
+                <span className="shrink-0 font-medium">{String.fromCharCode(65 + index)}.</span>
+                <ExerciseRichText className="flex-1" inline text={option} />
               </span>
             </Label>
           );
@@ -124,12 +148,17 @@ export function ExerciseResponseInput({
             >
               <RadioGroupItem id={`${idPrefix}-sc-${index}`} value={option} />
               <Label
-                className="flex-1 cursor-pointer font-normal"
+                className="flex flex-1 cursor-pointer items-baseline gap-1.5 font-normal"
                 htmlFor={`${idPrefix}-sc-${index}`}
               >
-                {questionType === "true_false"
-                  ? option
-                  : `${String.fromCharCode(65 + index)}. ${option}`}
+                {questionType === "true_false" ? (
+                  <ExerciseRichText className="flex-1" inline text={option} />
+                ) : (
+                  <>
+                    <span className="shrink-0 font-medium">{String.fromCharCode(65 + index)}.</span>
+                    <ExerciseRichText className="flex-1" inline text={option} />
+                  </>
+                )}
               </Label>
             </div>
           );
@@ -214,7 +243,7 @@ export function ExerciseAnswerCard({
               </Badge>
             ) : null}
           </div>
-          <p className="text-sm font-semibold leading-6">{exercise.prompt}</p>
+          <ExerciseRichText className="text-sm font-semibold leading-6" text={exercise.prompt} />
         </div>
         {result ? (
           <StatePill
@@ -251,7 +280,7 @@ export function ExerciseAnswerCard({
             )}
             <span>{result.is_correct ? translateUi("回答正确", "Correct answer") : translateUi("回答错误", "Incorrect answer")}</span>
           </div>
-          <p className="mt-2 text-sm leading-6">{result.feedback}</p>
+          <ExerciseRichText className="mt-2 text-sm leading-6" text={result.feedback} />
           {result.covered_points?.length ? (
             <p className="mt-2 text-xs leading-5 text-primary">
               已覆盖：{result.covered_points.join("、")}
@@ -309,7 +338,7 @@ export function ExerciseBankCard({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 space-y-2">
           <QuestionTypeBadge type={exercise.question_type} />
-          <p className="text-sm font-semibold leading-6">{exercise.prompt}</p>
+          <ExerciseRichText className="text-sm font-semibold leading-6" text={exercise.prompt} />
           <p className="text-xs text-muted-foreground">
             {nodeLabel ?? exercise.node_id}
             {typeof exercise.attempt_count === "number" && exercise.attempt_count > 0

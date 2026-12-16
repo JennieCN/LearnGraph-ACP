@@ -1036,6 +1036,60 @@ class ChatService:
         # locked flush rolled the session back. Executed inside
         # ``_recover_pending_events`` so the inner retry honors it too.
         self._stream_redo_fn: Callable[[], None] | None = None
+        # Set by SSE detached transport to report whether the HTTP subscriber disconnected.
+        self.client_detached_probe: Callable[[], bool] | None = None
+
+    def _notify_turn_terminal_push(
+        self,
+        *,
+        session_id: str,
+        status: str,
+        session_title: str | None = None,
+        reply_text: str | None = None,
+        started_monotonic: float | None = None,
+    ) -> None:
+        """Best-effort async Web Push dispatch on terminal chat turn completion."""
+        try:
+            from sqlalchemy.orm import sessionmaker as _sessionmaker
+            from app.services.web_push import schedule_chat_completion_push
+
+            client_detached = (
+                bool(self.client_detached_probe())
+                if callable(self.client_detached_probe)
+                else False
+            )
+            elapsed_seconds = (
+                max(0.0, time.monotonic() - started_monotonic)
+                if started_monotonic is not None
+                else 0.0
+            )
+            resolved_title = session_title
+            if resolved_title is None:
+                try:
+                    resolved_title = self.db.scalar(
+                        select(ChatSession.title).where(ChatSession.id == session_id)
+                    )
+                except Exception:
+                    resolved_title = None
+            bind = self.db.get_bind()
+            schedule_chat_completion_push(
+                session_factory=_sessionmaker(
+                    bind=bind,
+                    autoflush=False,
+                    expire_on_commit=False,
+                ),
+                settings=self.settings,
+                user_id=self.actor_id,
+                workspace_id=self.workspace_id,
+                session_id=session_id,
+                status=status,
+                session_title=resolved_title,
+                reply_text=reply_text,
+                client_detached=client_detached,
+                elapsed_seconds=elapsed_seconds,
+            )
+        except Exception:
+            logger.debug("Chat completion Web Push scheduling skipped", exc_info=True)
 
     def _resolve_acp_permissions(self) -> frozenset[str]:
         if self.workspace_permissions:
@@ -15673,6 +15727,13 @@ class ChatService:
                 for moved_event in moved_events:
                     yield moved_event
                 yield self._encode_event(completed)
+                self._notify_turn_terminal_push(
+                    session_id=session_id,
+                    status="completed",
+                    session_title=getattr(session, "title", None),
+                    reply_text=final_text,
+                    started_monotonic=generation_started_monotonic,
+                )
                 try:
                     from app.services.queued_turns import schedule_queued_turn_drain
 
@@ -15882,6 +15943,13 @@ class ChatService:
                 terminal_event_persisted = True
                 yield self._encode_event(text_failed)
                 yield self._encode_event(failed)
+                self._notify_turn_terminal_push(
+                    session_id=session_id,
+                    status="failed",
+                    session_title=None,
+                    reply_text=final_text,
+                    started_monotonic=generation_started_monotonic,
+                )
 
         # retry_message is a generator, so return stream() would discard
         # the stream generator (StopIteration carries it as a value and
@@ -19611,6 +19679,13 @@ class ChatService:
                 for moved_event in moved_events:
                     yield moved_event
                 yield self._encode_event(completed_event)
+                self._notify_turn_terminal_push(
+                    session_id=session_id,
+                    status="completed",
+                    session_title=getattr(session, "title", None),
+                    reply_text=final_text,
+                    started_monotonic=generation_started_monotonic,
+                )
                 try:
                     from app.services.queued_turns import schedule_queued_turn_drain
 
@@ -19826,6 +19901,13 @@ class ChatService:
                 terminal_event_persisted = True
                 yield self._encode_event(part_failed_event)
                 yield self._encode_event(failed_event)
+                self._notify_turn_terminal_push(
+                    session_id=session_id,
+                    status="failed",
+                    session_title=None,
+                    reply_text=final_text,
+                    started_monotonic=generation_started_monotonic,
+                )
 
         # ``create_stream`` is a generator, so ``return stream()`` would discard
         # the stream generator; delegate into it so its events actually reach the

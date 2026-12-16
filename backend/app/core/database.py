@@ -33,6 +33,7 @@ from app.domain import sandbox_checkpoint_models as _sandbox_checkpoint_models  
 from app.domain import reflection_models as _reflection_models  # noqa: E402, F401
 from app.domain import living_agent_models as _living_agent_models  # noqa: E402, F401
 from app.domain import rsi_models as _rsi_models  # noqa: E402, F401
+from app.domain import push_models as _push_models  # noqa: E402, F401
 
 
 settings = get_settings()
@@ -1002,6 +1003,7 @@ def describe_pending_sqlite_migrations() -> list[str]:
         learning_package_models,
         provider_balance_models,
         provider_import_models,
+        push_models,
         queued_turn_models,
         sandbox_checkpoint_models,
     )
@@ -1215,6 +1217,7 @@ def _init_database_under_route_lease() -> None:
         learning_package_models,
         provider_balance_models,
         provider_import_models,
+        push_models,
         queued_turn_models,
         sandbox_checkpoint_models,
     )
@@ -1367,7 +1370,7 @@ CURRENT_SCHEMA_DESCRIPTION = "MCP connection preferences and encrypted HTTP head
 
 def _compute_schema_checksum() -> str:
     """Hash of all table/schema metadata for drift detection."""
-    from app.domain import extension_models, graph_cover_models, im_models, channel_task_models, migration_models, models, learning_package_models, queued_turn_models, sandbox_checkpoint_models  # noqa: F401
+    from app.domain import extension_models, graph_cover_models, im_models, channel_task_models, migration_models, models, learning_package_models, push_models, queued_turn_models, sandbox_checkpoint_models  # noqa: F401
 
     h = hashlib.sha256()
     for table_name in sorted(Base.metadata.tables):

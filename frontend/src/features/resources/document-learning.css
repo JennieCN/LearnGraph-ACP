@@ -86,15 +86,15 @@
 .document-learning-page {
   display: flex;
   flex-direction: column;
-  height: calc(100dvh - 3.5rem);
+  height: 100dvh;
   overflow: hidden;
 }
 .document-learning-page > :not(.document-learning-workspace) {
   flex: none;
 }
-@media (min-width: 1024px) {
-  .document-learning-page {
-    height: 100dvh;
+@media (max-width: 1023px) {
+  .document-learning-header {
+    padding-top: calc(0.5rem + env(safe-area-inset-top, 0px));
   }
 }
 .document-learning-main > .file-preview-canvas:is([data-preview-kind="powerpoint"], [data-preview-kind="pdf"]) {

@@ -61,6 +61,8 @@ export type DictationOrchestratorOptions = {
   onPendingChange?: (pending: number) => void;
   /** 不可恢复失败（整条降级链走完，或协议/鉴权/麦克风权限类错误）。 */
   onFatal: (message: string, code?: string) => void;
+  /** 可选：在用户点击手势同步栈内预创建/唤醒的 AudioContext。 */
+  audioContext?: AudioContext;
 };
 
 export type DictationOrchestratorHandle = {
@@ -106,6 +108,7 @@ export function startDictationOrchestrator(
     startProviderDictation({
       transcribe: options.transcribeSegment,
       adaptiveVad: options.adaptiveVad,
+      audioContext: options.audioContext,
       onLevel: options.onLevel,
       onSegmentText: (text) => {
         // stop() drains the last recorded segment; only abort discards it.
@@ -132,6 +135,7 @@ export function startDictationOrchestrator(
       modelId: realtime.modelId,
       language: realtime.language,
       hotwords: realtime.hotwords,
+      audioContext: options.audioContext,
       onLevel: options.onLevel,
       onPartial: (text) => {
         if (aborted) return;

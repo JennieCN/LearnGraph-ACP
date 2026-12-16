@@ -33,6 +33,8 @@ export type RealtimeDictationOptions = {
   onFatal: (message: string, code?: string) => void;
   /** 实时音量(0..1,按时域 RMS 归一化),用于语音条波形。 */
   onLevel?: (level: number) => void;
+  /** 可选：在点击手势同步栈内预创建/唤醒的 AudioContext（防止 iOS WebKit 停在 suspended）。 */
+  audioContext?: AudioContext;
 };
 
 export function realtimeDictationSupported(): boolean {
@@ -93,11 +95,18 @@ export async function startRealtimeDictation(
   });
 
   let audioContext: AudioContext;
-  try {
-    audioContext = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
-  } catch {
-    // 少数平台不接受 16kHz 上下文,退回默认采样率再软件重采样。
-    audioContext = new AudioContext();
+  if (options.audioContext && options.audioContext.state !== "closed") {
+    audioContext = options.audioContext;
+  } else {
+    try {
+      audioContext = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+    } catch {
+      // 少数平台不接受 16kHz 上下文,退回默认采样率再软件重采样。
+      audioContext = new AudioContext();
+    }
+  }
+  if (audioContext.state === "suspended") {
+    void audioContext.resume().catch(() => undefined);
   }
 
   let socket: WebSocket | null = null;

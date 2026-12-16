@@ -23,12 +23,14 @@ describe('NetworkStatus', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('does not render weak-network banner when latency exceeds threshold', () => {
-    const { container } = render(<NetworkStatus />)
+  it('renders a restrained weak-network pill when latency exceeds threshold', () => {
+    render(<NetworkStatus />)
     act(() => {
       networkQualityStore.recordSample({ ok: true, durationMs: 2_200 })
     })
-    expect(container.firstChild).toBeNull()
+    const banner = screen.getByRole('status')
+    expect(banner.className).toContain('network-status--weak')
+    expect(banner.textContent).toContain('网络较弱')
   })
 
   it('renders outbox retry and dismiss controls when queued sync fails', async () => {

@@ -43,7 +43,31 @@ export type ProviderDictationOptions = {
   adaptiveVad?: boolean;
   /** 实时音量(0..1,按时域 RMS 归一化),用于语音条波形。 */
   onLevel?: (level: number) => void;
+  /** 可选：在点击手势同步栈内预创建/唤醒的 AudioContext（防止 iOS WebKit 停在 suspended）。 */
+  audioContext?: AudioContext;
 };
+
+/**
+ * 在用户点击手势的同步调用栈内预创建并唤醒 AudioContext，避免 iOS WebKit
+ * 在 await getUserMedia 之后失去手势上下文而将 AudioContext 卡在 suspended。
+ */
+export function prewarmDictationAudioContext(): AudioContext | undefined {
+  if (typeof window === "undefined") return undefined;
+  const Ctor =
+    window.AudioContext ??
+    (window as Window & { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!Ctor) return undefined;
+  try {
+    const ctx = new Ctor();
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => undefined);
+    }
+    return ctx;
+  } catch {
+    return undefined;
+  }
+}
 
 function pickRecorderMimeType(): string {
   const candidates = [
@@ -82,7 +106,13 @@ export async function startProviderDictation(
   });
   const mimeType = pickRecorderMimeType();
 
-  const audioContext = new AudioContext();
+  const audioContext =
+    options.audioContext && options.audioContext.state !== "closed"
+      ? options.audioContext
+      : new AudioContext();
+  if (audioContext.state === "suspended") {
+    void audioContext.resume().catch(() => undefined);
+  }
   const analyser = audioContext.createAnalyser();
   analyser.fftSize = 2048;
   audioContext.createMediaStreamSource(stream).connect(analyser);

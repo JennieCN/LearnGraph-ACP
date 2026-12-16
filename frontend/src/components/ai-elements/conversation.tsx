@@ -231,8 +231,10 @@ export const ConversationScrollButton = ({
       aria-label={label}
       className={cn(
         "chat-scroll-to-bottom absolute bottom-4 left-[50%] size-8 shrink-0 translate-x-[-50%] rounded-full p-0 shadow-none dark:bg-background dark:hover:bg-muted",
+        hasNewContent && "has-new-content",
         className
       )}
+      data-has-new-content={hasNewContent ? "true" : undefined}
       onClick={handleScrollToBottom}
       size="sm"
       type="button"
@@ -240,6 +242,9 @@ export const ConversationScrollButton = ({
       {...props}
     >
       {children ?? <ArrowDownIcon className="size-3.5" />}
+      {hasNewContent ? (
+        <span aria-hidden="true" className="chat-scroll-to-bottom__dot" />
+      ) : null}
     </Button>
   );
   return portalTarget ? createPortal(button, portalTarget) : button;

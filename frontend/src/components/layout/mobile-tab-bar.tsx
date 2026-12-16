@@ -23,15 +23,28 @@ export function shouldHideMobileTabBar({
   isSettings,
   isChat,
   keyboardOpen,
+  pathname,
+  isPracticeSession,
+  isDocumentReader,
 }: {
   isSettings: boolean;
   isChat: boolean;
   keyboardOpen: boolean;
+  pathname?: string;
+  isPracticeSession?: boolean;
+  isDocumentReader?: boolean;
 }): boolean {
   // Chat pages anchor their composer directly to the bottom safe area (like
-  // native iOS chat apps), so the tab bar stays hidden there and never fights
-  // focus/blur or the iOS keyboard.
-  return isSettings || isChat || keyboardOpen;
+  // native iOS chat apps), and practice sessions / document reader run in an
+  // immersive full-height layout, so the tab bar stays hidden there and never
+  // covers action bars or fights the iOS keyboard.
+  const isImmersiveRoute =
+    Boolean(isPracticeSession) ||
+    Boolean(isDocumentReader) ||
+    (typeof pathname === "string" &&
+      (pathname.includes("/practice/session/") ||
+        pathname.includes("/documents/")));
+  return isSettings || isChat || keyboardOpen || isImmersiveRoute;
 }
 
 /**
