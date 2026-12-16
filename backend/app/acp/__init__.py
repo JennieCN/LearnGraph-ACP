@@ -8,12 +8,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.acp.adapter import ACPChatStreamRunner, ACPModelProvider
-from app.acp.client import ACPSessionPool, LearnGraphACPClient
+from app.acp.client import ACPSessionPool, LearnGraphACPClient, classify_acp_error
 from app.acp.config import (
     ACP_DEFAULT_MODEL,
     ACP_PROVIDER_TYPE,
     SUPPORTED_MODEL_IDS,
     SUPPORTED_MODELS,
+    ACPConfig,
     ACPSettings,
     acp_model_capability_snapshot,
     detect_acp_binary,
@@ -55,6 +56,12 @@ class ACPRuntime:
         if not self.mcp_server.is_running:
             self.mcp_server.start()
         self.session_pool.start()
+        if self.settings.standby_prewarm_enabled:
+            self.session_pool.schedule_prewarm()
+
+    def begin_graceful_shutdown(self, *, reason: str = "server_shutdown") -> int:
+        """Notify all active ACP turns to pause & persist ``interrupted`` before teardown."""
+        return self.session_pool.begin_graceful_shutdown(reason=reason)
 
     def reset_session(self, chat_session_id: str, *, wait: bool = True) -> bool:
         """Invalidate and tear down any cached ACP subprocess for ``chat_session_id``."""
@@ -109,6 +116,22 @@ def install_acp_runtime(
         app.state.learn_graph_acp_runtime = runtime
     _ACTIVE_RUNTIME = runtime
     return runtime
+
+
+def notify_acp_graceful_shutdown(
+    app: Any = None,
+    *,
+    reason: str = "server_shutdown",
+) -> int:
+    """Signal active ACP turns to emit terminal ``interrupted`` events before server teardown."""
+    runtime = get_acp_runtime(app)
+    if runtime is None:
+        return 0
+    try:
+        return runtime.begin_graceful_shutdown(reason=reason)
+    except Exception:
+        logger.debug("ACP graceful shutdown notification failed", exc_info=True)
+        return 0
 
 
 async def close_acp_runtime(app: Any = None) -> None:
@@ -195,6 +218,7 @@ def probe_acp_binary(binary_override: str | None = None) -> dict[str, Any]:
 
 __all__ = [
     "ACPChatStreamRunner",
+    "ACPConfig",
     "ACPModelProvider",
     "ACPRuntime",
     "ACPSessionPool",
@@ -210,6 +234,7 @@ __all__ = [
     "TurnContext",
     "TurnContextRegistry",
     "acp_model_capability_snapshot",
+    "classify_acp_error",
     "clear_acp_usage_cache",
     "close_acp_runtime",
     "detect_acp_binary",
@@ -220,6 +245,7 @@ __all__ = [
     "get_cached_acp_usage_report",
     "install_acp_runtime",
     "is_acp_provider",
+    "notify_acp_graceful_shutdown",
     "parse_agy_usage_json",
     "probe_acp_binary",
     "reset_acp_session",

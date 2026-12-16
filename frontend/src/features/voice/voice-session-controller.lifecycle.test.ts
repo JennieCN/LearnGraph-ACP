@@ -281,7 +281,7 @@ describe('voice connection ownership', () => {
     noise.createVoiceNoiseInput.mockResolvedValueOnce({ stream: processed.stream, close: closeNoise });
     await controller.connect();
     expect(getUserMedia).toHaveBeenCalledWith({ audio: {
-      channelCount: { ideal: 1 }, sampleRate: { ideal: 48000 },
+      channelCount: { ideal: 1 },
       echoCancellation: true, noiseSuppression: true, autoGainControl: false,
     } });
     expect(Peer.instances[0].addTrack).toHaveBeenCalledWith(processed.track, processed.stream);

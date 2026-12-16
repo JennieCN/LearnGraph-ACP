@@ -65,10 +65,21 @@ describe("file capabilities", () => {
     expect(fileViewerLabel(capabilities)).toBe("播放");
   });
 
-  it("marks unsupported archives as an opaque file surface", () => {
+  it("exposes archive directory preview for zip files on the file surface", () => {
     const capabilities = resolveFileCapabilities("bundle.zip", "application/zip", "attachment_only");
 
     expect(capabilities.surface).toBe("other");
+    expect(capabilities.previewKind).toBe("archive");
+    expect(capabilities.preview).toBe(true);
+    expect(capabilities.outline).toBe(false);
+    expect(fileViewerLabel(capabilities)).toBe("文件");
+  });
+
+  it("marks unsupported binaries as an opaque file surface without preview", () => {
+    const capabilities = resolveFileCapabilities("firmware.bin", "application/octet-stream", "attachment_only");
+
+    expect(capabilities.surface).toBe("other");
+    expect(capabilities.previewKind).toBe("unsupported");
     expect(capabilities.preview).toBe(false);
     expect(capabilities.outline).toBe(false);
     expect(fileViewerLabel(capabilities)).toBe("文件");

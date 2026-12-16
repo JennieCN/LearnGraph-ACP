@@ -678,9 +678,11 @@ class ACPSettings:
     idle_reaper_interval_seconds: float = 60.0
     max_sessions: int = 4
     bg_concurrency: int = 2
+    standby_prewarm_enabled: bool = True
 
     @classmethod
     def from_env(cls, *, binary_override: str | None = None) -> ACPSettings:
+        default_prewarm = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
         return cls(
             binary_path=detect_acp_binary(binary_override),
             default_model=os.environ.get("LEARNGRAPH_ACP_DEFAULT_MODEL", ACP_DEFAULT_MODEL).strip()
@@ -707,9 +709,16 @@ class ACPSettings:
                 1,
                 int(os.environ.get("LEARNGRAPH_ACP_BG_CONCURRENCY", "2")),
             ),
+            standby_prewarm_enabled=_env_bool(
+                "LEARNGRAPH_ACP_STANDBY_PREWARM",
+                default=default_prewarm,
+            ),
         )
 
     def resolve_binary_path(self) -> str | None:
         if self.binary_path and _is_executable(self.binary_path):
             return self.binary_path
         return detect_acp_binary()
+
+
+ACPConfig = ACPSettings

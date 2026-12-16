@@ -1446,6 +1446,76 @@ async def stream_events_retention_scheduler(
             continue
 
 
+def run_expired_stream_events_prune(*, retention_days: int = 7, now: datetime | None = None) -> int:
+    """Run a bounded cleanup of >retention_days terminal delta/replaced stream events."""
+    from app.services.chat import prune_expired_stream_events
+
+    if _should_defer_sweep("sweep.expired_stream_events_prune"):
+        return 0
+    with SessionLocal() as lock_db:
+        lock_token = acquire_advisory_lock(
+            lock_db, "sweep.expired_stream_events_prune", ttl_seconds=600
+        )
+    if lock_token is None:
+        return 0
+    try:
+        with SessionLocal() as db:
+            pruned = prune_expired_stream_events(
+                db,
+                retention_days=retention_days,
+                now=now,
+            )
+        if pruned:
+            logger.info(
+                "Pruned %s expired terminal delta/replaced stream event(s) (retention=%s days)",
+                pruned,
+                retention_days,
+            )
+        _note_sweep_ran("sweep.expired_stream_events_prune")
+        return pruned
+    except Exception:
+        logger.exception("Expired stream-event prune failed")
+        return 0
+    finally:
+        try:
+            with SessionLocal() as lock_db:
+                release_advisory_lock(
+                    lock_db, "sweep.expired_stream_events_prune", lock_token
+                )
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+
+async def expired_stream_events_prune_scheduler(
+    stop: asyncio.Event,
+    *,
+    initial_delay_seconds: float = 30.0,
+    interval_seconds: float = 86_400.0,
+    retention_days: int = 7,
+) -> None:
+    """Delayed startup pass + daily cleanup for >7-day terminal delta/replaced stream events."""
+    delay = max(0.0, float(initial_delay_seconds))
+    if delay > 0:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+            return
+        except TimeoutError:
+            pass
+    interval = max(60.0, float(interval_seconds))
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(
+                run_expired_stream_events_prune,
+                retention_days=retention_days,
+            )
+        except Exception:
+            logger.exception("Periodic expired stream-event prune wake-up failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+        except TimeoutError:
+            continue
+
+
 # M5: hot append-only projection tables whose authoritative rows live
 # elsewhere (messages/message_parts for stream events; sandbox_agent_tasks
 # for agent events). Rows older than the archive window move into same-schema

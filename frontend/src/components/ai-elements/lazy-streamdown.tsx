@@ -1,4 +1,6 @@
 import { createElement, useEffect, useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import "katex/dist/katex.min.css";
+import "streamdown/styles.css";
 import { Streamdown, defaultRehypePlugins } from "streamdown";
 import { FluentEmoji } from "@/components/chat/answer-icon";
 import { getFluentEmoji } from "@/lib/fluent-emoji";
@@ -61,8 +63,12 @@ export function LazyStreamdown({
   [key: string]: unknown;
 }) {
   const streaming = isAnimating === true;
+  // Keep Streamdown's tree shape stable across streaming -> settled transitions
+  // unless the caller explicitly requests `mode="static"` (switching between
+  // "streaming" and "static" unmounts Block wrappers and resets interactive
+  // child state such as open citation popovers or task checkboxes).
   const resolvedMode: NonNullable<ComponentProps<typeof Streamdown>["mode"]> =
-    mode ?? (streaming ? "streaming" : "static");
+    mode ?? "streaming";
   // Never run incomplete-markdown repair on settled/static content: remend
   // otherwise mistakes half-open math intervals like `$[2, \infty)$` followed
   // by prose for an unclosed markdown link and appends `](streamdown:incomplete-link)`.

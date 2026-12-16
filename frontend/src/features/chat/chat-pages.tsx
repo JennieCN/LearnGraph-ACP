@@ -419,7 +419,9 @@ import {
   hasSessionComposerPrefs,
   inheritSessionComposerPrefs,
   prefsFromModelSnapshot,
+  readDefaultSearchRoutePreference,
   setSessionComposerPrefs,
+  writeDefaultSearchRoutePreference,
   type GenerationMode,
   type ResponseMode,
   type SearchRoute,
@@ -3861,10 +3863,15 @@ export function ChatCanvasPage() {
   // Settings load after mount; initial seed uses product defaults, then
   // the session restore effect below adopts the workspace default.
   const initialComposerPrefs = useMemo(
-    () =>
-      sessionId && sessionId !== "new"
-        ? getSessionComposerPrefs(sessionId)
-        : defaultComposerPrefs(),
+    () => {
+      if (sessionId && sessionId !== "new") {
+        return getSessionComposerPrefs(sessionId);
+      }
+      const savedSearchRoute = readDefaultSearchRoutePreference();
+      return defaultComposerPrefs(
+        savedSearchRoute ? { searchRoute: savedSearchRoute } : {},
+      );
+    },
     // Only seed from storage on first mount of this session route.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [conversationResetKey],
@@ -4750,8 +4757,10 @@ export function ChatCanvasPage() {
       hasSessionComposerPrefs(sessionId);
     if (!hasStoredPrefs && settings.isPending) return;
     if (!sessionId || sessionId === "new") {
+      const savedSearchRoute = readDefaultSearchRoutePreference();
       const defaults = defaultComposerPrefsForResponseMode(
         workspaceDefaultResponseMode,
+        savedSearchRoute ? { searchRoute: savedSearchRoute } : {},
       );
       setResponseMode(defaults.responseMode);
       setThinkingMode(defaults.thinkingMode);
@@ -10050,8 +10059,10 @@ export function ChatCanvasPage() {
     // Keep workspace defaults for a fresh /chat/new canvas; existing sessions
     // restore their own prefs via the sessionId effect above.
     if (sessionId === "new") {
+      const savedSearchRoute = readDefaultSearchRoutePreference();
       const defaults = defaultComposerPrefsForResponseMode(
         workspaceDefaultResponseMode,
+        savedSearchRoute ? { searchRoute: savedSearchRoute } : {},
       );
       setResponseMode(defaults.responseMode);
       setThinkingMode(defaults.thinkingMode);
@@ -11517,20 +11528,23 @@ ${detail.text!.trim()}` : detail.text!.trim(),
 
   const toggleNetworkSearch = useCallback(() => {
     setGenerationMode("text");
-    setSearchRoute((current) => {
-      if (current !== "disabled") return "disabled";
-      if (!canUseNetworkSearch) return "disabled";
-      return resolveNetworkSearchRoute(
-        "auto",
-        hasHostedWebSearch(selectedModel, activeModelProvider),
-        hasAuthorizedAgentSearchProvider,
-      );
-    });
-    if (!canUseNetworkSearch) {
+    if (searchRoute !== "disabled") {
+      setSearchRoute("disabled");
+      writeDefaultSearchRoutePreference("disabled");
+    } else if (!canUseNetworkSearch) {
+      setSearchRoute("disabled");
       toast.message(translateUi("无法开启联网搜索", "Unable to enable web search"), {
         description:
           translateUi("当前未启用搜索服务，且所选模型不自带联网能力。请前往「设置 → 工具与扩展 → 搜索与网页抓取」开启搜索服务后重试。", "No search service is enabled and the selected model has no built-in web search. Enable a service in Settings > Tools & extensions > Search & web fetching and retry."),
       });
+    } else {
+      const next = resolveNetworkSearchRoute(
+        "auto",
+        hasHostedWebSearch(selectedModel, activeModelProvider),
+        hasAuthorizedAgentSearchProvider,
+      );
+      setSearchRoute(next);
+      writeDefaultSearchRoutePreference(next);
     }
     focusComposer();
   }, [
@@ -11538,6 +11552,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     canUseNetworkSearch,
     focusComposer,
     hasAuthorizedAgentSearchProvider,
+    searchRoute,
     selectedModel,
     voiceModeOpen,
     voiceBlocksComposer,
@@ -11795,13 +11810,15 @@ ${detail.text!.trim()}` : detail.text!.trim(),
       }
       if (action === "search") {
         setGenerationMode("text");
-        setSearchRoute(
-          resolveNetworkSearchRoute(
-            "auto",
-            hasHostedWebSearch(selectedModel, activeModelProvider),
-            hasAuthorizedAgentSearchProvider,
-          ),
+        const next = resolveNetworkSearchRoute(
+          "auto",
+          hasHostedWebSearch(selectedModel, activeModelProvider),
+          hasAuthorizedAgentSearchProvider,
         );
+        setSearchRoute(next);
+        if (next !== "disabled") {
+          writeDefaultSearchRoutePreference(next);
+        }
         focusComposer();
         return;
       }

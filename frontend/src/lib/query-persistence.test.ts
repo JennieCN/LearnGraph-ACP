@@ -4,11 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authStore } from "@/api/auth-store";
 
 import {
+  __resetQueryPersistenceIdbForTests,
   clearPersistedQueryCache,
   flushPersistedQueryCacheNow,
   hydratePersistedQueryCache,
+  IDB_DATABASE_NAME,
   releaseInMemorySerializedQueryCache,
   startPersistedQueryCache,
+  waitForPersistedQueryCacheHydration,
+  waitForPersistedQueryCacheIdle,
 } from "./query-persistence";
 
 describe("query persistence", () => {
@@ -320,5 +324,276 @@ describe("query persistence", () => {
         value: origCancelIdle,
       });
     }
+  });
+});
+
+function createMockIndexedDb(options?: { failOpen?: boolean; throwOnOpen?: boolean }) {
+  const stores = new Map<string, Map<string, unknown>>();
+
+  const makeDatabase = (): IDBDatabase => {
+    const db = {
+      objectStoreNames: {
+        contains: (name: string) => stores.has(name),
+      },
+      createObjectStore: (name: string) => {
+        if (!stores.has(name)) stores.set(name, new Map());
+        return {} as IDBObjectStore;
+      },
+      transaction: (storeName: string) => {
+        const map = stores.get(storeName) ?? new Map<string, unknown>();
+        stores.set(storeName, map);
+        const tx = {
+          oncomplete: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          onabort: null as (() => void) | null,
+          objectStore: () => ({
+            get: (key: string) => {
+              const req = {
+                result: undefined as unknown,
+                onsuccess: null as (() => void) | null,
+                onerror: null as (() => void) | null,
+              };
+              queueMicrotask(() => {
+                req.result = map.get(key);
+                req.onsuccess?.();
+                tx.oncomplete?.();
+              });
+              return req;
+            },
+            put: (record: { scope: string }) => {
+              const req = {
+                onsuccess: null as (() => void) | null,
+                onerror: null as (() => void) | null,
+              };
+              queueMicrotask(() => {
+                map.set(record.scope, record);
+                req.onsuccess?.();
+                tx.oncomplete?.();
+              });
+              return req;
+            },
+            delete: (key: string) => {
+              const req = {
+                onsuccess: null as (() => void) | null,
+                onerror: null as (() => void) | null,
+              };
+              queueMicrotask(() => {
+                map.delete(key);
+                req.onsuccess?.();
+                tx.oncomplete?.();
+              });
+              return req;
+            },
+            clear: () => {
+              const req = {
+                onsuccess: null as (() => void) | null,
+                onerror: null as (() => void) | null,
+              };
+              queueMicrotask(() => {
+                map.clear();
+                req.onsuccess?.();
+                tx.oncomplete?.();
+              });
+              return req;
+            },
+            getAllKeys: () => {
+              const req = {
+                result: [] as string[],
+                onsuccess: null as (() => void) | null,
+                onerror: null as (() => void) | null,
+              };
+              queueMicrotask(() => {
+                req.result = Array.from(map.keys());
+                req.onsuccess?.();
+                queueMicrotask(() => tx.oncomplete?.());
+              });
+              return req;
+            },
+          }),
+        };
+        return tx;
+      },
+      close: () => undefined,
+      onversionchange: null as (() => void) | null,
+    };
+    return db as unknown as IDBDatabase;
+  };
+
+  const open = vi.fn((name: string) => {
+    expect(name).toBe(IDB_DATABASE_NAME);
+    if (options?.throwOnOpen) {
+      throw new Error("SecurityError: IndexedDB blocked in private mode");
+    }
+    const req = {
+      result: undefined as unknown as IDBDatabase,
+      onupgradeneeded: null as (() => void) | null,
+      onsuccess: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      onblocked: null as (() => void) | null,
+    };
+    queueMicrotask(() => {
+      if (options?.failOpen) {
+        req.onerror?.();
+        return;
+      }
+      const db = makeDatabase();
+      req.result = db;
+      if (!stores.has("snapshots")) {
+        req.onupgradeneeded?.();
+      }
+      req.onsuccess?.();
+    });
+    return req as unknown as IDBOpenDBRequest;
+  });
+
+  return {
+    factory: { open } as unknown as IDBFactory,
+    stores,
+    open,
+  };
+}
+
+describe("query persistence IndexedDB tier", () => {
+  const originalIndexedDb = globalThis.indexedDB;
+
+  beforeEach(() => {
+    __resetQueryPersistenceIdbForTests();
+    localStorage.clear();
+    sessionStorage.clear();
+    authStore.setSession({
+      accessToken: "idb-token",
+      userId: "user-idb",
+      workspaceId: "workspace-idb",
+    });
+  });
+
+  afterEach(() => {
+    __resetQueryPersistenceIdbForTests();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: originalIndexedDb,
+    });
+    authStore.clear();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it("persists >1.5M conversations in IndexedDB while keeping compact shell metadata in localStorage", async () => {
+    const mockIdb = createMockIndexedDb();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: mockIdb.factory,
+    });
+
+    const source = new QueryClient();
+    const stop = startPersistedQueryCache(source);
+    const sessionsKey = ["workspace", "workspace-idb", "sessions"];
+    const hugeChatKey = ["workspace", "workspace-idb", "messages", "s-11-turns"];
+    const hugeBody = "x".repeat(2_100_000); // > 1.5M old localStorage ceiling
+
+    source.setQueryData(sessionsKey, [{ id: "s-11-turns", title: "11 轮长对话" }]);
+    source.setQueryData(hugeChatKey, [{ id: "m-long", content: hugeBody }]);
+
+    flushPersistedQueryCacheNow(source);
+    // Releasing in-memory mirror right after flush must not corrupt the queued IDB write.
+    expect(releaseInMemorySerializedQueryCache(source)).toBeGreaterThan(0);
+    await waitForPersistedQueryCacheIdle();
+    stop();
+
+    // Compact localStorage shell holds small metadata only (stays well below 350 KB).
+    const shellRaw = localStorage.getItem("learngraph:query-cache:v1:user-idb:workspace-idb")!;
+    expect(shellRaw).toBeTruthy();
+    expect(shellRaw.length).toBeLessThan(350_000);
+    expect(shellRaw).not.toContain("m-long");
+
+    // Cold start restores shell synchronously, then hydrates the 2.1M chat asynchronously from IndexedDB.
+    const restored = new QueryClient();
+    hydratePersistedQueryCache(restored);
+    expect(restored.getQueryData(sessionsKey)).toEqual([{ id: "s-11-turns", title: "11 轮长对话" }]);
+    expect(restored.getQueryData(hugeChatKey)).toBeUndefined();
+
+    const hydratedCount = await waitForPersistedQueryCacheHydration(restored);
+    expect(hydratedCount).toBeGreaterThanOrEqual(1);
+    expect(restored.getQueryData(hugeChatKey)).toEqual([{ id: "m-long", content: hugeBody }]);
+  });
+
+  it("does not overwrite fresher live data when IndexedDB hydration completes later", async () => {
+    const mockIdb = createMockIndexedDb();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: mockIdb.factory,
+    });
+
+    const key = ["workspace", "workspace-idb", "messages", "s-race"];
+    const source = new QueryClient();
+    const stop = startPersistedQueryCache(source);
+    source.setQueryData(key, [{ id: "m-old", content: "y".repeat(200_000) }], {
+      updatedAt: Date.now() - 10_000,
+    });
+    flushPersistedQueryCacheNow(source);
+    await waitForPersistedQueryCacheIdle();
+    stop();
+
+    const restored = new QueryClient();
+    // Simulate a live network response arriving before async IDB hydration finishes.
+    restored.setQueryData(key, [{ id: "m-fresh", content: "live network reply" }], {
+      updatedAt: Date.now() + 10_000,
+    });
+    hydratePersistedQueryCache(restored);
+    await waitForPersistedQueryCacheHydration(restored);
+
+    expect(restored.getQueryData(key)).toEqual([
+      { id: "m-fresh", content: "live network reply" },
+    ]);
+  });
+
+  it("clears both localStorage and IndexedDB snapshots on clearPersistedQueryCache", async () => {
+    const mockIdb = createMockIndexedDb();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: mockIdb.factory,
+    });
+
+    const key = ["workspace", "workspace-idb", "messages", "s-clear"];
+    const source = new QueryClient();
+    const stop = startPersistedQueryCache(source);
+    source.setQueryData(key, [{ id: "m1", content: "z".repeat(200_000) }]);
+    flushPersistedQueryCacheNow(source);
+    await waitForPersistedQueryCacheIdle();
+    stop();
+
+    clearPersistedQueryCache({ workspaceId: "workspace-idb" });
+    await waitForPersistedQueryCacheIdle();
+
+    const restored = new QueryClient();
+    hydratePersistedQueryCache(restored);
+    await waitForPersistedQueryCacheHydration(restored);
+    expect(restored.getQueryData(key)).toBeUndefined();
+  });
+
+  it("degrades gracefully to localStorage when IndexedDB throws in restricted/private mode", async () => {
+    const mockIdb = createMockIndexedDb({ throwOnOpen: true });
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: mockIdb.factory,
+    });
+
+    const key = ["workspace", "workspace-idb", "messages", "s-private"];
+    const source = new QueryClient();
+    const stop = startPersistedQueryCache(source);
+    source.setQueryData(key, [{ id: "m-priv", content: "ok" }]);
+    flushPersistedQueryCacheNow(source);
+    await waitForPersistedQueryCacheIdle();
+    stop();
+
+    const restored = new QueryClient();
+    hydratePersistedQueryCache(restored);
+    await waitForPersistedQueryCacheHydration(restored);
+    expect(restored.getQueryData(key)).toEqual([{ id: "m-priv", content: "ok" }]);
   });
 });

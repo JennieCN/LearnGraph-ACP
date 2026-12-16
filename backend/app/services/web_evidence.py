@@ -119,6 +119,8 @@ def provider_label(provider: Any) -> str:
     class_name = type(provider).__name__.casefold()
     if provider_type == "codex_chatgpt" or "codex" in class_name:
         return "OpenAI"
+    if provider_type == "antigravity_acp":
+        return "Antigravity"
     if provider_type == "qwen" or "qwen" in class_name:
         return "百炼"
     if provider_type == "openai_responses":

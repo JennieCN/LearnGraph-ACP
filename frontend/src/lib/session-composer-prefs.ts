@@ -37,6 +37,7 @@ export interface SessionComposerPrefs {
 }
 
 const STORAGE_KEY = "learngraph:session-composer-prefs";
+const DEFAULT_SEARCH_ROUTE_STORAGE_KEY = "learngraph:default-search-route";
 
 /** Product fallback when no workspace setting is available. */
 const PRODUCT_DEFAULT_RESPONSE_MODE: ResponseMode = "agentic";
@@ -220,6 +221,26 @@ export function prefsFromModelSnapshot(
   return result;
 }
 
+export function readDefaultSearchRoutePreference(): SearchRoute | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(DEFAULT_SEARCH_ROUTE_STORAGE_KEY);
+    return isSearchRoute(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeDefaultSearchRoutePreference(route: SearchRoute): void {
+  if (!isSearchRoute(route)) return;
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.setItem(DEFAULT_SEARCH_ROUTE_STORAGE_KEY, route);
+  } catch {
+    // Quota / private mode — ignore cleanly.
+  }
+}
+
 export function defaultComposerPrefs(
   overrides: Partial<SessionComposerPrefs> = {},
 ): SessionComposerPrefs {
@@ -228,15 +249,17 @@ export function defaultComposerPrefs(
 
 /**
  * Build new-session defaults, optionally applying a workspace-level response
- * mode override (极速 / 智能体).
+ * mode override (极速 / 智能体) and additional overrides.
  */
 export function defaultComposerPrefsForResponseMode(
   responseMode: ResponseMode | null | undefined,
+  overrides: Partial<SessionComposerPrefs> = {},
 ): SessionComposerPrefs {
   const mode = normalizeResponseMode(responseMode);
   return defaultComposerPrefs({
     responseMode: mode,
     thinkingMode: mode === "fast" ? "off" : DEFAULT_PREFS.thinkingMode,
+    ...overrides,
   });
 }
 

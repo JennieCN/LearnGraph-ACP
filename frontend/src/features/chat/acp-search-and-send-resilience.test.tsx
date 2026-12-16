@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, apiClient } from "@/api/client";
 import { WorkspaceShell } from "@/components/layout/workspace-shell";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { setSessionComposerPrefs } from "@/lib/session-composer-prefs";
+import {
+  readDefaultSearchRoutePreference,
+  setSessionComposerPrefs,
+  writeDefaultSearchRoutePreference,
+} from "@/lib/session-composer-prefs";
 import { getSessionStream } from "@/lib/session-streams";
 import { renderWithProviders } from "@/test/render";
 import type { Message, Session } from "@/types/sessions";
@@ -503,6 +507,176 @@ describe("ACP hosted_web_search toggle & chat send resilience", () => {
         timeout: 5_000,
       });
       expect(await screen.findByText(/Failed to fetch/)).toBeInTheDocument();
+    } finally {
+      view.unmount();
+    }
+  }, 15_000);
+
+  it("persists user's explicit 联网 toggle across /chat/new while preserving per-session overrides", async () => {
+    stubViewportWidth(1280);
+    const existingSessionId = `acp-existing-${crypto.randomUUID()}`;
+    setSessionComposerPrefs(existingSessionId, {
+      providerId: "acp-provider-1",
+      modelId: "gemini-4-neon",
+      responseMode: "fast",
+      thinkingMode: "off",
+      searchRoute: "model_native",
+    });
+    setupAcpApis(existingSessionId);
+
+    // 1. Open /chat/new, explicitly disable 联网 -> updates global preference to "disabled"
+    const firstNewView = renderWithProviders(
+      <TooltipProvider>
+        <Routes>
+          <Route path="/w/:workspaceId/chat/:sessionId" element={<ChatCanvasPage />} />
+        </Routes>
+      </TooltipProvider>,
+      { initialEntries: ["/w/acp-ws/chat/new"] },
+    );
+
+    try {
+      await waitFor(() =>
+        expect(apiClient.get).toHaveBeenCalledWith("/providers/acp-provider-1/models"),
+      );
+      const activeSearchBtn = await screen.findByRole("button", { name: "联网中" });
+      await waitFor(() => expect(activeSearchBtn).not.toBeDisabled());
+      fireEvent.click(activeSearchBtn);
+
+      const offSearchBtn = await screen.findByRole("button", { name: "联网" });
+      expect(offSearchBtn).toHaveAttribute("aria-pressed", "false");
+      expect(readDefaultSearchRoutePreference()).toBe("disabled");
+    } finally {
+      firstNewView.unmount();
+    }
+
+    // 2. Open a fresh /chat/new (simulating refresh / new chat) -> inherits "disabled"
+    const secondNewView = renderWithProviders(
+      <TooltipProvider>
+        <Routes>
+          <Route path="/w/:workspaceId/chat/:sessionId" element={<ChatCanvasPage />} />
+        </Routes>
+      </TooltipProvider>,
+      { initialEntries: ["/w/acp-ws/chat/new"] },
+    );
+
+    try {
+      const inheritedOffBtn = await screen.findByRole("button", { name: "联网" });
+      await waitFor(() => expect(inheritedOffBtn).not.toBeDisabled());
+      expect(inheritedOffBtn).toHaveAttribute("aria-pressed", "false");
+
+      // Re-enable 联网 on /chat/new -> updates global preference to "model_native"
+      fireEvent.click(inheritedOffBtn);
+      const reEnabledBtn = await screen.findByRole("button", { name: "联网中" });
+      expect(reEnabledBtn).toHaveAttribute("aria-pressed", "true");
+      expect(readDefaultSearchRoutePreference()).toBe("model_native");
+    } finally {
+      secondNewView.unmount();
+    }
+
+    // 3. Existing session with explicit per-session preference is unaffected by global default
+    writeDefaultSearchRoutePreference("disabled");
+    const existingView = renderWithProviders(
+      <TooltipProvider>
+        <Routes>
+          <Route path="/w/:workspaceId/chat/:sessionId" element={<ChatCanvasPage />} />
+        </Routes>
+      </TooltipProvider>,
+      { initialEntries: [`/w/acp-ws/chat/${existingSessionId}`] },
+    );
+
+    try {
+      const sessionActiveBtn = await screen.findByRole("button", { name: "联网中" });
+      await waitFor(() => expect(sessionActiveBtn).not.toBeDisabled());
+      expect(sessionActiveBtn).toHaveAttribute("aria-pressed", "true");
+    } finally {
+      existingView.unmount();
+    }
+  }, 15_000);
+
+  it("disables 联网 on /chat/new when the selected model does not support web search even if global preference is enabled", async () => {
+    stubViewportWidth(1280);
+    writeDefaultSearchRoutePreference("model_native");
+
+    vi.spyOn(apiClient, "getConditional").mockImplementation((async (
+      path: string,
+      _etag?: string | null,
+      reqOptions?: Parameters<typeof apiClient.getConditional>[2],
+    ) => ({
+      notModified: false,
+      etag: null,
+      data: await apiClient.get(path, reqOptions),
+    })) as typeof apiClient.getConditional);
+
+    vi.spyOn(apiClient, "get").mockImplementation(async (path) => {
+      if (path === "/providers") {
+        return [
+          {
+            id: "plain-provider",
+            provider_type: "openai",
+            role: "model",
+            display_name: "Plain LLM",
+            enabled: true,
+            remote_capability: true,
+            capabilities: {
+              default_model: "plain-model",
+              hosted_web_search: false,
+            },
+          },
+        ];
+      }
+      if (path === "/providers/plain-provider/models") {
+        return {
+          provider_id: "plain-provider",
+          status: "ok",
+          models: [
+            {
+              id: "plain-model",
+              roles: ["llm"],
+              enabled: true,
+              remote: true,
+              streaming: true,
+              capabilities: { hosted_web_search: false },
+            },
+          ],
+        };
+      }
+      if (path === "/settings") {
+        return [{ key: "chat.default_response_mode", value: { response_mode: "fast" } }];
+      }
+      if (path === "/sessions/page") {
+        return {
+          items: [],
+          has_more: false,
+          next_cursor: null,
+          has_previous: false,
+          previous_cursor: null,
+        };
+      }
+      if (path === "/stickers/search") return { method: "keyword", total: 0, candidates: [] };
+      if (path === "/stickers/pipeline") {
+        return { assets: [], packs: [], auto_analyze: false, available: false };
+      }
+      return [];
+    });
+
+    const view = renderWithProviders(
+      <TooltipProvider>
+        <Routes>
+          <Route path="/w/:workspaceId/chat/:sessionId" element={<ChatCanvasPage />} />
+        </Routes>
+      </TooltipProvider>,
+      { initialEntries: ["/w/acp-ws/chat/new"] },
+    );
+
+    try {
+      await waitFor(() =>
+        expect(apiClient.get).toHaveBeenCalledWith("/providers/plain-provider/models"),
+      );
+      const searchBtn = await screen.findByRole("button", { name: "联网" });
+      await waitFor(() => expect(searchBtn).toBeDisabled());
+      expect(searchBtn).toHaveAttribute("aria-pressed", "false");
+      // Automatic model-capability fallback must not overwrite user's saved global preference.
+      expect(readDefaultSearchRoutePreference()).toBe("model_native");
     } finally {
       view.unmount();
     }

@@ -2491,7 +2491,7 @@ function TopBar({
   useEffect(() => {
     // 信息密度固定为「舒适」，不再提供切换：清掉旧偏好与残留样式。
     delete document.documentElement.dataset.density;
-    window.localStorage.removeItem("lg-information-density");
+    safeLocalStorageRemove("lg-information-density");
   }, []);
   return (
     <header className="workspace-topbar" data-ios-lock-touch="true">
@@ -4002,6 +4002,30 @@ const SettingsOutlet = memo(function SettingsOutlet() {
   );
 });
 
+function safeLocalStorageGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeLocalStorageSet(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore Safari private browsing or restricted storage quota errors.
+  }
+}
+
+function safeLocalStorageRemove(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore Safari private browsing or restricted storage quota errors.
+  }
+}
+
 export function WorkspaceShell() {
   return <ContextMenuProvider><WorkspaceShellContent /></ContextMenuProvider>;
 }
@@ -4017,10 +4041,10 @@ function WorkspaceShellContent() {
     staleTime: 30_000,
   });
   const [collapsed, setCollapsed] = useState(
-    () => window.localStorage.getItem("lg-sidebar-collapsed") !== "false",
+    () => safeLocalStorageGet("lg-sidebar-collapsed") !== "false",
   );
   const [railCollapsed, setRailCollapsed] = useState(
-    () => window.localStorage.getItem("lg-rail-collapsed") === "true",
+    () => safeLocalStorageGet("lg-rail-collapsed") === "true",
   );
   const [railWidth, setRailWidth] = useState(360);
   const isPhone = useIsPhoneViewport();
@@ -4151,7 +4175,7 @@ function WorkspaceShellContent() {
         setGraphDrawerOpen(true);
       } else if (railCollapsed) {
         setRailCollapsed(false);
-        window.localStorage.setItem("lg-rail-collapsed", "false");
+        safeLocalStorageSet("lg-rail-collapsed", "false");
       }
     };
     window.addEventListener(selectionExplanationOpenEventName(), revealSelection);
@@ -4169,20 +4193,20 @@ function WorkspaceShellContent() {
   }, [settings.data, settings.isSuccess]);
   const toggleSidebar = useCallback(() => {
     setCollapsed((current) => {
-      window.localStorage.setItem("lg-sidebar-collapsed", String(!current));
+      safeLocalStorageSet("lg-sidebar-collapsed", String(!current));
       return !current;
     });
   }, []);
   function toggleRail() {
     setRailCollapsed((current) => {
       const next = !current;
-      window.localStorage.setItem("lg-rail-collapsed", String(next));
+      safeLocalStorageSet("lg-rail-collapsed", String(next));
       return next;
     });
   }
   const collapseRailFromResize = useCallback(() => {
     setRailCollapsed(true);
-    window.localStorage.setItem("lg-rail-collapsed", "true");
+    safeLocalStorageSet("lg-rail-collapsed", "true");
   }, []);
   const shellRef = useRef<HTMLDivElement>(null);
   const resizerRef = useRef<HTMLDivElement>(null);

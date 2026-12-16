@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   defaultComposerPrefs,
@@ -10,10 +10,13 @@ import {
   normalizeComposerPrefs,
   normalizeResponseMode,
   prefsFromModelSnapshot,
+  readDefaultSearchRoutePreference,
   setSessionComposerPrefs,
+  writeDefaultSearchRoutePreference,
 } from "./session-composer-prefs";
 
 const STORAGE_KEY = "learngraph:session-composer-prefs";
+const DEFAULT_SEARCH_ROUTE_STORAGE_KEY = "learngraph:default-search-route";
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -191,5 +194,39 @@ describe("session composer preferences", () => {
     ).toBe(true);
     expect(isDefaultComposerPrefs({ ...fast, searchRoute: "disabled" }, "fast")).toBe(false);
     expect(isDefaultComposerPrefs(undefined, "fast")).toBe(true);
+  });
+
+  it("persists and safely reads the global default search route preference", () => {
+    expect(readDefaultSearchRoutePreference()).toBeNull();
+
+    writeDefaultSearchRoutePreference("model_native");
+    expect(readDefaultSearchRoutePreference()).toBe("model_native");
+
+    writeDefaultSearchRoutePreference("disabled");
+    expect(readDefaultSearchRoutePreference()).toBe("disabled");
+
+    writeDefaultSearchRoutePreference("auto");
+    expect(readDefaultSearchRoutePreference()).toBe("auto");
+
+    window.localStorage.setItem(DEFAULT_SEARCH_ROUTE_STORAGE_KEY, "invalid-route");
+    expect(readDefaultSearchRoutePreference()).toBeNull();
+
+    const getSpy = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new Error("storage blocked");
+      });
+    const setSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("quota exceeded");
+      });
+    try {
+      expect(readDefaultSearchRoutePreference()).toBeNull();
+      expect(() => writeDefaultSearchRoutePreference("disabled")).not.toThrow();
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    }
   });
 });

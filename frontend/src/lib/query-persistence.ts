@@ -8,20 +8,40 @@ import {
 import { authStore } from "@/api/auth-store";
 
 /**
- * Small, deliberately bounded persistence layer for the React Query cache.
+ * Two-tier persistence layer for the React Query cache:
  *
- * The cache is namespaced by account and workspace, so a refresh can paint the
- * last known page immediately without ever showing another tenant's data.
- * Network requests still refresh stale entries in the background.
+ * 1. Fast-boot sync shell in `localStorage` (compact budget when IndexedDB is
+ *    available) so a cold start paints workspace metadata & recent small
+ *    queries synchronously before React's first render without blocking the
+ *    main thread on multi-megabyte `localStorage.setItem` calls.
+ * 2. Deep offline cache in IndexedDB (`learngraph-query-cache-v1`, up to 12 MB
+ *    per scope / 6 MB per query) written asynchronously so long 11+ turn chats
+ *    and full graph outlines survive subway/offline reloads without hitting the
+ *    1.5M-char localStorage ceiling.
+ *
+ * When IndexedDB is unavailable or restricted (e.g. Safari private mode,
+ * restricted WebViews, or JSDOM tests), persistence degrades cleanly to
+ * `localStorage` (up to 2M chars) and finally to a no-op without throwing.
  */
 const STORAGE_PREFIX = "learngraph:query-cache:v1:";
 const CACHE_VERSION = 1;
 const MAX_CACHE_AGE_MS = 24 * 60 * 60 * 1000;
-// Keep enough room for other application settings in browsers with a 5 MB
-// localStorage quota. Query data is already JSON, so characters are a useful
-// conservative proxy for bytes here.
-const MAX_CACHE_CHARS = 2_000_000;
-const MAX_QUERY_CHARS = 1_500_000;
+
+// IndexedDB deep offline store limits (characters ~= UTF-8 bytes for JSON).
+export const IDB_DATABASE_NAME = "learngraph-query-cache-v1";
+const IDB_STORE_NAME = "snapshots";
+const IDB_DATABASE_VERSION = 1;
+const IDB_MAX_CACHE_CHARS = 12_000_000;
+const IDB_MAX_QUERY_CHARS = 6_000_000;
+
+// Compact synchronous shell kept in localStorage when IndexedDB is active.
+const SYNC_SHELL_MAX_CACHE_CHARS = 350_000;
+const SYNC_SHELL_MAX_QUERY_CHARS = 120_000;
+
+// Fallback localStorage limits when IndexedDB is unavailable/blocked.
+const FALLBACK_MAX_CACHE_CHARS = 2_000_000;
+const FALLBACK_MAX_QUERY_CHARS = 1_500_000;
+
 const WRITE_DELAY_MS = 650;
 const IDLE_TIMEOUT_MS = 2_000;
 const FALLBACK_WRITE_DELAY_MS = 1_200;
@@ -34,6 +54,13 @@ type PersistedEnvelope = {
   state: DehydratedState;
 };
 
+type IdbSnapshotRecord = {
+  scope: string;
+  version: number;
+  savedAt: number;
+  raw: string;
+};
+
 type CacheScope = {
   identity: string;
   storageScope: string;
@@ -42,10 +69,232 @@ type CacheScope = {
 
 function getStorage(): Storage | null {
   try {
-    return typeof window === "undefined" ? null : window.localStorage;
+    if (typeof window === "undefined") return null;
+    const storage = window.localStorage;
+    if (
+      !storage ||
+      typeof storage.getItem !== "function" ||
+      typeof storage.setItem !== "function"
+    ) {
+      return null;
+    }
+    return storage;
   } catch {
     return null;
   }
+}
+
+function getIndexedDbFactory(): IDBFactory | null {
+  try {
+    if (typeof indexedDB === "undefined" || !indexedDB) return null;
+    if (typeof indexedDB.open !== "function") return null;
+    return indexedDB;
+  } catch {
+    return null;
+  }
+}
+
+let cachedIdbPromise: Promise<IDBDatabase | null> | null = null;
+let cachedIdbFactory: IDBFactory | null = null;
+let idbDisabledForSession = false;
+let idbOpQueue: Promise<void> = Promise.resolve();
+
+function resetIdbConnection(): void {
+  cachedIdbPromise = null;
+  cachedIdbFactory = null;
+}
+
+function openIdbDatabase(): Promise<IDBDatabase | null> {
+  if (idbDisabledForSession) return Promise.resolve(null);
+  const factory = getIndexedDbFactory();
+  if (!factory) return Promise.resolve(null);
+  if (cachedIdbPromise && cachedIdbFactory === factory) {
+    return cachedIdbPromise;
+  }
+
+  cachedIdbFactory = factory;
+  const opening = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      if (!db && cachedIdbPromise === opening) {
+        resetIdbConnection();
+      }
+      resolve(db);
+    };
+
+    try {
+      const request = factory.open(IDB_DATABASE_NAME, IDB_DATABASE_VERSION);
+      request.onupgradeneeded = () => {
+        try {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+            db.createObjectStore(IDB_STORE_NAME, { keyPath: "scope" });
+          }
+        } catch {
+          // Handled by onerror / catch below.
+        }
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors.
+          }
+          if (cachedIdbPromise === opening) {
+            resetIdbConnection();
+          }
+        };
+        finish(db);
+      };
+      request.onerror = () => {
+        finish(null);
+      };
+      request.onblocked = () => {
+        finish(null);
+      };
+    } catch {
+      idbDisabledForSession = true;
+      finish(null);
+    }
+  });
+
+  cachedIdbPromise = opening;
+  return opening;
+}
+
+function enqueueIdbWork<T>(task: () => Promise<T>): Promise<T> {
+  const result = idbOpQueue.then(task, task);
+  idbOpQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+async function readIdbSnapshot(scopeKey: string): Promise<string | null> {
+  const db = await openIdbDatabase();
+  if (!db) return null;
+  return await new Promise<string | null>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, "readonly");
+      const store = tx.objectStore(IDB_STORE_NAME);
+      const request = store.get(scopeKey);
+      request.onsuccess = () => {
+        const record = request.result as IdbSnapshotRecord | undefined;
+        if (record && typeof record.raw === "string") {
+          resolve(record.raw);
+        } else {
+          resolve(null);
+        }
+      };
+      request.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    } catch {
+      resetIdbConnection();
+      resolve(null);
+    }
+  });
+}
+
+async function writeIdbSnapshot(
+  scopeKey: string,
+  raw: string,
+  savedAt: number,
+): Promise<boolean> {
+  const db = await openIdbDatabase();
+  if (!db) return false;
+  return await new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
+      const store = tx.objectStore(IDB_STORE_NAME);
+      const record: IdbSnapshotRecord = {
+        scope: scopeKey,
+        version: CACHE_VERSION,
+        savedAt,
+        raw,
+      };
+      const request = store.put(record);
+      let completed = false;
+      const done = (ok: boolean) => {
+        if (completed) return;
+        completed = true;
+        resolve(ok);
+      };
+      tx.oncomplete = () => done(true);
+      tx.onerror = () => done(false);
+      tx.onabort = () => done(false);
+      request.onerror = () => done(false);
+    } catch {
+      resetIdbConnection();
+      resolve(false);
+    }
+  });
+}
+
+async function deleteIdbSnapshots(options: {
+  scope?: string;
+  workspaceSuffix?: string;
+  all?: boolean;
+}): Promise<void> {
+  const db = await openIdbDatabase();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
+      const store = tx.objectStore(IDB_STORE_NAME);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.oncomplete = done;
+      tx.onerror = done;
+      tx.onabort = done;
+
+      if (options.all) {
+        store.clear();
+        return;
+      }
+      if (options.scope) {
+        store.delete(options.scope);
+        return;
+      }
+      if (options.workspaceSuffix) {
+        const suffix = options.workspaceSuffix;
+        if (typeof store.getAllKeys === "function") {
+          const keysReq = store.getAllKeys();
+          keysReq.onsuccess = () => {
+            const keys = Array.isArray(keysReq.result) ? keysReq.result : [];
+            for (const key of keys) {
+              if (typeof key === "string" && key.endsWith(suffix)) {
+                store.delete(key);
+              }
+            }
+          };
+        } else if (typeof store.openCursor === "function") {
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            if (typeof cursor.key === "string" && cursor.key.endsWith(suffix)) {
+              cursor.delete();
+            }
+            cursor.continue();
+          };
+        }
+        return;
+      }
+      done();
+    } catch {
+      resetIdbConnection();
+      resolve();
+    }
+  });
 }
 
 function stableHash(value: string): string {
@@ -88,7 +337,10 @@ function isPersistableQueryKey(
   const namespace = queryKey[0];
   // Live stream overlays and paper-search UI belong only to this runtime.
   // Durable history has its own cache; temporary drafts must not reach disk.
-  if (queryKey[2] === "live-chat-messages" || queryKey[2] === "paper-search-ui") {
+  if (
+    queryKey[2] === "live-chat-messages" ||
+    queryKey[2] === "paper-search-ui"
+  ) {
     return false;
   }
   if (namespace !== "workspace" && namespace !== "identity") return false;
@@ -103,8 +355,8 @@ function isPersistableQueryKey(
     return false;
   }
   // Query keys are intentionally cheap to inspect here. Avoid putting a
-  // future credential-bearing endpoint into localStorage just because it was
-  // added under the normal workspace namespace.
+  // future credential-bearing endpoint into browser storage just because it
+  // was added under the normal workspace namespace.
   return !queryKey.some(
     (part) => typeof part === "string" && SENSITIVE_KEY_PARTS.test(part),
   );
@@ -146,6 +398,7 @@ const persistedSnapshotsByClient = new WeakMap<
   QueryClient,
   PersistedSnapshotTracker
 >();
+const hydrationPromisesByClient = new WeakMap<QueryClient, Promise<number>>();
 
 function getPersistedDataMap(
   queryClient: QueryClient,
@@ -186,9 +439,9 @@ export function isPersistedQueryCachePaused(queryClient: QueryClient): boolean {
 
 /**
  * Releases the in-memory JSON string mirror (`serializedQueriesByClient`) for
- * `queryClient` to reclaim up to ~2M chars of JS heap while backgrounded.
- * Persisted data already written to `localStorage` is untouched; subsequent
- * writes re-serialize on demand.
+ * `queryClient` to reclaim JS heap while backgrounded.
+ * Persisted data already written to IndexedDB / `localStorage` is untouched;
+ * subsequent writes re-serialize on demand.
  */
 export function releaseInMemorySerializedQueryCache(
   queryClient?: QueryClient,
@@ -203,11 +456,28 @@ export function releaseInMemorySerializedQueryCache(
   return released;
 }
 
+function safeWriteLocalStorage(key: string, value: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(key, value);
+  } catch {
+    // Quota errors and Safari private browsing policies are non-fatal.
+  }
+}
+
 function persistQueryCache(queryClient: QueryClient): void {
   if (pausedPersistenceClients.has(queryClient)) return;
   const scope = activeScope();
+  if (!scope) return;
+
+  const hasIdb = !idbDisabledForSession && getIndexedDbFactory() !== null;
   const storage = getStorage();
-  if (!scope || !storage) return;
+  if (!hasIdb && !storage) return;
+
+  const maxQueryChars = hasIdb ? IDB_MAX_QUERY_CHARS : FALLBACK_MAX_QUERY_CHARS;
+  const savedAt = Date.now();
+  const writeGeneration = clearGeneration;
 
   try {
     const dehydrated = dehydrate(queryClient, {
@@ -219,11 +489,22 @@ function persistQueryCache(queryClient: QueryClient): void {
     const previousSerialized = serializedQueriesByClient.get(queryClient);
     const nextSerialized = new Map<string, SerializedQueryCacheEntry>();
     const keptDataByHash = new Map<string, unknown>();
-    const keptJson: string[] = [];
 
-    const prefix = `{"version":${CACHE_VERSION},"savedAt":${Date.now()},"state":{"mutations":[],"queries":[`;
+    const prefix = `{"version":${CACHE_VERSION},"savedAt":${savedAt},"state":{"mutations":[],"queries":[`;
     const suffix = `]}}`;
-    let totalChars = prefix.length + suffix.length;
+    const envelopeOverhead = prefix.length + suffix.length;
+
+    const idbKeptJson: string[] = [];
+    let idbTotalChars = envelopeOverhead;
+
+    const localMaxTotalChars = hasIdb
+      ? SYNC_SHELL_MAX_CACHE_CHARS
+      : FALLBACK_MAX_CACHE_CHARS;
+    const localMaxQueryChars = hasIdb
+      ? SYNC_SHELL_MAX_QUERY_CHARS
+      : FALLBACK_MAX_QUERY_CHARS;
+    const localKeptJson: string[] = [];
+    let localTotalChars = envelopeOverhead;
 
     for (const query of queries) {
       const cached = previousSerialized?.get(query.queryHash);
@@ -239,7 +520,7 @@ function persistQueryCache(queryClient: QueryClient): void {
       } else {
         try {
           const encoded = JSON.stringify(query);
-          json = encoded.length <= MAX_QUERY_CHARS ? encoded : null;
+          json = encoded.length <= maxQueryChars ? encoded : null;
         } catch {
           json = null;
         }
@@ -252,17 +533,62 @@ function persistQueryCache(queryClient: QueryClient): void {
         json,
       });
       if (json === null) continue;
-      const addedChars = keptJson.length > 0 ? json.length + 1 : json.length;
-      if (totalChars + addedChars > MAX_CACHE_CHARS) continue;
-      keptJson.push(json);
-      keptDataByHash.set(query.queryHash, query.state.data);
-      totalChars += addedChars;
+
+      if (hasIdb) {
+        const addedIdb = idbKeptJson.length > 0 ? json.length + 1 : json.length;
+        if (idbTotalChars + addedIdb <= IDB_MAX_CACHE_CHARS) {
+          idbKeptJson.push(json);
+          keptDataByHash.set(query.queryHash, query.state.data);
+          idbTotalChars += addedIdb;
+        }
+      }
+
+      if (json.length <= localMaxQueryChars) {
+        const addedLocal =
+          localKeptJson.length > 0 ? json.length + 1 : json.length;
+        if (localTotalChars + addedLocal <= localMaxTotalChars) {
+          localKeptJson.push(json);
+          if (!hasIdb) {
+            keptDataByHash.set(query.queryHash, query.state.data);
+          }
+          localTotalChars += addedLocal;
+        }
+      }
     }
 
     serializedQueriesByClient.set(queryClient, nextSerialized);
-    const serialized = `${prefix}${keptJson.join(",")}${suffix}`;
-    if (serialized.length > MAX_CACHE_CHARS) return;
-    storage.setItem(storageKey(scope.storageScope), serialized);
+
+    const key = storageKey(scope.storageScope);
+    const localSerialized = `${prefix}${localKeptJson.join(",")}${suffix}`;
+    if (storage && localSerialized.length <= localMaxTotalChars) {
+      safeWriteLocalStorage(key, localSerialized);
+    }
+
+    if (hasIdb) {
+      const idbSerialized = `${prefix}${idbKeptJson.join(",")}${suffix}`;
+      if (idbSerialized.length <= IDB_MAX_CACHE_CHARS) {
+        const targetScope = scope.storageScope;
+        void enqueueIdbWork(async () => {
+          if (clearGeneration !== writeGeneration) return;
+          const ok = await writeIdbSnapshot(
+            targetScope,
+            idbSerialized,
+            savedAt,
+          );
+          // If IndexedDB failed (e.g. private mode quota / blocked), try
+          // storing as much as fits in the fallback localStorage ceiling.
+          if (!ok && clearGeneration === writeGeneration && storage) {
+            if (
+              idbSerialized.length <= FALLBACK_MAX_CACHE_CHARS &&
+              idbSerialized !== localSerialized
+            ) {
+              safeWriteLocalStorage(key, idbSerialized);
+            }
+          }
+        });
+      }
+    }
+
     persistedSnapshotsByClient.set(queryClient, {
       generation: clearGeneration,
       storageScope: scope.storageScope,
@@ -285,7 +611,10 @@ function readEnvelope(
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return null;
-    if (parsed.version !== CACHE_VERSION || typeof parsed.savedAt !== "number") {
+    if (
+      parsed.version !== CACHE_VERSION ||
+      typeof parsed.savedAt !== "number"
+    ) {
       return null;
     }
     if (Date.now() - parsed.savedAt > MAX_CACHE_AGE_MS) return null;
@@ -302,7 +631,12 @@ function readEnvelope(
           return false;
         }
         const namespace = query.queryKey[0];
-        if (query.queryKey[2] === "live-chat-messages" || query.queryKey[2] === "paper-search-ui") return false;
+        if (
+          query.queryKey[2] === "live-chat-messages" ||
+          query.queryKey[2] === "paper-search-ui"
+        ) {
+          return false;
+        }
         if (
           query.queryKey.some(
             (part) =>
@@ -331,53 +665,145 @@ function readEnvelope(
   }
 }
 
-/** Hydrate the active account/workspace cache before React starts rendering. */
-export function hydratePersistedQueryCache(queryClient: QueryClient): void {
-  const scope = activeScope();
-  const storage = getStorage();
-  if (!scope || !storage) return;
+function mergeHydratedQueries(
+  queryClient: QueryClient,
+  scope: CacheScope,
+  envelope: PersistedEnvelope,
+  onlyIfNewer: boolean,
+): number {
+  const cache = queryClient.getQueryCache();
+  const queriesToHydrate = onlyIfNewer
+    ? envelope.state.queries.filter((persistedQuery) => {
+        const existing = cache.get(persistedQuery.queryHash);
+        if (!existing || existing.state.status !== "success") return true;
+        return (
+          persistedQuery.state.dataUpdatedAt > existing.state.dataUpdatedAt
+        );
+      })
+    : envelope.state.queries;
 
-  const key = storageKey(scope.storageScope);
-  let raw: string | null = null;
-  try {
-    raw = storage.getItem(key);
-  } catch {
-    return;
+  if (queriesToHydrate.length === 0) return 0;
+
+  hydrate(queryClient, { mutations: [], queries: queriesToHydrate });
+
+  const existingTracker = getPersistedDataMap(queryClient, scope);
+  const hydratedDataByHash = new Map<string, unknown>(existingTracker ?? []);
+  for (const query of queriesToHydrate) {
+    const liveQuery = cache.get(query.queryHash);
+    if (liveQuery && liveQuery.state.status === "success") {
+      hydratedDataByHash.set(query.queryHash, liveQuery.state.data);
+    }
   }
-  if (!raw) return;
+  persistedSnapshotsByClient.set(queryClient, {
+    generation: clearGeneration,
+    storageScope: scope.storageScope,
+    dataByHash: hydratedDataByHash,
+  });
+  return queriesToHydrate.length;
+}
+
+async function hydrateFromIndexedDb(
+  queryClient: QueryClient,
+  scope: CacheScope,
+  hydrateGeneration: number,
+): Promise<number> {
+  if (idbDisabledForSession || !getIndexedDbFactory()) return 0;
+
+  const raw = await enqueueIdbWork(() => readIdbSnapshot(scope.storageScope));
+  if (!raw) return 0;
+
+  // Abort if cache was cleared or user switched workspaces while reading IDB.
+  if (clearGeneration !== hydrateGeneration) return 0;
+  const current = activeScope();
+  if (!current || current.storageScope !== scope.storageScope) return 0;
 
   const envelope = readEnvelope(raw, scope);
   if (!envelope) {
-    try {
-      storage.removeItem(key);
-    } catch {
-      // Ignore unavailable storage.
-    }
-    return;
+    void enqueueIdbWork(() =>
+      deleteIdbSnapshots({ scope: scope.storageScope }),
+    );
+    return 0;
   }
+
   try {
-    hydrate(queryClient, envelope.state);
-    const hydratedDataByHash = new Map<string, unknown>();
-    const cache = queryClient.getQueryCache();
-    for (const query of envelope.state.queries) {
-      const liveQuery = cache.get(query.queryHash);
-      if (liveQuery && liveQuery.state.status === "success") {
-        hydratedDataByHash.set(query.queryHash, liveQuery.state.data);
+    return mergeHydratedQueries(queryClient, scope, envelope, true);
+  } catch {
+    void enqueueIdbWork(() =>
+      deleteIdbSnapshots({ scope: scope.storageScope }),
+    );
+    return 0;
+  }
+}
+
+/**
+ * Hydrate the active account/workspace cache before React starts rendering:
+ * - Synchronously restores the compact fast-boot shell from `localStorage`.
+ * - Asynchronously hydrates full large conversations & graph outlines from
+ *   IndexedDB without overwriting newer live network responses.
+ */
+export function hydratePersistedQueryCache(queryClient: QueryClient): void {
+  const scope = activeScope();
+  if (!scope) return;
+
+  const hydrateGeneration = clearGeneration;
+  const storage = getStorage();
+  if (storage) {
+    const key = storageKey(scope.storageScope);
+    let raw: string | null = null;
+    try {
+      raw = storage.getItem(key);
+    } catch {
+      raw = null;
+    }
+    if (raw) {
+      const envelope = readEnvelope(raw, scope);
+      if (!envelope) {
+        try {
+          storage.removeItem(key);
+        } catch {
+          // Ignore unavailable storage.
+        }
+      } else {
+        try {
+          mergeHydratedQueries(queryClient, scope, envelope, false);
+        } catch {
+          try {
+            storage.removeItem(key);
+          } catch {
+            // Ignore unavailable storage.
+          }
+        }
       }
     }
-    persistedSnapshotsByClient.set(queryClient, {
-      generation: clearGeneration,
-      storageScope: scope.storageScope,
-      dataByHash: hydratedDataByHash,
-    });
-  } catch {
-    // A stale schema or malformed cached value should fall back to the API.
-    try {
-      storage.removeItem(key);
-    } catch {
-      // Ignore unavailable storage.
-    }
   }
+
+  if (!idbDisabledForSession && getIndexedDbFactory()) {
+    const idbHydration = hydrateFromIndexedDb(
+      queryClient,
+      scope,
+      hydrateGeneration,
+    );
+    hydrationPromisesByClient.set(queryClient, idbHydration);
+  }
+}
+
+/**
+ * Awaits the asynchronous IndexedDB hydration started by
+ * `hydratePersistedQueryCache` (returns 0 immediately when IndexedDB is not
+ * active or no hydration was started).
+ */
+export function waitForPersistedQueryCacheHydration(
+  queryClient: QueryClient,
+): Promise<number> {
+  return hydrationPromisesByClient.get(queryClient) ?? Promise.resolve(0);
+}
+
+/**
+ * Awaits all pending asynchronous IndexedDB reads/writes/deletes.
+ * Primarily useful in tests and lifecycle diagnostics.
+ */
+export function waitForPersistedQueryCacheIdle(): Promise<void> {
+  return idbOpQueue;
 }
 
 const activeFlushers = new WeakMap<QueryClient, () => void>();
@@ -531,32 +957,51 @@ export function clearPersistedQueryCache(options?: {
   all?: boolean;
 }): void {
   clearGeneration += 1;
+  const scope = activeScope();
   const storage = getStorage();
-  if (!storage) return;
 
-  try {
-    if (options?.all) {
-      for (let index = storage.length - 1; index >= 0; index -= 1) {
-        const key = storage.key(index);
-        if (key?.startsWith(STORAGE_PREFIX)) storage.removeItem(key);
-      }
-      return;
-    }
-
-    if (options?.workspaceId) {
-      const suffix = `:${encodeScopePart(options.workspaceId)}`;
-      for (let index = storage.length - 1; index >= 0; index -= 1) {
-        const key = storage.key(index);
-        if (key?.startsWith(STORAGE_PREFIX) && key.endsWith(suffix)) {
-          storage.removeItem(key);
+  if (storage) {
+    try {
+      if (options?.all) {
+        for (let index = storage.length - 1; index >= 0; index -= 1) {
+          const key = storage.key(index);
+          if (key?.startsWith(STORAGE_PREFIX)) storage.removeItem(key);
         }
+      } else if (options?.workspaceId) {
+        const suffix = `:${encodeScopePart(options.workspaceId)}`;
+        for (let index = storage.length - 1; index >= 0; index -= 1) {
+          const key = storage.key(index);
+          if (key?.startsWith(STORAGE_PREFIX) && key.endsWith(suffix)) {
+            storage.removeItem(key);
+          }
+        }
+      } else if (scope) {
+        storage.removeItem(storageKey(scope.storageScope));
       }
-      return;
+    } catch {
+      // Storage is an optimization; cleanup failures are non-fatal.
     }
-
-    const scope = activeScope();
-    if (scope) storage.removeItem(storageKey(scope.storageScope));
-  } catch {
-    // Storage is an optimization; cleanup failures are non-fatal.
   }
+
+  if (!idbDisabledForSession && getIndexedDbFactory()) {
+    if (options?.all) {
+      void enqueueIdbWork(() => deleteIdbSnapshots({ all: true }));
+    } else if (options?.workspaceId) {
+      const suffix = `:${encodeScopePart(options.workspaceId)}`;
+      void enqueueIdbWork(() =>
+        deleteIdbSnapshots({ workspaceSuffix: suffix }),
+      );
+    } else if (scope) {
+      void enqueueIdbWork(() =>
+        deleteIdbSnapshots({ scope: scope.storageScope }),
+      );
+    }
+  }
+}
+
+/** Reset internal IndexedDB connection state (for unit tests only). */
+export function __resetQueryPersistenceIdbForTests(): void {
+  resetIdbConnection();
+  idbDisabledForSession = false;
+  idbOpQueue = Promise.resolve();
 }

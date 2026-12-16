@@ -294,7 +294,7 @@ def run(
         os.environ.update(new_env)
 
         stage("imports")
-        from app.acp import close_acp_runtime
+        from app.acp import close_acp_runtime, notify_acp_graceful_shutdown
         from app.main import app
 
         preview_app = None
@@ -313,7 +313,7 @@ def run(
                 proxy_headers=True,
                 forwarded_allow_ips="127.0.0.1",
                 ws="auto",
-                timeout_graceful_shutdown=10,
+                timeout_graceful_shutdown=25,
             )
             main_server = uvicorn.Server(main_config)
             main_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
@@ -381,6 +381,10 @@ def run(
 
                 await _wait_for_server_exit_or_stop(tasks, stop_event)
             finally:
+                try:
+                    notify_acp_graceful_shutdown(app, reason="server_shutdown")
+                except Exception:
+                    pass
                 main_server.should_exit = True
                 if preview_server is not None:
                     preview_server.should_exit = True

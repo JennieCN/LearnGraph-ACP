@@ -991,7 +991,24 @@ function collectSourceItems(data: PartData, workspaceId: string): SourceItem[] {
           : "";
     const locator = typeof record.locator === "string" ? record.locator : "";
     const chunkId = typeof record.chunk_id === "string" ? record.chunk_id : "";
-    const quote = typeof record.quote === "string" ? record.quote : "";
+    const quote =
+      typeof record.quote === "string" && record.quote.trim()
+        ? record.quote
+        : typeof record.snippet === "string" && record.snippet.trim()
+          ? record.snippet
+          : "";
+    const documentPath = fileId
+      ? documentHref(workspaceId, fileId, {
+          chunkId: chunkId || undefined,
+          locator: locator || undefined,
+        })
+      : "";
+    const rawExternalUrl = record.url ?? record.href ?? record.link;
+    const href =
+      documentPath ||
+      citationHttpUrl(
+        typeof rawExternalUrl === "string" ? rawExternalUrl.trim() : undefined,
+      );
     const title =
       typeof record.title === "string" && record.title.trim()
         ? record.title
@@ -999,16 +1016,9 @@ function collectSourceItems(data: PartData, workspaceId: string): SourceItem[] {
           ? `${filename}${locator ? ` · ${locator}` : ""}`
           : fileId
             ? `文档 ${fileId.slice(0, 8)}`
-            : "";
-    const documentPath = fileId
-      ? documentHref(workspaceId, fileId, {
-          chunkId: chunkId || undefined,
-          locator: locator || undefined,
-        })
-      : "";
-    const href = documentPath || citationHttpUrl(
-      typeof (record.url ?? record.href) === "string" ? String(record.url ?? record.href) : undefined,
-    );
+            : href
+              ? decodeUrlForDisplay(href)
+              : "";
     if (!title || !href) return [];
     const index =
       typeof record.index === "number" && Number.isFinite(record.index)
@@ -1077,17 +1087,17 @@ function SourceListPart({ data }: { data: PartData }) {
       <SourcesTrigger count={items.length}>
         <span>{translateUi("参考了", "Referenced ")} {items.length} {translateUi("个来源", " sources")}</span>
       </SourcesTrigger>
-      <SourcesContent>
+      <SourcesContent className="w-full max-w-full">
         {items.map((item) =>
           item.isDocument ? (
             <button
-              className="message-source-item"
+              className="message-source-item min-w-0 max-w-full"
               key={`${item.href}-${item.locator}`}
               onClick={() => navigate(item.href)}
               type="button"
             >
               <FileText className="size-3.5 flex-none" />
-              <span className="min-w-0">
+              <span className="min-w-0 flex-1">
                 <strong className="block truncate font-medium">{item.filename}</strong>
                 {item.locator ? (
                   <small className="block truncate text-[10px] text-muted-foreground">
@@ -1104,10 +1114,10 @@ function SourceListPart({ data }: { data: PartData }) {
             </button>
           ) : item.imageUrl ? (
             <a
-              className="message-source-item"
+              className="message-source-item min-w-0 max-w-full"
               href={item.href}
               key={`${item.title}-${item.href}`}
-              rel="noreferrer"
+              rel="noopener noreferrer"
               target="_blank"
             >
               <img
@@ -1118,7 +1128,7 @@ function SourceListPart({ data }: { data: PartData }) {
                 referrerPolicy="no-referrer"
                 src={item.imageUrl}
               />
-              <span className="min-w-0">
+              <span className="min-w-0 flex-1">
                 <strong className="block truncate font-medium">{item.title}</strong>
                 <small className="block truncate font-mono text-[10px] text-muted-foreground">
                   {decodeUrlForDisplay(item.href)}
@@ -1128,10 +1138,27 @@ function SourceListPart({ data }: { data: PartData }) {
             </a>
           ) : (
             <Source
+              className="message-source-item min-w-0 max-w-full"
               href={item.href}
               key={`${item.title}-${item.href}`}
+              rel="noopener noreferrer"
               title={item.title}
-            />
+            >
+              <span className="min-w-0 flex-1">
+                <strong className="block truncate font-medium">{item.title}</strong>
+                <small className="block truncate font-mono text-[10px] text-muted-foreground">
+                  {item.siteName
+                    ? `${item.siteName} · ${decodeUrlForDisplay(item.href)}`
+                    : decodeUrlForDisplay(item.href)}
+                </small>
+                {item.quote ? (
+                  <small className="mt-0.5 line-clamp-2 block text-[11px] leading-4 text-muted-foreground">
+                    {item.quote}
+                  </small>
+                ) : null}
+              </span>
+              <ExternalLink className="ml-auto size-3.5 flex-none opacity-60" />
+            </Source>
           ),
         )}
       </SourcesContent>
@@ -1820,13 +1847,241 @@ function AgentStepPart({
   );
 }
 
+const WEB_TOOL_NAMES = new Set([
+  "search_web",
+  "read_url_content",
+  "web_search",
+  "web_fetch",
+  "lg_web_search",
+  "lg_web_fetch",
+  "fetch_web_page",
+  "browser_read_page",
+  "lg_browser_read",
+]);
+
+const WEB_FETCH_TOOL_NAMES = new Set([
+  "read_url_content",
+  "web_fetch",
+  "lg_web_fetch",
+  "fetch_web_page",
+  "browser_read_page",
+  "lg_browser_read",
+]);
+
+type WebToolLinkItem = {
+  url: string;
+  title: string;
+  hostname: string;
+  snippet?: string;
+};
+
+function safeWebHttpUrl(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const validated = citationHttpUrl(trimmed);
+  if (!validated) return "";
+  try {
+    const parsed = new URL(validated);
+    return parsed.hostname ? parsed.toString() : "";
+  } catch {
+    return "";
+  }
+}
+
+function compactWebUrlSummary(rawUrl: unknown): string {
+  const safe = safeWebHttpUrl(rawUrl);
+  if (!safe) return "";
+  try {
+    const parsed = new URL(safe);
+    const decodedPath = decodeUrlForDisplay(parsed.pathname + parsed.search).replace(/\/+$/, "");
+    const combined =
+      decodedPath && decodedPath !== "/"
+        ? `${parsed.hostname}${decodedPath}`
+        : parsed.hostname;
+    return combined.length > 48 ? `${combined.slice(0, 47)}…` : combined;
+  } catch {
+    return "";
+  }
+}
+
+function extractWebToolLinks(
+  toolName: string | undefined,
+  data: PartData,
+  content: string,
+): WebToolLinkItem[] {
+  const normalizedName = toolName?.trim().toLowerCase() ?? "";
+  if (!WEB_TOOL_NAMES.has(normalizedName)) return [];
+
+  const links = new Map<string, WebToolLinkItem>();
+  const MAX_LINKS = 50;
+
+  const addLink = (rawUrl: unknown, rawTitle?: unknown, rawSnippet?: unknown) => {
+    if (links.size >= MAX_LINKS) return;
+    const safeUrl = safeWebHttpUrl(rawUrl);
+    if (!safeUrl) return;
+    let hostname = "";
+    try {
+      hostname = new URL(safeUrl).hostname;
+    } catch {
+      return;
+    }
+    const displayUrl = decodeUrlForDisplay(safeUrl);
+    const candidateTitle =
+      typeof rawTitle === "string" && rawTitle.trim() && rawTitle.trim() !== toolName
+        ? rawTitle.trim().slice(0, 200)
+        : "";
+    const candidateSnippet =
+      typeof rawSnippet === "string" && rawSnippet.trim()
+        ? rawSnippet.trim().slice(0, 240)
+        : undefined;
+
+    const existing = links.get(safeUrl);
+    if (existing) {
+      if (candidateTitle && (existing.title === displayUrl || existing.title === existing.hostname)) {
+        existing.title = candidateTitle;
+      }
+      if (candidateSnippet && !existing.snippet) {
+        existing.snippet = candidateSnippet;
+      }
+      return;
+    }
+
+    links.set(safeUrl, {
+      url: safeUrl,
+      title: candidateTitle || displayUrl || hostname,
+      hostname,
+      ...(candidateSnippet ? { snippet: candidateSnippet } : {}),
+    });
+  };
+
+  const trimTrailingUrlPunctuation = (raw: string): string => {
+    let cleaned = raw.replace(/[.,;:!?，。；：！？]+$/g, "");
+    while (cleaned.endsWith(")") && (cleaned.match(/\(/g)?.length ?? 0) < (cleaned.match(/\)/g)?.length ?? 0)) {
+      cleaned = cleaned.slice(0, -1);
+    }
+    while (cleaned.endsWith("]") && (cleaned.match(/\[/g)?.length ?? 0) < (cleaned.match(/\]/g)?.length ?? 0)) {
+      cleaned = cleaned.slice(0, -1);
+    }
+    while (cleaned.endsWith("}") && (cleaned.match(/\{/g)?.length ?? 0) < (cleaned.match(/\}/g)?.length ?? 0)) {
+      cleaned = cleaned.slice(0, -1);
+    }
+    return cleaned;
+  };
+
+  const extractFromText = (text: string) => {
+    if (!text || links.size >= MAX_LINKS) return;
+    const mdLinkPattern = /\[([^\]\r\n]{1,240})\]\(([^)\s]+)\)/g;
+    for (const match of text.matchAll(mdLinkPattern)) {
+      addLink(match[2], match[1]);
+      if (links.size >= MAX_LINKS) return;
+    }
+    const bareUrlPattern = /https?:\/\/[^\s<>"'`)\]}]+/gi;
+    for (const match of text.matchAll(bareUrlPattern)) {
+      addLink(trimTrailingUrlPunctuation(match[0]));
+      if (links.size >= MAX_LINKS) return;
+    }
+  };
+
+  const extractFromValue = (value: unknown, depth = 0) => {
+    if (value == null || depth > 5 || links.size >= MAX_LINKS) return;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return;
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        try {
+          extractFromValue(JSON.parse(trimmed), depth + 1);
+          return;
+        } catch {
+          // Not valid JSON; fall back to text URL extraction.
+        }
+      }
+      extractFromText(trimmed);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value.slice(0, 100)) {
+        extractFromValue(item, depth + 1);
+        if (links.size >= MAX_LINKS) return;
+      }
+      return;
+    }
+    if (typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      const directUrl =
+        record.url ??
+        record.Url ??
+        record.href ??
+        record.link ??
+        record.uri ??
+        record.source_url ??
+        record.final_url ??
+        record.canonical_url;
+      if (typeof directUrl === "string") {
+        addLink(
+          directUrl,
+          record.title ?? record.name ?? record.site_name ?? record.source_name,
+          record.snippet ?? record.description ?? record.summary ?? record.quote,
+        );
+      }
+      const nestedKeys = [
+        "results",
+        "sources",
+        "citation_sources",
+        "items",
+        "links",
+        "urls",
+        "pages",
+        "citations",
+        "data",
+        "output",
+        "content",
+        "text",
+        "body",
+        "markdown",
+        "summary",
+        "message",
+      ];
+      for (const key of nestedKeys) {
+        if (key in record) {
+          extractFromValue(record[key], depth + 1);
+          if (links.size >= MAX_LINKS) return;
+        }
+      }
+    }
+  };
+
+  extractFromValue(data?.output);
+  extractFromValue(data?.results);
+  extractFromValue(data?.sources);
+  extractFromText(content);
+
+  const inputObj =
+    data?.input && typeof data.input === "object" && !Array.isArray(data.input)
+      ? (data.input as Record<string, unknown>)
+      : null;
+  if (inputObj) {
+    const inputUrl = inputObj.url ?? inputObj.Url ?? inputObj.uri;
+    if (typeof inputUrl === "string") {
+      addLink(inputUrl, stringField(data, "title"));
+    }
+    if (Array.isArray(inputObj.urls)) {
+      for (const item of inputObj.urls) {
+        addLink(item);
+      }
+    }
+  }
+
+  return Array.from(links.values());
+}
+
 function toolDisplayTitle(
   toolName: string | undefined,
   data: PartData,
   selectedNodeLabels: string[],
 ) {
   const explicit = stringField(data, "title");
-  if (explicit) return explicit;
+  if (explicit && explicit !== toolName) return explicit;
   const documentToolTitles: Record<string, string> = {
     file_inspect: translateUi("查看文档元数据", "View document metadata"),
     file_outline: translateUi("读取文档目录", "Read document contents"),
@@ -1844,12 +2099,32 @@ function toolDisplayTitle(
   if (toolName === "resolve_learning_context" && selectedNodeLabels.length) {
     return `已读取学习节点 · ${selectedNodeLabels.join("、")}`;
   }
+  const normalizedName = toolName?.trim().toLowerCase() ?? "";
+  if (WEB_FETCH_TOOL_NAMES.has(normalizedName)) {
+    const input =
+      data?.input && typeof data.input === "object" && !Array.isArray(data.input)
+        ? (data.input as Record<string, unknown>)
+        : null;
+    const output =
+      data?.output && typeof data.output === "object" && !Array.isArray(data.output)
+        ? (data.output as Record<string, unknown>)
+        : null;
+    const rawUrl = input?.url ?? input?.Url ?? input?.uri ?? data?.url ?? output?.url;
+    const summary = compactWebUrlSummary(rawUrl);
+    const label = translateUi("读取网页", "Read web page");
+    return summary ? `${label} · ${summary}` : label;
+  }
   if (toolName === "search_web" || (toolName && /search|检索|搜索/i.test(toolName))) {
     const input =
       data?.input && typeof data.input === "object" && !Array.isArray(data.input)
         ? (data.input as Record<string, unknown>)
         : null;
-    const query = typeof input?.query === "string" ? input.query.trim() : "";
+    const query =
+      typeof input?.query === "string"
+        ? input.query.trim()
+        : typeof input?.q === "string"
+          ? input.q.trim()
+          : "";
     return query ? `搜索 ${query}` : translateUi("联网搜索", "Web search");
   }
   if (toolName === "sandbox_bash" || toolName === "sandbox_exec" || toolName === "sandbox_run") {
@@ -1874,8 +2149,9 @@ function toolDisplayTitle(
 
 function isSearchLikeTool(toolName: string | undefined) {
   if (!toolName) return false;
+  const normalizedName = toolName.trim().toLowerCase();
   return (
-    toolName === "search_web" ||
+    WEB_TOOL_NAMES.has(normalizedName) ||
     /search|检索|搜索|web_search/i.test(toolName)
   );
 }
@@ -1927,6 +2203,10 @@ function ToolCallPart({
     .filter(Boolean);
   const title = webActivityLabel(part) ?? toolDisplayTitle(toolName, part.data, selectedNodeLabels);
   const searchLike = isSearchLikeTool(toolName);
+  const webLinks = useMemo(
+    () => (open ? extractWebToolLinks(toolName, part.data, content) : []),
+    [content, open, part.data, toolName],
+  );
   const toolInput =
     part.data?.input &&
     typeof part.data.input === "object" &&
@@ -2045,19 +2325,58 @@ function ToolCallPart({
                 {translateUi("正在等待工具结果…", "Waiting for tool result…")}
               </p>
             ) : (
-              <ToolOutput
-                errorText={
-                  part.status === "failed"
-                    ? content || translateUi("工具调用失败", "Tool call failed")
-                    : undefined
-                }
-                output={
-                  part.status === "failed"
-                    ? part.data?.output
-                    : (part.data?.output ??
-                      (content || translateUi("未返回可展示的工具输出", "No displayable tool output returned")))
-                }
-              />
+              <>
+                {webLinks.length > 0 ? (
+                  <div className="space-y-1.5" data-web-tool-links="true">
+                    <h4 className="font-medium text-muted-foreground text-xs uppercase tracking-wide">
+                      {translateUi("来源链接", "Source links")} ({webLinks.length})
+                    </h4>
+                    <ul className="space-y-1">
+                      {webLinks.map((item) => (
+                        <li className="min-w-0" key={item.url}>
+                          <a
+                            className="flex min-w-0 items-start gap-2 rounded-md border border-border/60 bg-background/70 px-2.5 py-2 text-xs text-foreground transition-colors hover:border-border hover:bg-muted/60"
+                            href={item.url}
+                            rel="noopener noreferrer"
+                            target="_blank"
+                          >
+                            <span className="min-w-0 flex-1">
+                              <strong className="block truncate font-medium">
+                                {item.title}
+                              </strong>
+                              <span className="block truncate font-mono text-[10px] text-muted-foreground">
+                                {decodeUrlForDisplay(item.url)}
+                              </span>
+                              {item.snippet ? (
+                                <span className="mt-0.5 line-clamp-2 block text-[11px] leading-4 text-muted-foreground">
+                                  {item.snippet}
+                                </span>
+                              ) : null}
+                            </span>
+                            <ExternalLink
+                              aria-hidden="true"
+                              className="mt-0.5 size-3.5 shrink-0 opacity-60"
+                            />
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                <ToolOutput
+                  errorText={
+                    part.status === "failed"
+                      ? content || translateUi("工具调用失败", "Tool call failed")
+                      : undefined
+                  }
+                  output={
+                    part.status === "failed"
+                      ? part.data?.output
+                      : (part.data?.output ??
+                        (content || translateUi("未返回可展示的工具输出", "No displayable tool output returned")))
+                  }
+                />
+              </>
             )}
           </>
         ) : null}

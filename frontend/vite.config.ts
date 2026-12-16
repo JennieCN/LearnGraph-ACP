@@ -102,6 +102,56 @@ export default defineConfig(({ mode }) => {
                 maxSize: Number.POSITIVE_INFINITY,
               },
               {
+                // Coalesce lucide-react icons into a single cacheable chunk
+                // (~20 kB gzip) instead of emitting ~30 tiny 100-500 B per-icon
+                // modulepreload requests on first paint.
+                name: 'icons',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+                priority: 52,
+                entriesAware: false,
+                minSize: 0,
+                maxSize: Number.POSITIVE_INFINITY,
+              },
+              {
+                // Keep React Query core + hooks together so entry does not
+                // preload 5 separate micro-chunks (useQuery/useMutation/...).
+                name: 'react-query',
+                test: /node_modules[\\/]@tanstack[\\/](react-query|query-core)[\\/]/,
+                priority: 51,
+                entriesAware: false,
+                minSize: 0,
+                maxSize: Number.POSITIVE_INFINITY,
+              },
+              {
+                // Coalesce shell-critical Radix UI, Floating UI, scroll-lock
+                // and toast primitives into one chunk while leaving lazy-only
+                // widgets (cmdk, select, slider, tabs, scroll-area, hover-card)
+                // in their lazy route chunks so first-paint JS stays lean.
+                name: 'ui-primitives',
+                test: (id) =>
+                  !/\.css(?:$|\?)/.test(id) &&
+                  !/node_modules[\\/](?:cmdk|@radix-ui[\\/]react-(?:select|slider|scroll-area|tabs|radio-group|hover-card|collapsible|progress|switch|avatar))[\\/]/.test(id) &&
+                  /node_modules[\\/](radix-ui|@radix-ui|@floating-ui|react-remove-scroll|react-remove-scroll-bar|react-style-singleton|use-callback-ref|use-sidecar|aria-hidden|sonner|get-nonce|detect-node-es)[\\/]/.test(id),
+                priority: 50,
+                entriesAware: false,
+                minSize: 0,
+                maxSize: Number.POSITIVE_INFINITY,
+              },
+              {
+                // Group tiny shared internal API client modules and shell UI
+                // wrappers so Rolldown does not emit dozens of 100 B-10 KB
+                // modulepreload fragments. Lazy-only UI widgets stay out.
+                name: 'app-shell-shared',
+                test: (id) =>
+                  !/\.css(?:$|\?)/.test(id) &&
+                  !/[\\/]src[\\/]components[\\/]ui[\\/](?:command|select|slider|scroll-area|tabs|radio-group|hover-card|collapsible|progress|switch|avatar)\.tsx?$/.test(id) &&
+                  /[\\/]src[\\/](?:api[\\/]|components[\\/]ui[\\/]|lib[\\/](?:i18n|notifications|native-bridge|scroll-lock|mobile-shell|browser-download|native-download|utils|query-keys|appearance)\.tsx?$)/.test(id),
+                priority: 45,
+                entriesAware: false,
+                minSize: 0,
+                maxSize: Number.POSITIVE_INFINITY,
+              },
+              {
                 name: 'monaco',
                 test: /node_modules[\\/]monaco-editor[\\/]/,
                 priority: 40,

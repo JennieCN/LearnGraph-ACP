@@ -39,6 +39,9 @@ vi.mock("@/api/session-browser", async (importOriginal) => ({
 vi.mock("@/components/resources/file-preview-content", () => ({
   FilePreviewContent: ({ filename }: { filename: string }) => <div>内容：{filename}</div>,
 }));
+vi.mock("@/features/chat/session-file-preview", () => ({
+  ArchivePreview: ({ file }: { file: { filename: string } }) => <div>压缩包目录：{file.filename}</div>,
+}));
 vi.mock("@/hooks/use-file-stream-url", () => ({
   useFileStreamUrl: (fileId?: string) => ({ source: fileId ? `/preview/${fileId}` : "", failed: false }),
 }));
@@ -286,7 +289,7 @@ describe("file library", () => {
     const trigger = await screen.findByRole("button", { name: "查看 archive.zip" });
     await user.click(trigger);
     const preview = await screen.findByRole("complementary", { name: "快速预览" });
-    expect(within(preview).getByText("内容：archive.zip")).toBeInTheDocument();
+    expect(within(preview).getByText("压缩包目录：archive.zip")).toBeInTheDocument();
     expect(screen.queryByText("仅附件")).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await user.click(within(preview).getByRole("button", { name: "文件信息" }));

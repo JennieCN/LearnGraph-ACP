@@ -268,6 +268,7 @@ _SEARCH_QUERY_LEAD_PREFIXES = (
 # copy persisted in/replayed through the SSE event log.
 AGENT_EVENT_STRING_PREVIEW_BYTES = 2 * 1024
 AGENT_EVENT_DATA_MAX_BYTES = 12 * 1024
+COMPACT_TOOL_PART_DATA_MAX_BYTES = 8 * 1024
 MULTIMODAL_IMAGE_MIME_TYPES = {
     "image/png",
     "image/jpeg",
@@ -858,6 +859,58 @@ def _terminalize_orphaned_message(db, message, recovery: InterruptedStreamRecove
     recovery.recovered += 1
     if resumable:
         recovery.resumable.append((message.id, version.id))
+
+
+def prune_expired_stream_events(
+    db: Session,
+    retention_days: int = 7,
+    *,
+    now: datetime | None = None,
+    batch_size: int = 2_000,
+) -> int:
+    """Prune expired transient ``part.delta`` / ``part.replaced`` stream events of terminal messages.
+
+    Leaves message bodies, recent records (< ``retention_days``), non-terminal messages
+    (``pending``/``streaming``), and milestone/terminal stream events untouched.
+    """
+    if retention_days <= 0:
+        return 0
+    from datetime import timedelta as _timedelta
+    from sqlalchemy import delete as _sa_delete
+    from app.core.database import commit_with_locked_retry
+
+    cutoff = (now or utc_now()) - _timedelta(days=int(retention_days))
+    terminal_message_ids = select(Message.id).where(
+        Message.status.in_(("completed", "failed", "interrupted", "cancelled")),
+    )
+    pruned = 0
+    step = max(1, int(batch_size))
+    while True:
+        batch_ids = list(
+            db.scalars(
+                select(MessageStreamEvent.id)
+                .where(
+                    MessageStreamEvent.message_id.in_(terminal_message_ids),
+                    MessageStreamEvent.event_type.in_(("part.delta", "part.replaced")),
+                    MessageStreamEvent.created_at < cutoff,
+                )
+                .order_by(MessageStreamEvent.id)
+                .limit(step)
+            ).all()
+        )
+        if not batch_ids:
+            break
+        result = db.execute(
+            _sa_delete(MessageStreamEvent).where(
+                MessageStreamEvent.id.in_(batch_ids)
+            )
+        )
+        batch_deleted = int(result.rowcount or 0)
+        commit_with_locked_retry(db)
+        pruned += batch_deleted
+        if len(batch_ids) < step:
+            break
+    return pruned
 
 
 def mark_interrupted_message_streams() -> InterruptedStreamRecovery:
@@ -11869,6 +11922,7 @@ class ChatService:
         "generation_started_at",
         "generation_completed_at",
         "generation_duration_ms",
+        "first_token_ms",
         "final_answer_started_at",
         "thinking_duration_ms",
         "image_input",
@@ -11993,7 +12047,11 @@ class ChatService:
         # the message-detail endpoint.
         data = part.get("data") if isinstance(part.get("data"), dict) else {}
         if part_type in {"tool_call", "agent_step", "sandbox", "sandbox_artifact"}:
-            data = self._stream_safe_part_data(part_type, data)
+            data = self._stream_safe_part_data(
+                part_type,
+                data,
+                max_bytes=COMPACT_TOOL_PART_DATA_MAX_BYTES,
+            )
         elif part_type == "source_list" and isinstance(data, dict):
             # Keep citation metadata, drop long quotes that bloat list payloads.
             results = data.get("results") or data.get("sources")
@@ -16440,9 +16498,14 @@ class ChatService:
         return value
 
     @staticmethod
-    def _stream_safe_part_data(part_type: object, data: object) -> object:
+    def _stream_safe_part_data(
+        part_type: object,
+        data: object,
+        *,
+        max_bytes: int = AGENT_EVENT_DATA_MAX_BYTES,
+    ) -> object:
         """Create a bounded wire view without changing durable tool records."""
-        if part_type not in {"agent_step", "tool_call"} or not isinstance(data, dict):
+        if part_type not in {"agent_step", "tool_call", "sandbox", "sandbox_artifact"} or not isinstance(data, dict):
             return data
 
         safe = ChatService._stream_safe_value(data)
@@ -16451,7 +16514,7 @@ class ChatService:
         except (TypeError, ValueError):
             return {"truncated": True, "reason": "non_serializable_tool_data"}
         encoded_bytes = len(encoded.encode("utf-8"))
-        if encoded_bytes <= AGENT_EVENT_DATA_MAX_BYTES:
+        if encoded_bytes <= max_bytes:
             return safe
 
         # Preserve the small metadata needed by the activity row while making
@@ -16459,15 +16522,29 @@ class ChatService:
         compact: dict[str, object] = {
             "truncated": True,
             "original_bytes": encoded_bytes,
-            "preview": encoded[:AGENT_EVENT_STRING_PREVIEW_BYTES],
+            "preview": encoded[: min(AGENT_EVENT_STRING_PREVIEW_BYTES, max(256, max_bytes // 4))],
         }
-        for key in ("tool_name", "title", "status", "web_activity"):
+        for key in ("tool_call_id", "tool_name", "title", "status", "native", "web_activity"):
             if key in data:
                 compact[key] = data[key]
         if isinstance(data.get("output"), dict) and isinstance(data.get("web_activity"), dict):
-            compact["output"] = {key: data["output"][key]
-                for key in ("status", "reason", "provider_id", "provider_label", "evidence_kind", "page_read")
-                if key in data["output"]}
+            compact["output"] = {
+                key: data["output"][key]
+                for key in (
+                    "tool",
+                    "url",
+                    "query",
+                    "title",
+                    "status",
+                    "summary",
+                    "reason",
+                    "provider_id",
+                    "provider_label",
+                    "evidence_kind",
+                    "page_read",
+                )
+                if key in data["output"]
+            }
         return compact
 
     @staticmethod

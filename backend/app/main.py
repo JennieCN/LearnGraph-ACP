@@ -18,6 +18,7 @@ from app.core.errors import install_error_handlers
 from app.frontend_static import install_frontend_static
 from app.core.seed import ensure_demo_data
 from app.core.scheduler import (
+    expired_stream_events_prune_scheduler,
     hot_table_archive_scheduler,
     living_agent_heartbeat_scheduler,
     mastery_scheduler,
@@ -127,6 +128,8 @@ async def lifespan(app: FastAPI):
     sandbox_exec_task: asyncio.Task[None] | None = None
     stream_events_retention_stop: asyncio.Event | None = None
     stream_events_retention_task: asyncio.Task[None] | None = None
+    expired_stream_prune_stop: asyncio.Event | None = None
+    expired_stream_prune_task: asyncio.Task[None] | None = None
     hot_archive_stop: asyncio.Event | None = None
     hot_archive_task: asyncio.Task[None] | None = None
     voice_turn_sweep_stop: asyncio.Event | None = None
@@ -161,6 +164,10 @@ async def lifespan(app: FastAPI):
         stream_events_retention_stop = asyncio.Event()
         stream_events_retention_task = asyncio.create_task(
             stream_events_retention_scheduler(stream_events_retention_stop)
+        )
+        expired_stream_prune_stop = asyncio.Event()
+        expired_stream_prune_task = asyncio.create_task(
+            expired_stream_events_prune_scheduler(expired_stream_prune_stop)
         )
     if settings.hot_table_archive_interval_seconds > 0:
         hot_archive_stop = asyncio.Event()
@@ -274,6 +281,12 @@ async def lifespan(app: FastAPI):
         ):
             stream_events_retention_stop.set()
             await stream_events_retention_task
+        if (
+            expired_stream_prune_stop is not None
+            and expired_stream_prune_task is not None
+        ):
+            expired_stream_prune_stop.set()
+            await expired_stream_prune_task
         if hot_archive_stop is not None and hot_archive_task is not None:
             hot_archive_stop.set()
             await hot_archive_task

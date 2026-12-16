@@ -524,11 +524,13 @@ class IncrementalRenderer {
     // Leaf block: render its source slice through the exact streamdown
     // pipeline settled messages use, keyed by the absolute start offset so
     // React reconciles (never remounts) when a block crosses a freeze edge.
+    // Keep Streamdown in its default "streaming" tree shape and only toggle
+    // `isAnimating` / `parseIncompleteMarkdown` so freezing or settling a block
+    // never unmounts interactive children (citation popovers, task checkboxes).
     return createElement(LazyStreamdown, {
       codeHighlight: this.codeHighlight,
       components: this.components,
       isAnimating: streamingBlock,
-      mode: streamingBlock ? "streaming" : "static",
       parseIncompleteMarkdown: streamingBlock,
       remend: STREAMING_REMEND_OPTIONS,
       key: renderKey,

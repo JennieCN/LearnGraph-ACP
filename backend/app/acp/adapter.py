@@ -28,6 +28,7 @@ from app.acp.client import (
     ACPWorkerStartupError,
     _build_sanitized_subprocess_env,
     _extract_usage_payload,
+    classify_acp_error,
 )
 from app.acp.config import (
     ACP_DEFAULT_MODEL,
@@ -950,25 +951,140 @@ class _ACPWrappedEvent:
 
 
 _INTERNAL_AGY_PATH_RE = re.compile(
-    r"(?:(?:[A-Za-z]:)?[\\/][^\"'\s\)\]]*?)?\.gemini[\\/]antigravity-cli(?:[\\/][^\"'\s\)\]]*)?",
+    r"(?:file://)?(?:(?:[A-Za-z]:)?[\\/][^\"'\s\)\]]*?)?\.gemini(?:[\\/][^\"'\s\)\]]*)?",
     re.IGNORECASE,
 )
+_HOST_USER_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._:/-])(?:file://)?(?:/(?:Users|home)/[^/\s\"'`<>()\[\]{},;]+(?:/[^\s\"'`<>()\[\]{},;]*)?|/(?:private/)?var/folders/[^\s\"'`<>()\[\]{},;]+|[A-Za-z]:\\Users\\[^\\\s\"'`<>()\[\]{},;]+(?:\\[^\s\"'`<>()\[\]{},;]*)?)",
+)
+ACP_TOOL_OUTPUT_MAX_BYTES = 8 * 1024
+_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[([^\[\]\n]{1,240})\]\((https?://[^\s\)\]>\"']+)\)")
+_BARE_URL_RE = re.compile(r"(https?://[^\s<>\"'\)\]}，。；：！？）】》」』]+)")
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_TRAILING_URL_PUNCT = ".,;:!?)]}，。；：！？）】》」』"
 
 
 def _contains_internal_agy_path(value: str) -> bool:
     return bool(_INTERNAL_AGY_PATH_RE.search(value or ""))
 
 
+def _contains_host_path(value: str) -> bool:
+    text = value or ""
+    return bool(_INTERNAL_AGY_PATH_RE.search(text) or _HOST_USER_PATH_RE.search(text))
+
+
+def _sanitize_host_string(value: str) -> str:
+    if not value:
+        return value
+    cleaned = _INTERNAL_AGY_PATH_RE.sub("<internal:agy>", value)
+    cleaned = _HOST_USER_PATH_RE.sub("<host-path>", cleaned)
+    return cleaned
+
+
 def _sanitize_internal_agy_value(value: Any) -> Any:
     if isinstance(value, str):
-        if _contains_internal_agy_path(value):
-            return _INTERNAL_AGY_PATH_RE.sub("<internal:agy>", value)
+        if _contains_host_path(value):
+            return _sanitize_host_string(value)
         return value
     if isinstance(value, dict):
-        return {k: _sanitize_internal_agy_value(v) for k, v in value.items()}
+        return {
+            (_sanitize_host_string(k) if isinstance(k, str) and _contains_host_path(k) else k): _sanitize_internal_agy_value(v)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_sanitize_internal_agy_value(item) for item in value]
     return value
+
+
+def _truncate_utf8_text(text: str, max_bytes: int, *, marker: str = "...[已截断]") -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    marker_bytes = marker.encode("utf-8")
+    budget = max(0, max_bytes - len(marker_bytes))
+    prefix = raw[:budget].decode("utf-8", errors="ignore")
+    return f"{prefix}{marker}" if budget > 0 else marker_bytes[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _truncate_tool_output_payload(
+    value: Any,
+    *,
+    max_bytes: int = ACP_TOOL_OUTPUT_MAX_BYTES,
+) -> Any:
+    """Bound persisted tool_call ``output`` to ``max_bytes`` with a clean truncation marker."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return value
+        marker = f"\n...[已截断，原始大小 {len(encoded)} 字节]"
+        return _truncate_utf8_text(value, max_bytes, marker=marker)
+
+    try:
+        serialized = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        serialized = str(value)
+        return _truncate_tool_output_payload(serialized, max_bytes=max_bytes)
+
+    orig_bytes = len(serialized.encode("utf-8"))
+    if orig_bytes <= max_bytes:
+        return value
+
+    preserved_meta_keys = (
+        "tool",
+        "url",
+        "query",
+        "title",
+        "status",
+        "summary",
+        "provider_id",
+        "provider_label",
+        "evidence_kind",
+        "page_read",
+        "error",
+        "code",
+        "reason",
+    )
+    if isinstance(value, dict):
+        compact: dict[str, Any] = {}
+        for key in preserved_meta_keys:
+            if key in value:
+                val = value[key]
+                if isinstance(val, str):
+                    compact[key] = _truncate_utf8_text(val, 512)
+                elif isinstance(val, (bool, int, float)) or val is None:
+                    compact[key] = val
+        compact["truncated"] = True
+        compact["original_bytes"] = orig_bytes
+        overhead = len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) + 64
+        preview_budget = max(256, max_bytes - overhead)
+        preview_source = ""
+        for body_key in ("content", "output", "text", "body", "stdout", "stderr", "snippet"):
+            candidate = value.get(body_key)
+            if isinstance(candidate, str) and candidate.strip():
+                preview_source = candidate
+                break
+        if not preview_source:
+            preview_source = serialized
+        compact["preview"] = _truncate_utf8_text(
+            preview_source,
+            preview_budget,
+            marker="...[已截断]",
+        )
+        encoded_compact = json.dumps(compact, ensure_ascii=False).encode("utf-8")
+        if len(encoded_compact) <= max_bytes:
+            return compact
+
+    # Fallback bounded envelope guaranteed to fit within max_bytes.
+    shell = {"truncated": True, "original_bytes": orig_bytes, "preview": ""}
+    overhead = len(json.dumps(shell, ensure_ascii=False).encode("utf-8")) + 16
+    shell["preview"] = _truncate_utf8_text(
+        serialized,
+        max(128, max_bytes - overhead),
+        marker="...[已截断]",
+    )
+    return shell
 
 
 def _sanitize_acp_tool_display(
@@ -976,7 +1092,7 @@ def _sanitize_acp_tool_display(
     raw_title: str | None,
     tool_input: dict[str, Any],
 ) -> tuple[str, dict[str, Any]]:
-    """Redact host `.gemini/antigravity-cli` paths from native agy tool events before emitting to UI."""
+    """Redact host paths (`.gemini/...`, `/Users/...`, `/home/...`) from ACP tool events."""
     title = str(raw_title or tool_name)
     sanitized_input = _sanitize_internal_agy_value(tool_input)
     if _contains_internal_agy_path(title) or (
@@ -993,6 +1109,8 @@ def _sanitize_acp_tool_display(
             title = "读取内部工具定义"
         else:
             title = "内部环境操作"
+    elif _contains_host_path(title):
+        title = _sanitize_host_string(title)
     return title, sanitized_input if isinstance(sanitized_input, dict) else {}
 
 
@@ -1015,11 +1133,263 @@ _NATIVE_WEB_TOOL_NAMES = frozenset({"search_web", "read_url_content"})
 def _native_web_tool_query_or_url(tool_input: Any) -> str:
     if not isinstance(tool_input, dict):
         return ""
-    for key in ("query", "q", "url", "Url"):
+    for key in ("query", "q", "url", "Url", "href", "link"):
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
+
+
+def _build_acp_native_web_activity(
+    tool_name: str,
+    tool_call_id: str,
+    tool_input: Any,
+    status: str,
+    provider: Any,
+) -> dict[str, Any] | None:
+    if tool_name not in _NATIVE_WEB_TOOL_NAMES:
+        return None
+    from app.services.web_evidence import provider_label
+
+    mapped_status = (
+        status
+        if status in {"pending", "streaming", "completed", "failed"}
+        else ("streaming" if status == "in_progress" else "completed")
+    )
+    target = _native_web_tool_query_or_url(tool_input)
+    return {
+        "id": str(tool_call_id or f"acp-web-{tool_name}")[:160],
+        "status": mapped_status,
+        "operation": "search" if tool_name == "search_web" else "fetch",
+        "provider_label": provider_label(provider),
+        "provider_id": str(getattr(provider, "provider_id", "") or "antigravity_acp"),
+        "target": _sanitize_host_string(target)[:500],
+        "native": True,
+    }
+
+
+def _extract_text_from_acp_output(raw_output: Any, content: Any) -> str:
+    parts: list[str] = []
+
+    def _collect(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, str):
+            if val.strip():
+                parts.append(val)
+            return
+        if isinstance(val, list):
+            for item in val[:80]:
+                _collect(item)
+            return
+        if isinstance(val, dict):
+            for key in ("text", "content", "body", "snippet", "summary", "markdown", "output"):
+                sub = val.get(key)
+                if isinstance(sub, str) and sub.strip():
+                    parts.append(sub)
+                elif isinstance(sub, (dict, list)):
+                    _collect(sub)
+
+    _collect(raw_output)
+    if not parts:
+        _collect(content)
+    return "\n".join(parts).strip()
+
+
+def _extract_urls_from_text(
+    text: str,
+    *,
+    provider_id: str,
+    provider_label_text: str,
+    source_type: str = "web_search",
+    allowed_domains: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract clickable public HTTP(S) citation rows from Markdown links and bare URLs."""
+    if not text or not text.strip():
+        return []
+    from app.providers.remote.search import domain_is_allowed
+    from app.services.web_evidence import public_source_url
+    from urllib.parse import urlsplit
+
+    cleaned_text = _FENCED_CODE_BLOCK_RE.sub("", text)
+    allowed_set = set(allowed_domains or [])
+    by_url: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    def _add(raw_url: str, raw_title: str | None) -> None:
+        trimmed_url = (raw_url or "").strip().rstrip(_TRAILING_URL_PUNCT)
+        normalized = public_source_url(trimmed_url)
+        if not normalized:
+            return
+        if allowed_set and not domain_is_allowed(normalized, allowed_set):
+            return
+        clean_title = " ".join((raw_title or "").split()).strip()
+        if not clean_title or clean_title == normalized:
+            host = urlsplit(normalized).hostname or normalized
+            clean_title = host
+        if normalized in by_url:
+            existing = by_url[normalized]
+            if existing["title"] == (urlsplit(normalized).hostname or normalized) and clean_title != existing["title"]:
+                existing["title"] = clean_title[:1000]
+            return
+        order.append(normalized)
+        by_url[normalized] = {
+            "url": normalized,
+            "title": clean_title[:1000],
+            "snippet": "",
+            "evidence_kind": "search_snippet",
+            "page_read": False,
+            "provider_id": provider_id or "antigravity_acp",
+            "provider_label": provider_label_text or "Antigravity",
+            "source_type": source_type,
+        }
+
+    for match in _MARKDOWN_LINK_RE.finditer(cleaned_text):
+        _add(match.group(2), match.group(1))
+    for match in _BARE_URL_RE.finditer(cleaned_text):
+        _add(match.group(1), None)
+
+    return [by_url[url] for url in order[:40]]
+
+
+def _extract_native_web_tool_sources(
+    tool_name: str,
+    title: str | None,
+    tool_input: Any,
+    raw_output: Any,
+    content: Any,
+    status: str,
+    *,
+    provider_id: str,
+    provider_label_text: str,
+    allowed_domains: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract normalized citation sources from ACP native ``search_web`` / ``read_url_content``."""
+    if tool_name not in _NATIVE_WEB_TOOL_NAMES or status != "completed":
+        return []
+    from app.providers.remote.search import domain_is_allowed
+    from app.services.web_evidence import public_source_url
+    from urllib.parse import urlsplit
+
+    allowed_set = set(allowed_domains or [])
+    sources: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    def _push(
+        raw_url: Any,
+        *,
+        raw_title: Any = None,
+        snippet: Any = None,
+        body: Any = None,
+        page_read: bool = False,
+    ) -> None:
+        normalized = public_source_url(raw_url)
+        if not normalized or normalized in seen_urls:
+            return
+        if allowed_set and not domain_is_allowed(normalized, allowed_set):
+            return
+        seen_urls.add(normalized)
+        host = urlsplit(normalized).hostname or normalized
+        resolved_title = str(raw_title or "").strip()
+        if not resolved_title or resolved_title == tool_name:
+            resolved_title = host
+        snippet_str = str(snippet or "").strip()[:1000]
+        body_str = str(body or "").strip()[:4000]
+        if not snippet_str and body_str:
+            snippet_str = body_str[:300]
+        sources.append(
+            {
+                "url": normalized,
+                "title": _sanitize_host_string(resolved_title)[:1000],
+                "snippet": _sanitize_host_string(snippet_str),
+                "evidence_kind": "page_text" if page_read else "search_snippet",
+                "page_read": page_read,
+                "provider_id": provider_id or "antigravity_acp",
+                "provider_label": provider_label_text or "Antigravity",
+                "source_type": "web_page" if page_read else "web_search",
+            }
+        )
+
+    def _scan_structured(payload: Any, *, depth: int = 0) -> None:
+        if payload is None or depth > 6:
+            return
+        if isinstance(payload, str):
+            trimmed = payload.strip()
+            if trimmed.startswith(("{", "[")):
+                try:
+                    decoded = json.loads(trimmed)
+                    _scan_structured(decoded, depth=depth + 1)
+                    return
+                except (ValueError, TypeError):
+                    pass
+            for row in _extract_urls_from_text(
+                trimmed,
+                provider_id=provider_id,
+                provider_label_text=provider_label_text,
+                source_type="web_page" if tool_name == "read_url_content" else "web_search",
+                allowed_domains=allowed_domains,
+            ):
+                _push(
+                    row["url"],
+                    raw_title=row.get("title"),
+                    snippet=row.get("snippet"),
+                    page_read=False,
+                )
+            return
+        if isinstance(payload, list):
+            for item in payload[:100]:
+                _scan_structured(item, depth=depth + 1)
+            return
+        if isinstance(payload, dict):
+            candidate_url = (
+                payload.get("url")
+                or payload.get("href")
+                or payload.get("link")
+                or payload.get("uri")
+            )
+            if isinstance(candidate_url, str) and candidate_url.strip():
+                _push(
+                    candidate_url,
+                    raw_title=payload.get("title") or payload.get("name") or payload.get("heading"),
+                    snippet=payload.get("snippet") or payload.get("summary") or payload.get("description"),
+                    body=payload.get("content") or payload.get("text") or payload.get("body"),
+                    page_read=(tool_name == "read_url_content"),
+                )
+            for list_key in ("results", "sources", "items", "citations", "links", "urls", "pages", "web_results", "content"):
+                if list_key in payload and payload[list_key] is not None:
+                    _scan_structured(payload[list_key], depth=depth + 1)
+            for text_key in ("text", "output", "body", "markdown"):
+                if isinstance(payload.get(text_key), str):
+                    _scan_structured(payload[text_key], depth=depth + 1)
+
+    if tool_name == "read_url_content":
+        input_url = _native_web_tool_query_or_url(tool_input)
+        extracted_text = _extract_text_from_acp_output(raw_output, content)
+        out_title = (
+            raw_output.get("title")
+            if isinstance(raw_output, dict) and isinstance(raw_output.get("title"), str)
+            else None
+        )
+        if not out_title and isinstance(title, str) and title.strip() and title.strip() != "read_url_content":
+            cleaned_t = title.strip()
+            if not cleaned_t.startswith(("http://", "https://")):
+                out_title = cleaned_t
+        if input_url:
+            _push(
+                input_url,
+                raw_title=out_title,
+                snippet=extracted_text[:300] if extracted_text else "",
+                body=extracted_text,
+                page_read=True,
+            )
+        if not sources:
+            _scan_structured(raw_output)
+            _scan_structured(content)
+        return sources
+
+    _scan_structured(raw_output)
+    _scan_structured(content)
+    return sources
 
 
 def _format_tool_completion_summary(
@@ -1029,10 +1399,16 @@ def _format_tool_completion_summary(
     raw_output: Any,
     content: Any,
     status: str,
+    *,
+    provider_id: str = "antigravity_acp",
+    provider_label_text: str = "Antigravity",
 ) -> tuple[str, Any]:
-    """Build readable status text and non-empty output summary for native web tools."""
+    """Build readable status text and non-empty structured output for native web tools."""
     resolved_output = raw_output if raw_output is not None else content
     if tool_name in _NATIVE_WEB_TOOL_NAMES:
+        from app.services.web_evidence import public_source_url
+        from urllib.parse import urlsplit
+
         target = _native_web_tool_query_or_url(tool_input)
         if tool_name == "search_web":
             summary_text = (
@@ -1040,21 +1416,73 @@ def _format_tool_completion_summary(
                 if status == "completed" and target
                 else ("联网搜索完成" if status == "completed" else "联网搜索未完成")
             )
-        else:
-            summary_text = (
-                f"已读取网页：{target}"
-                if status == "completed" and target
-                else ("网页读取完成" if status == "completed" else "网页读取未完成")
-            )
-        if resolved_output is None:
-            resolved_output = {
-                "tool": tool_name,
-                "query" if tool_name == "search_web" else "url": target,
-                "title": str(title or tool_name),
-                "status": status,
-                "summary": summary_text,
-            }
-        return summary_text, resolved_output
+            if resolved_output is None:
+                resolved_output = {
+                    "tool": tool_name,
+                    "query": target,
+                    "title": str(title or tool_name),
+                    "status": status,
+                    "summary": summary_text,
+                    "provider_id": provider_id or "antigravity_acp",
+                    "provider_label": provider_label_text or "Antigravity",
+                    "evidence_kind": "search_snippet",
+                    "page_read": False,
+                }
+            elif isinstance(resolved_output, dict):
+                resolved_output = {
+                    **resolved_output,
+                    "tool": resolved_output.get("tool") or tool_name,
+                    "query": resolved_output.get("query") or target,
+                    "status": resolved_output.get("status") or status,
+                    "provider_id": resolved_output.get("provider_id") or provider_id or "antigravity_acp",
+                    "provider_label": resolved_output.get("provider_label") or provider_label_text or "Antigravity",
+                    "evidence_kind": resolved_output.get("evidence_kind") or "search_snippet",
+                }
+            return summary_text, resolved_output
+
+        # read_url_content: always normalize into structured output with clickable url & title.
+        url_candidate = target
+        if not url_candidate and isinstance(resolved_output, dict):
+            for key in ("url", "href", "link"):
+                val = resolved_output.get(key)
+                if isinstance(val, str) and val.strip():
+                    url_candidate = val.strip()
+                    break
+        valid_url = public_source_url(url_candidate)
+        display_target = valid_url or url_candidate
+        summary_text = (
+            f"已读取网页：{display_target}"
+            if status == "completed" and display_target
+            else ("网页读取完成" if status == "completed" else "网页读取未完成")
+        )
+        page_title = ""
+        if isinstance(resolved_output, dict) and isinstance(resolved_output.get("title"), str):
+            page_title = resolved_output["title"].strip()
+        if not page_title and isinstance(title, str) and title.strip() and title.strip() != "read_url_content":
+            page_title = title.strip()
+        if not page_title:
+            page_title = (urlsplit(valid_url).hostname if valid_url else "") or display_target or "网页内容"
+        extracted_text = _extract_text_from_acp_output(raw_output, content)
+        structured_read: dict[str, Any] = {
+            "tool": "read_url_content",
+            "url": display_target,
+            "title": page_title,
+            "status": status,
+            "summary": summary_text,
+            "provider_id": provider_id or "antigravity_acp",
+            "provider_label": provider_label_text or "Antigravity",
+            "evidence_kind": "page_text",
+            "page_read": bool(status == "completed" and valid_url),
+        }
+        if extracted_text:
+            structured_read["snippet"] = extracted_text[:400]
+            structured_read["content"] = extracted_text
+        elif isinstance(resolved_output, dict):
+            for extra_key in ("snippet", "content", "summary", "error", "reason"):
+                if extra_key in resolved_output and extra_key not in structured_read:
+                    structured_read[extra_key] = resolved_output[extra_key]
+        return summary_text, structured_read
+
     summary_text = "工具调用完成" if status == "completed" else "工具调用未完成"
     return summary_text, resolved_output
 
@@ -3265,6 +3693,34 @@ class ACPChatStreamRunner:
             "reasoning_tokens": 0,
         }
         was_cancelled = False
+        was_shutdown_interrupted = False
+        shutdown_reason = "server_shutdown"
+        first_token_ms: int | None = None
+        agent_tool_calls = 0
+        agent_tool_rounds = 0
+        in_tool_round = False
+        native_web_tool_used = False
+        from app.services.web_evidence import provider_label as _resolve_provider_label
+
+        acp_provider_id = str(getattr(self.model_provider, "provider_id", "") or "antigravity_acp")
+        acp_provider_label = _resolve_provider_label(self.model_provider)
+
+        def _mark_first_token() -> None:
+            nonlocal first_token_ms
+            if first_token_ms is not None:
+                return
+            first_token_ms = max(
+                0,
+                int((time.monotonic() - generation_started_monotonic) * 1000),
+            )
+            provider_trace["first_token_ms"] = first_token_ms
+
+        def _record_tool_invocation() -> None:
+            nonlocal agent_tool_calls, agent_tool_rounds, in_tool_round
+            agent_tool_calls += 1
+            if not in_tool_round:
+                agent_tool_rounds += 1
+                in_tool_round = True
 
         def _poll_media(*, finish: bool = False) -> Iterator[str]:
             nonlocal sequence
@@ -3723,6 +4179,8 @@ class ACPChatStreamRunner:
                 yield from _poll_media(finish=False)
 
                 if isinstance(event, UICommandEvent):
+                    _mark_first_token()
+                    in_tool_round = False
                     yield from _complete_reasoning_if_open()
                     ui_events = self.chat._apply_inline_ui(
                         event.command,
@@ -3742,6 +4200,8 @@ class ACPChatStreamRunner:
 
                 if isinstance(event, ProviderStreamEvent):
                     if event.type == "text_delta" and event.content:
+                        _mark_first_token()
+                        in_tool_round = False
                         yield from _complete_reasoning_if_open()
                         chunk = event.content
                         if not final_text and text_record.ordinal < next_stream_part_ordinal - 1:
@@ -3779,6 +4239,11 @@ class ACPChatStreamRunner:
                     if raw_type == "error":
                         raise raw["error"]
 
+                    if raw_type == "shutdown_interrupted":
+                        was_shutdown_interrupted = True
+                        shutdown_reason = str(raw.get("reason") or "server_shutdown")
+                        break
+
                     if raw_type == "cancelled":
                         was_cancelled = True
                         break
@@ -3787,6 +4252,8 @@ class ACPChatStreamRunner:
                         chunk = str(raw.get("text") or "")
                         if not chunk:
                             continue
+                        _mark_first_token()
+                        in_tool_round = False
                         if reasoning_record is None:
                             reasoning_record = self.chat.message_parts.add(
                                 MessagePartRecord(
@@ -3850,8 +4317,27 @@ class ACPChatStreamRunner:
                         display_title, sanitized_input = _sanitize_acp_tool_display(
                             tool_name, raw.get("title"), tool_input
                         )
+                        if tool_name in _NATIVE_WEB_TOOL_NAMES:
+                            native_web_tool_used = True
                         rec = tool_records.get(tc_id)
                         if rec is None:
+                            _record_tool_invocation()
+                            part_data: dict[str, Any] = {
+                                "tool_call_id": tc_id,
+                                "tool_name": tool_name,
+                                "title": display_title,
+                                "input": sanitized_input,
+                            }
+                            web_act = _build_acp_native_web_activity(
+                                tool_name,
+                                tc_id,
+                                sanitized_input,
+                                "streaming",
+                                self.model_provider,
+                            )
+                            if web_act is not None:
+                                part_data["native"] = True
+                                part_data["web_activity"] = web_act
                             rec = self.chat.message_parts.add(
                                 MessagePartRecord(
                                     workspace_id=self.workspace_id,
@@ -3860,12 +4346,7 @@ class ACPChatStreamRunner:
                                     part_type="tool_call",
                                     status="streaming",
                                     content="",
-                                    data={
-                                        "tool_call_id": tc_id,
-                                        "tool_name": tool_name,
-                                        "title": display_title,
-                                        "input": sanitized_input,
-                                    },
+                                    data=part_data,
                                 )
                             )
                             streamed_parts.append(rec)
@@ -3923,6 +4404,25 @@ class ACPChatStreamRunner:
                             display_title, sanitized_input = _sanitize_acp_tool_display(
                                 tool_name, raw.get("title"), tool_input
                             )
+                            if tool_name in _NATIVE_WEB_TOOL_NAMES:
+                                native_web_tool_used = True
+                            _record_tool_invocation()
+                            part_data = {
+                                "tool_call_id": tc_id,
+                                "tool_name": tool_name,
+                                "title": display_title,
+                                "input": sanitized_input,
+                            }
+                            web_act = _build_acp_native_web_activity(
+                                tool_name,
+                                tc_id,
+                                sanitized_input,
+                                "streaming",
+                                self.model_provider,
+                            )
+                            if web_act is not None:
+                                part_data["native"] = True
+                                part_data["web_activity"] = web_act
                             rec = self.chat.message_parts.add(
                                 MessagePartRecord(
                                     workspace_id=self.workspace_id,
@@ -3931,12 +4431,7 @@ class ACPChatStreamRunner:
                                     part_type="tool_call",
                                     status="streaming",
                                     content="",
-                                    data={
-                                        "tool_call_id": tc_id,
-                                        "tool_name": tool_name,
-                                        "title": display_title,
-                                        "input": sanitized_input,
-                                    },
+                                    data=part_data,
                                 )
                             )
                             streamed_parts.append(rec)
@@ -3945,29 +4440,74 @@ class ACPChatStreamRunner:
                         if rec is not None and status in {"completed", "failed"}:
                             existing_data = dict(rec.data or {})
                             tool_name = str(existing_data.get("tool_name") or _display_tool_name(raw)[0])
-                            if not existing_data.get("input") and raw.get("raw_input") is not None:
-                                _tn, raw_in = _display_tool_name(raw)
-                                _dt, sanitized_in = _sanitize_acp_tool_display(
-                                    tool_name, raw.get("title") or existing_data.get("title"), raw_in
-                                )
-                                existing_data["input"] = sanitized_in
-                                if _dt and not existing_data.get("title"):
-                                    existing_data["title"] = _dt
-                            summary_text, resolved_output = _format_tool_completion_summary(
+                            if tool_name in _NATIVE_WEB_TOOL_NAMES:
+                                native_web_tool_used = True
+                            # Always sanitize title & input on tool_progress even when input was already non-empty.
+                            raw_in_candidate: dict[str, Any]
+                            if raw.get("raw_input") is not None:
+                                _tn, parsed_in = _display_tool_name(raw)
+                                existing_in = existing_data.get("input")
+                                if isinstance(existing_in, dict) and existing_in:
+                                    raw_in_candidate = {**existing_in, **parsed_in}
+                                else:
+                                    raw_in_candidate = parsed_in
+                            else:
+                                existing_in = existing_data.get("input")
+                                raw_in_candidate = dict(existing_in) if isinstance(existing_in, dict) else {}
+                            sanitized_title, sanitized_in = _sanitize_acp_tool_display(
                                 tool_name,
                                 raw.get("title") or existing_data.get("title"),
-                                existing_data.get("input"),
+                                raw_in_candidate,
+                            )
+                            existing_data["input"] = sanitized_in
+                            if sanitized_title:
+                                existing_data["title"] = sanitized_title
+
+                            native_sources = _extract_native_web_tool_sources(
+                                tool_name,
+                                sanitized_title,
+                                sanitized_in,
                                 raw.get("raw_output"),
                                 raw.get("content"),
                                 status,
+                                provider_id=acp_provider_id,
+                                provider_label_text=acp_provider_label,
+                                allowed_domains=resolved_domains,
+                            )
+                            summary_text, resolved_output = _format_tool_completion_summary(
+                                tool_name,
+                                sanitized_title,
+                                sanitized_in,
+                                raw.get("raw_output"),
+                                raw.get("content"),
+                                status,
+                                provider_id=acp_provider_id,
+                                provider_label_text=acp_provider_label,
+                            )
+                            summary_text = _sanitize_host_string(summary_text)
+                            sanitized_output = _sanitize_internal_agy_value(resolved_output)
+                            bounded_output = _truncate_tool_output_payload(
+                                sanitized_output,
+                                max_bytes=ACP_TOOL_OUTPUT_MAX_BYTES,
+                            )
+                            web_act = _build_acp_native_web_activity(
+                                tool_name,
+                                tc_id,
+                                sanitized_in,
+                                status,
+                                self.model_provider,
                             )
                             rec.status = status
                             rec.content = summary_text
-                            rec.data = {
+                            updated_data: dict[str, Any] = {
                                 **existing_data,
                                 "status": status,
-                                "output": resolved_output,
+                                "output": bounded_output,
                             }
+                            if web_act is not None:
+                                updated_data["native"] = True
+                                updated_data["web_activity"] = web_act
+                            rec.data = updated_data
                             part_done = self.chat._append_event(
                                 session_id=session_id,
                                 message_id=assistant_message.id,
@@ -4006,9 +4546,17 @@ class ACPChatStreamRunner:
                                 },
                             )
                             sequence += 1
+                            source_events: list[str] = []
+                            if native_sources:
+                                source_events = _merge_and_emit_sources(
+                                    native_sources,
+                                    provider_id=acp_provider_id,
+                                )
                             self.db.commit()
                             yield self.chat._encode_event(part_done)
                             yield self.chat._encode_event(tool_done)
+                            for src_ev in source_events:
+                                yield src_ev
                         for effect in turn_context.drain_side_effects():
                             yield from _emit_side_effect(effect)
                         continue
@@ -4050,8 +4598,41 @@ class ACPChatStreamRunner:
             for effect in turn_context.drain_side_effects():
                 yield from _emit_side_effect(effect)
 
+            if was_shutdown_interrupted:
+                terminal_event_persisted = True
+                interrupted_trace = {
+                    **provider_trace,
+                    "agent_tool_rounds": agent_tool_rounds,
+                    "agent_tool_calls": agent_tool_calls,
+                    "interrupted_reason": shutdown_reason,
+                }
+                if first_token_ms is not None:
+                    interrupted_trace["first_token_ms"] = first_token_ms
+                yield from self._finalize_interrupted(
+                    session_id=session_id,
+                    assistant_message=assistant_message,
+                    assistant_version=assistant_version,
+                    submission=submission,
+                    streamed_parts=streamed_parts,
+                    text_record=text_record,
+                    final_text=final_text,
+                    provider_trace=interrupted_trace,
+                    sequence=sequence,
+                    reason=shutdown_reason,
+                )
+                return
+
             if was_cancelled:
                 terminal_event_persisted = True
+                cancelled_trace = {
+                    **provider_trace,
+                    "agent_tool_rounds": agent_tool_rounds,
+                    "agent_tool_calls": agent_tool_calls,
+                }
+                if first_token_ms is not None:
+                    cancelled_trace["first_token_ms"] = first_token_ms
+                assistant_message.provider_trace = dict(cancelled_trace)
+                assistant_version.provider_trace = dict(cancelled_trace)
                 yield from self._finalize_cancelled(
                     session_id=session_id,
                     assistant_message=assistant_message,
@@ -4070,6 +4651,20 @@ class ACPChatStreamRunner:
             for rec in tool_records.values():
                 if rec.status == "streaming":
                     rec.status = "completed"
+                    rec_data = dict(rec.data or {})
+                    t_name = str(rec_data.get("tool_name") or "")
+                    if t_name in _NATIVE_WEB_TOOL_NAMES:
+                        web_act = _build_acp_native_web_activity(
+                            t_name,
+                            str(rec_data.get("tool_call_id") or rec.id),
+                            rec_data.get("input"),
+                            "completed",
+                            self.model_provider,
+                        )
+                        if web_act is not None:
+                            rec_data["native"] = True
+                            rec_data["web_activity"] = web_act
+                        rec.data = rec_data
                     rec.content = "工具调用完成"
                     ev = self.chat._append_event(
                         session_id=session_id,
@@ -4091,6 +4686,32 @@ class ACPChatStreamRunner:
                     )
                     sequence += 1
                     yield self.chat._encode_event(ev)
+
+            # Fallback citation extraction from final answer links when native web tools ran
+            # (e.g. when ACP protocol omitted raw_output on search_web).
+            if native_web_tool_used and final_text:
+                answer_sources = _extract_urls_from_text(
+                    final_text,
+                    provider_id=acp_provider_id,
+                    provider_label_text=acp_provider_label,
+                    source_type="web_search",
+                    allowed_domains=resolved_domains,
+                )
+                if answer_sources:
+                    existing_urls = {
+                        str(item.get("url") or "")
+                        for item in accumulated_sources
+                        if isinstance(item, dict)
+                    }
+                    new_answer_sources = [
+                        row for row in answer_sources if row.get("url") not in existing_urls
+                    ]
+                    if new_answer_sources:
+                        for src_ev in _merge_and_emit_sources(
+                            new_answer_sources,
+                            provider_id=acp_provider_id,
+                        ):
+                            yield src_ev
 
             yield from _poll_media(finish=True)
 
@@ -4120,6 +4741,8 @@ class ACPChatStreamRunner:
             provider_trace = {
                 **provider_trace,
                 **usage_totals,
+                "agent_tool_rounds": agent_tool_rounds,
+                "agent_tool_calls": agent_tool_calls,
                 "currency": usage_event.currency,
                 "cost_amount": usage_event.cost_amount,
                 "cost_status": usage_event.cost_status,
@@ -4129,6 +4752,8 @@ class ACPChatStreamRunner:
                     0, round((time.monotonic() - generation_started_monotonic) * 1000)
                 ),
             }
+            if first_token_ms is not None:
+                provider_trace["first_token_ms"] = first_token_ms
 
             first_segment, clean_full_text, extra_records, moved_records = (
                 self.chat._splice_answer_parts(
@@ -4370,13 +4995,28 @@ class ACPChatStreamRunner:
             logger.exception("ACP chat stream failed for session %s", session_id)
             if not self.db.is_active:
                 self.db.rollback()
-            error_code = exc.code if isinstance(exc, AppError) else "acp_stream_failed"
-            error_msg = exc.message if isinstance(exc, AppError) else str(exc) or "ACP stream failed"
+            classified = classify_acp_error(exc)
+            error_code = classified["code"]
+            error_msg = classified["message"]
+            failed_trace = {
+                **provider_trace,
+                "agent_tool_rounds": agent_tool_rounds,
+                "agent_tool_calls": agent_tool_calls,
+                "last_error_code": error_code,
+                "last_error_kind": classified["kind"],
+            }
+            if first_token_ms is not None:
+                failed_trace["first_token_ms"] = first_token_ms
             text_record.status = "failed"
             text_record.content = final_text
             assistant_message.content = final_text
             assistant_message.status = "failed"
             assistant_version.status = "failed"
+            assistant_message.parts = self.chat._finalized_message_parts_snapshot(
+                assistant_version.id
+            )
+            assistant_message.provider_trace = dict(failed_trace)
+            assistant_version.provider_trace = dict(failed_trace)
             if submission is not None:
                 submission.status = "failed"
             failed_ev = self.chat._append_event(
@@ -4388,7 +5028,12 @@ class ACPChatStreamRunner:
                 event_type="message.failed",
                 payload={
                     "status": "failed",
-                    "error": {"code": error_code, "message": error_msg},
+                    "error": {
+                        "code": error_code,
+                        "kind": classified["kind"],
+                        "message": error_msg,
+                        "retryable": bool(classified["retryable"]),
+                    },
                 },
             )
             self.db.commit()
@@ -4494,3 +5139,107 @@ class ACPChatStreamRunner:
             yield item
         yield self.chat._encode_event(part_failed_ev)
         yield self.chat._encode_event(cancelled_ev)
+
+    def _finalize_interrupted(
+        self,
+        *,
+        session_id: str,
+        assistant_message: Message,
+        assistant_version: MessageVersion,
+        submission: MessageSubmission | None,
+        streamed_parts: list[MessagePartRecord],
+        text_record: MessagePartRecord,
+        final_text: str,
+        provider_trace: dict[str, Any],
+        sequence: int,
+        reason: str = "server_shutdown",
+    ) -> Iterator[str]:
+        """Gracefully persist partial output as ``interrupted`` and emit a clean terminal SSE event."""
+        error_payload = {
+            "code": reason or "server_shutdown",
+            "kind": "connection",
+            "message": "服务正在重启更新，本次生成已安全保存，点击重试即可继续。",
+            "retryable": True,
+        }
+        emitted: list[str] = []
+        for part in streamed_parts:
+            if part.status == "streaming":
+                part.status = "failed"
+                ev = self.chat._append_event(
+                    session_id=session_id,
+                    message_id=assistant_message.id,
+                    message_version_id=assistant_version.id,
+                    part_id=part.id,
+                    sequence=sequence,
+                    event_type="part.failed",
+                    payload={
+                        "part": self.chat._part_snapshot(
+                            part.id,
+                            part.part_type,
+                            "failed",
+                            part.content,
+                            part.data,
+                            sequence=part.ordinal,
+                        ),
+                        "error": error_payload,
+                    },
+                )
+                sequence += 1
+                emitted.append(self.chat._encode_event(ev))
+
+        text_record.status = "failed"
+        text_record.content = final_text
+        assistant_message.content = final_text
+        assistant_message.status = "interrupted"
+        assistant_version.status = "interrupted"
+        assistant_message.parts = self.chat._finalized_message_parts_snapshot(
+            assistant_version.id
+        )
+        assistant_message.provider_trace = dict(provider_trace)
+        assistant_version.provider_trace = dict(provider_trace)
+        if submission is not None:
+            submission.status = "interrupted"
+        self.chat.audit.record(
+            actor_id=self.actor_id,
+            action="message.generation_interrupted",
+            resource_type="message",
+            resource_id=assistant_message.id,
+        )
+        part_failed_ev = self.chat._append_event(
+            session_id=session_id,
+            message_id=assistant_message.id,
+            message_version_id=assistant_version.id,
+            part_id=text_record.id,
+            sequence=sequence,
+            event_type="part.failed",
+            payload={
+                "part": self.chat._part_snapshot(
+                    text_record.id,
+                    "text",
+                    "failed",
+                    final_text,
+                    text_record.data,
+                    sequence=text_record.ordinal,
+                ),
+                "error": error_payload,
+            },
+        )
+        sequence += 1
+        interrupted_ev = self.chat._append_event(
+            session_id=session_id,
+            message_id=assistant_message.id,
+            message_version_id=assistant_version.id,
+            part_id=None,
+            sequence=sequence,
+            event_type="message.interrupted",
+            payload={
+                "status": "interrupted",
+                "error": error_payload,
+                "provider_trace": provider_trace,
+            },
+        )
+        self.db.commit()
+        for item in emitted:
+            yield item
+        yield self.chat._encode_event(part_failed_ev)
+        yield self.chat._encode_event(interrupted_ev)

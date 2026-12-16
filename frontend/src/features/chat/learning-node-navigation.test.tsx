@@ -110,7 +110,7 @@ function setup(options: { reuse?: boolean; sameNode?: boolean; createFails?: boo
     await finish.promise;
     yield { event: "message.completed", rawData: "", data: { type: "message.completed", message_id: assistant.id } };
   })());
-  if (options.narrow) vi.spyOn(window, "matchMedia").mockImplementation(query => ({ matches: query.includes("max-width"), media: query, onchange: null, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: () => true }));
+  if (options.narrow) vi.spyOn(window, "matchMedia").mockImplementation(query => ({ matches: query.includes("max-width") && !query.includes("767"), media: query, onchange: null, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: () => true }));
   const router = createMemoryRouter([{ path: "/w/:workspaceId", element: <WorkspaceShell />, children: [
     { path: "chat/:sessionId", element: <ChatCanvasPage /> },
   ] }], { initialEntries: [`/w/test-workspace/chat/${source.id}`] });

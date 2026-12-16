@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import logging
 import os
 import queue
+import re
 import shutil
 import signal
 import tempfile
@@ -59,6 +60,130 @@ ACP_NATIVE_WEB_TOOLS: frozenset[str] = frozenset({"search_web", "read_url_conten
 
 class ACPWorkerStartupError(RuntimeError):
     """Raised when an ACP worker subprocess fails during launch or initialize handshake."""
+
+
+_ACP_ERROR_REDACT_AGY_RE = re.compile(
+    r"(?:file://)?(?:(?:[A-Za-z]:)?[\\/][^\"'\s\)\]]*?)?\.gemini(?:[\\/][^\"'\s\)\]]*)?",
+    re.IGNORECASE,
+)
+_ACP_ERROR_REDACT_HOST_RE = re.compile(
+    r"(?<![A-Za-z0-9._:/-])(?:file://)?(?:/(?:Users|home)/[^/\s\"'`<>()\[\]{},;]+(?:/[^\s\"'`<>()\[\]{},;]*)?|(?:private/)?/var/folders/[^\s\"'`<>()\[\]{},;]+|[A-Za-z]:\\Users\\[^\\\s\"'`<>()\[\]{},;]+(?:\\[^\s\"'`<>()\[\]{},;]*)?)",
+)
+_ACP_RATE_LIMIT_RE = re.compile(
+    r"(?:\b429\b|\b529\b|resource[_ -]?exhausted|rate[_ -]?limit|too many requests|quota(?:[_ -]?(?:exceeded|exhausted|limit))?|insufficient[_ -]?quota|overloaded|capacity|throttl|限流|配额不足|配额受限|请求过于频繁)",
+    re.IGNORECASE,
+)
+_ACP_AUTH_RE = re.compile(
+    r"(?:\b401\b|\b403\b|unauthorized|unauthenticated|invalid[_ -]?grant|not logged in|login required|re-?login|auth(?:entication)?\s*(?:failed|error|required|expired)|token\s*(?:expired|invalid)|credentials?\s*(?:expired|invalid|missing)|agy\s+auth|未登录|未授权|认证失败|登录态)",
+    re.IGNORECASE,
+)
+_ACP_TIMEOUT_RE = re.compile(
+    r"(?:timed?\s*out|deadline[_ -]?exceeded|read timeout|connect timeout|request timeout|超时)",
+    re.IGNORECASE,
+)
+_ACP_CONNECTION_RE = re.compile(
+    r"(?:connection\s*closed|connection\s*reset|connection\s*refused|broken\s*pipe|\beof\b|stream\s*closed|process\s*exited|unexpected\s*exit|server\s*shut(?:ting)?\s*down|backend\s*restart|shutdown_interrupted|socket\s*hang\s*up|terminated|连接中断|服务重启)",
+    re.IGNORECASE,
+)
+
+
+def _redact_acp_error_detail(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = _ACP_ERROR_REDACT_AGY_RE.sub("<internal:agy>", cleaned)
+    cleaned = _ACP_ERROR_REDACT_HOST_RE.sub("<host-path>", cleaned)
+    return cleaned[:400]
+
+
+def classify_acp_error(exc: BaseException | str) -> dict[str, Any]:
+    """Classify an ACP runtime/protocol exception into a user-friendly Chinese error payload."""
+    from app.core.errors import AppError
+
+    raw_parts: list[str] = []
+    app_code: str | None = None
+    app_status: int | None = None
+    app_message: str | None = None
+
+    if isinstance(exc, AppError):
+        app_code = exc.code
+        app_status = exc.status_code
+        app_message = exc.message
+        if exc.code:
+            raw_parts.append(str(exc.code))
+        if exc.message:
+            raw_parts.append(str(exc.message))
+    elif isinstance(exc, BaseException):
+        text = str(exc).strip()
+        if text:
+            raw_parts.append(text)
+        extra_data = getattr(exc, "data", None)
+        if extra_data is not None:
+            raw_parts.append(str(extra_data))
+        cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+        if isinstance(cause, BaseException) and str(cause).strip():
+            raw_parts.append(str(cause).strip())
+    else:
+        text = str(exc or "").strip()
+        if text:
+            raw_parts.append(text)
+
+    combined = " ".join(part for part in raw_parts if part).strip()
+    safe_detail = _redact_acp_error_detail(combined)
+
+    if app_status == 429 or _ACP_RATE_LIMIT_RE.search(combined):
+        return {
+            "code": "acp_rate_limited",
+            "kind": "rate_limit",
+            "message": "当前模型配额受限或触发限流（429），请稍后重试，或切换其他模型继续。",
+            "retryable": True,
+            "raw_detail": safe_detail,
+        }
+
+    if app_status in {401, 403} or _ACP_AUTH_RE.search(combined):
+        return {
+            "code": "acp_auth_required",
+            "kind": "auth",
+            "message": "Antigravity ACP 登录态无效或已过期，请重新检查本机 ACP 登录状态后重试。",
+            "retryable": False,
+            "raw_detail": safe_detail,
+        }
+
+    if isinstance(exc, (ProviderTimeoutError, TimeoutError)) or app_status in {408, 504} or _ACP_TIMEOUT_RE.search(combined):
+        return {
+            "code": "acp_timeout",
+            "kind": "timeout",
+            "message": "模型推理或响应超时，请点击重试继续本次对话。",
+            "retryable": True,
+            "raw_detail": safe_detail,
+        }
+
+    if isinstance(exc, (ConnectionError, BrokenPipeError, EOFError)) or _ACP_CONNECTION_RE.search(combined):
+        return {
+            "code": "acp_connection_closed",
+            "kind": "connection",
+            "message": "与模型服务的连接已中断（可能因网络波动或服务重启），请点击重试一键继续。",
+            "retryable": True,
+            "raw_detail": safe_detail,
+        }
+
+    if isinstance(exc, AppError) and app_message:
+        return {
+            "code": app_code or "acp_stream_failed",
+            "kind": "server" if (app_status or 0) >= 500 else "unknown",
+            "message": _redact_acp_error_detail(app_message),
+            "retryable": (app_status or 500) >= 500,
+            "raw_detail": safe_detail,
+        }
+
+    suffix = f"（{safe_detail[:180]}）" if safe_detail else "。"
+    return {
+        "code": "acp_stream_failed",
+        "kind": "unknown",
+        "message": f"模型生成失败，请稍后重试{suffix}",
+        "retryable": True,
+        "raw_detail": safe_detail,
+    }
 
 
 _build_sanitized_subprocess_env = build_sanitized_subprocess_env
@@ -627,6 +752,21 @@ class _PooledACPSession:
 
 
 @dataclass
+class _StandbyACPProcess:
+    """One pre-initialized idle ``agy acp --stdio`` process ready to adopt the next chat session."""
+
+    cwd: str
+    client: LearnGraphACPClient
+    conn: Any
+    proc: Any
+    cm: Any
+    created_at: float = field(default_factory=time.monotonic)
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+
+@dataclass
 class _BackgroundACPWorker:
     """Resident tool-free ``agy acp --stdio`` worker for lightweight one-shot turns."""
 
@@ -669,6 +809,11 @@ class ACPSessionPool:
         self._bg_workers: list[_BackgroundACPWorker] = []
         self._bg_lock: asyncio.Lock | None = None
         self._bg_semaphore: asyncio.Semaphore | None = None
+        self._standby: _StandbyACPProcess | None = None
+        self._standby_lock: asyncio.Lock | None = None
+        self._prewarm_task: asyncio.Task[Any] | None = None
+        self._active_queues_lock = threading.Lock()
+        self._active_turn_queues: dict[str, tuple[str, queue.Queue[dict[str, Any]]]] = {}
         self._reaper_task: asyncio.Task[Any] | None = None
         self._reaper_interval_seconds = max(
             0.01,
@@ -678,6 +823,7 @@ class ACPSessionPool:
                 else settings.idle_reaper_interval_seconds
             ),
         )
+        self._shutting_down = False
         self._closed = False
 
     def start(self) -> None:
@@ -685,6 +831,7 @@ class ACPSessionPool:
         if self._thread is not None and self._thread.is_alive():
             return
         self._closed = False
+        self._shutting_down = False
         self._loop_ready.clear()
 
         def _runner() -> None:
@@ -693,6 +840,7 @@ class ACPSessionPool:
             self._loop = loop
             self._pool_lock = asyncio.Lock()
             self._bg_lock = asyncio.Lock()
+            self._standby_lock = asyncio.Lock()
             self._bg_semaphore = asyncio.Semaphore(max(1, int(self.settings.bg_concurrency)))
             self._reaper_task = loop.create_task(self._idle_reaper_loop())
             self._loop_ready.set()
@@ -747,6 +895,174 @@ class ACPSessionPool:
         entry = self._sessions.get(chat_session_id)
         return bool(entry is not None and entry.is_alive())
 
+    def has_standby(self) -> bool:
+        standby = self._standby
+        return bool(standby is not None and standby.is_alive())
+
+    async def _destroy_standby_process(self, standby: _StandbyACPProcess) -> None:
+        try:
+            await standby.cm.__aexit__(None, None, None)
+        except Exception:
+            logger.debug("Error closing ACP standby subprocess context", exc_info=True)
+        await _terminate_async_process_group(standby.proc, grace_seconds=2.0)
+        try:
+            shutil.rmtree(standby.cwd, ignore_errors=True)
+        except Exception:
+            pass
+
+    async def _spawn_standby_process(self) -> _StandbyACPProcess:
+        binary = self.settings.resolve_binary_path()
+        if not binary:
+            raise RuntimeError(
+                "Antigravity ACP binary ('agy') was not found. "
+                "Install agy or set LEARNGRAPH_ACP_BINARY."
+            )
+
+        args = ["acp", "--stdio"]
+        if not self.settings.include_default_customizations:
+            args.append("--include-default-customizations=false")
+
+        cwd = tempfile.mkdtemp(prefix="lg-acp-cwd-")
+        env = _build_sanitized_subprocess_env()
+        client = LearnGraphACPClient()
+        cm = _spawn_isolated_agent_process(
+            client,
+            binary,
+            *args,
+            env=env,
+            cwd=cwd,
+            limit=self.settings.subprocess_buffer_limit,
+        )
+        try:
+            conn, proc = await cm.__aenter__()
+            await conn.initialize(
+                protocol_version=acp.PROTOCOL_VERSION,
+                client_capabilities=ClientCapabilities(),
+                client_info=Implementation(
+                    name="learngraph",
+                    title="LearnGraph",
+                    version="0.8.3",
+                ),
+            )
+            return _StandbyACPProcess(
+                cwd=cwd,
+                client=client,
+                conn=conn,
+                proc=proc,
+                cm=cm,
+                created_at=time.monotonic(),
+            )
+        except Exception:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+            shutil.rmtree(cwd, ignore_errors=True)
+            raise
+
+    async def _ensure_standby_async(self) -> bool:
+        """Ensure at most 1 warm idle standby ``agy acp`` process exists when enabled."""
+        if (
+            not self.settings.standby_prewarm_enabled
+            or self._closed
+            or self._shutting_down
+        ):
+            return False
+        if not self.settings.resolve_binary_path():
+            return False
+        if self._standby_lock is None:
+            self._standby_lock = asyncio.Lock()
+        async with self._standby_lock:
+            if self._closed or self._shutting_down:
+                return False
+            existing = self._standby
+            if existing is not None:
+                if existing.is_alive():
+                    return True
+                self._standby = None
+                await self._destroy_standby_process(existing)
+            try:
+                standby = await self._spawn_standby_process()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("ACP standby prewarm failed; will spawn on demand", exc_info=True)
+                return False
+            if self._closed or self._shutting_down:
+                await self._destroy_standby_process(standby)
+                return False
+            self._standby = standby
+            return True
+
+    async def _take_standby_async(self) -> _StandbyACPProcess | None:
+        if self._standby_lock is None:
+            self._standby_lock = asyncio.Lock()
+        async with self._standby_lock:
+            standby = self._standby
+            self._standby = None
+        if standby is None:
+            return None
+        if not standby.is_alive():
+            await self._destroy_standby_process(standby)
+            return None
+        return standby
+
+    def _schedule_prewarm_on_loop(self) -> bool:
+        if (
+            not self.settings.standby_prewarm_enabled
+            or self._closed
+            or self._shutting_down
+            or not self.settings.resolve_binary_path()
+        ):
+            return False
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return False
+
+        def _kick() -> None:
+            if self._closed or self._shutting_down:
+                return
+            if self._standby is not None and self._standby.is_alive():
+                return
+            if self._prewarm_task is not None and not self._prewarm_task.done():
+                return
+            self._prewarm_task = loop.create_task(self._ensure_standby_async())
+
+        try:
+            loop.call_soon_threadsafe(_kick)
+            return True
+        except RuntimeError:
+            return False
+
+    def schedule_prewarm(self) -> bool:
+        """Asynchronously prewarm 1 standby ``agy acp`` process in the background."""
+        if (
+            not self.settings.standby_prewarm_enabled
+            or self._closed
+            or self._shutting_down
+            or not self.settings.resolve_binary_path()
+        ):
+            return False
+        self._ensure_loop()
+        return self._schedule_prewarm_on_loop()
+
+    def prewarm_standby(self, *, timeout: float = 15.0) -> bool:
+        """Synchronously ensure the single warm standby ``agy acp`` process is ready."""
+        if (
+            not self.settings.standby_prewarm_enabled
+            or self._closed
+            or self._shutting_down
+            or not self.settings.resolve_binary_path()
+        ):
+            return False
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(self._ensure_standby_async(), loop)
+        try:
+            return bool(fut.result(timeout=max(0.1, float(timeout))))
+        except Exception:
+            logger.debug("ACP prewarm_standby did not complete", exc_info=True)
+            return False
+
     async def _destroy_background_worker(self, worker: _BackgroundACPWorker) -> None:
         try:
             await worker.cm.__aexit__(None, None, None)
@@ -798,6 +1114,19 @@ class ACPSessionPool:
                 self._bg_workers = remaining
             for worker in stale_workers:
                 await self._destroy_background_worker(worker)
+                evicted += 1
+        if self._standby_lock is not None:
+            stale_standby: _StandbyACPProcess | None = None
+            async with self._standby_lock:
+                standby = self._standby
+                if standby is not None and (
+                    not standby.is_alive()
+                    or (now - standby.created_at) > self.settings.idle_ttl_seconds
+                ):
+                    stale_standby = standby
+                    self._standby = None
+            if stale_standby is not None:
+                await self._destroy_standby_process(stale_standby)
                 evicted += 1
         return evicted
 
@@ -882,6 +1211,49 @@ class ACPSessionPool:
         *,
         attach_mcp: bool = True,
     ) -> _PooledACPSession:
+        standby = await self._take_standby_async()
+        if standby is not None:
+            channel_token = (
+                self.registry.allocate_channel(chat_session_id) if attach_mcp else None
+            )
+            try:
+                mcp_servers: list[HttpMcpServer] = []
+                if attach_mcp and channel_token is not None:
+                    mcp_url = self._mcp_url_provider()
+                    mcp_servers.append(
+                        HttpMcpServer(
+                            name=ACP_MCP_SERVER_NAME,
+                            url=mcp_url,
+                            headers=[HttpHeader(name=ACP_TOKEN_HEADER, value=channel_token)],
+                        )
+                    )
+                new_resp = await standby.conn.new_session(
+                    cwd=standby.cwd,
+                    mcp_servers=mcp_servers,
+                )
+                return _PooledACPSession(
+                    chat_session_id=chat_session_id,
+                    acp_session_id=new_resp.session_id,
+                    channel_token=channel_token,
+                    cwd=standby.cwd,
+                    client=standby.client,
+                    conn=standby.conn,
+                    proc=standby.proc,
+                    cm=standby.cm,
+                    config_options=list(new_resp.config_options or []),
+                    last_used_at=time.monotonic(),
+                    is_new_turn_pending=True,
+                )
+            except Exception:
+                logger.debug(
+                    "Warm ACP standby reuse failed for %s; falling back to fresh spawn",
+                    chat_session_id,
+                    exc_info=True,
+                )
+                if channel_token is not None:
+                    self.registry.release_channel(channel_token)
+                await self._destroy_standby_process(standby)
+
         binary = self.settings.resolve_binary_path()
         if not binary:
             raise RuntimeError(
@@ -1448,6 +1820,8 @@ class ACPSessionPool:
         out_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         turn_id = uuid4().hex
         turn_cancel_event = threading.Event()
+        with self._active_queues_lock:
+            self._active_turn_queues[turn_id] = (chat_session_id, out_queue)
         future = asyncio.run_coroutine_threadsafe(
             self._run_turn_async(
                 chat_session_id=chat_session_id,
@@ -1467,39 +1841,47 @@ class ACPSessionPool:
             loop,
         )
         cancel_sent = False
-        while True:
-            # Drain any side effects pushed synchronously before checking main queue.
-            for side_effect in turn_context.drain_side_effects():
-                yield {"type": "side_effect", "side_effect": side_effect}
-
-            if cancel_check is not None and not cancel_sent and cancel_check():
-                cancel_sent = True
-                turn_cancel_event.set()
-                self._cancel_specific_turn(chat_session_id, turn_id)
-                yield {"type": "cancelled"}
-                break
-
-            try:
-                item = out_queue.get(timeout=poll_interval)
-            except queue.Empty:
-                if future.done():
-                    break
-                continue
-
-            item_type = item.get("type")
-            if item_type == "_done":
-                break
-            if item_type == "_side_effect_wakeup":
-                # Unified wakeup envelope pushed by TurnContext; immediately
-                # drain any queued side effects of any type without leaking it.
+        try:
+            while True:
+                # Drain any side effects pushed synchronously before checking main queue.
                 for side_effect in turn_context.drain_side_effects():
                     yield {"type": "side_effect", "side_effect": side_effect}
-                continue
-            yield item
 
-        # Final side-effect flush.
-        for side_effect in turn_context.drain_side_effects():
-            yield {"type": "side_effect", "side_effect": side_effect}
+                if cancel_check is not None and not cancel_sent and cancel_check():
+                    cancel_sent = True
+                    turn_cancel_event.set()
+                    self._cancel_specific_turn(chat_session_id, turn_id)
+                    yield {"type": "cancelled"}
+                    break
+
+                try:
+                    item = out_queue.get(timeout=poll_interval)
+                except queue.Empty:
+                    if future.done():
+                        break
+                    continue
+
+                item_type = item.get("type")
+                if item_type == "_done":
+                    break
+                if item_type == "shutdown_interrupted":
+                    turn_cancel_event.set()
+                    yield item
+                    break
+                if item_type == "_side_effect_wakeup":
+                    # Unified wakeup envelope pushed by TurnContext; immediately
+                    # drain any queued side effects of any type without leaking it.
+                    for side_effect in turn_context.drain_side_effects():
+                        yield {"type": "side_effect", "side_effect": side_effect}
+                    continue
+                yield item
+
+            # Final side-effect flush.
+            for side_effect in turn_context.drain_side_effects():
+                yield {"type": "side_effect", "side_effect": side_effect}
+        finally:
+            with self._active_queues_lock:
+                self._active_turn_queues.pop(turn_id, None)
 
     async def _run_oneshot_turn_async(
         self,
@@ -1884,6 +2266,19 @@ class ACPSessionPool:
         """Non-blocking cancellation of the active turn on ``chat_session_id``."""
         self.cancel(chat_session_id, version_id=version_id)
 
+    def begin_graceful_shutdown(self, *, reason: str = "server_shutdown") -> int:
+        """Notify all active ACP turns to finalize gracefully as interrupted before teardown."""
+        self._shutting_down = True
+        with self._active_queues_lock:
+            active_items = list(self._active_turn_queues.items())
+        for turn_id, (chat_session_id, out_queue) in active_items:
+            try:
+                out_queue.put_nowait({"type": "shutdown_interrupted", "reason": reason})
+            except Exception:
+                pass
+            self._cancel_specific_turn(chat_session_id, turn_id)
+        return len(active_items)
+
     async def _close_all_async(self) -> None:
         reaper = self._reaper_task
         self._reaper_task = None
@@ -1893,6 +2288,20 @@ class ACPSessionPool:
                 await reaper
             except asyncio.CancelledError:
                 pass
+        prewarm = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm is not None and not prewarm.done():
+            prewarm.cancel()
+            try:
+                await prewarm
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        standby = self._standby
+        self._standby = None
+        if standby is not None:
+            await self._destroy_standby_process(standby)
         entries = list(self._sessions.values())
         self._sessions.clear()
         self._session_locks.clear()
@@ -1908,6 +2317,9 @@ class ACPSessionPool:
 
     async def close_all(self) -> None:
         """Terminate all pooled ACP subprocesses and stop the background event loop."""
+        notified = self.begin_graceful_shutdown(reason="server_shutdown")
+        if notified > 0:
+            await asyncio.sleep(0.05)
         self._closed = True
         loop = self._loop
         thread = self._thread
@@ -1924,4 +2336,5 @@ class ACPSessionPool:
         self._thread = None
         self._pool_lock = None
         self._bg_lock = None
+        self._standby_lock = None
         self._bg_semaphore = None
