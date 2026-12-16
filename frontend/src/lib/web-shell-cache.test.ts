@@ -59,7 +59,7 @@ describe('web-shell-cache', () => {
     expect(third).toBe(registration)
     expect(register).toHaveBeenCalledTimes(1)
     expect(register).toHaveBeenCalledWith(
-      '/learngraph-sw.js?v=2026-12-16-ios-pwa-v7',
+      '/learngraph-sw.js?v=2026-12-16-ios-pwa-v8',
       { scope: '/', updateViaCache: 'none' },
     )
     expect(update).toHaveBeenCalledTimes(2)
@@ -104,7 +104,7 @@ describe('web-shell-cache', () => {
     })
 
     await registerWebShellCache()
-    sw.controller = { scriptURL: 'https://example.com/learngraph-sw.js?v=2026-12-16-ios-pwa-v7' }
+    sw.controller = { scriptURL: 'https://example.com/learngraph-sw.js?v=2026-12-16-ios-pwa-v8' }
     sw.dispatchEvent(new Event('controllerchange'))
     expect(reload).toHaveBeenCalledTimes(1)
 
@@ -132,7 +132,7 @@ describe('web-shell-cache', () => {
     })
 
     await registerWebShellCache()
-    sw.controller = { scriptURL: 'https://example.com/learngraph-sw.js?v=2026-12-16-ios-pwa-v7' }
+    sw.controller = { scriptURL: 'https://example.com/learngraph-sw.js?v=2026-12-16-ios-pwa-v8' }
     sw.dispatchEvent(new Event('controllerchange'))
     expect(reload).not.toHaveBeenCalled()
   })

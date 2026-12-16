@@ -1,5 +1,5 @@
 const CACHE_SCRIPT = '/learngraph-sw.js'
-const CACHE_BUSTER = '2026-12-16-ios-pwa-v7'
+const CACHE_BUSTER = '2026-12-16-ios-pwa-v8'
 const RELOAD_GUARD_KEY = 'lg:sw-controllerchange-reloaded'
 
 let registrationPromise: Promise<ServiceWorkerRegistration | null> | null = null

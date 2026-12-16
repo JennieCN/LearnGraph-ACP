@@ -230,6 +230,8 @@ import {
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
 import { useConversationScrollController } from "@/features/chat/use-conversation-scroll-controller";
+import { useStreamWakeLock } from "@/features/chat/use-stream-wake-lock";
+import { clearLastWorkspaceRouteIfMatches } from "@/lib/pwa-route-restore";
 import {
   shouldCommitVoiceRender,
   voiceRenderStartsSession,
@@ -3012,6 +3014,7 @@ export function ChatCanvasPage() {
   // Keep the mounted row when SSE hands its temporary id over to history.
   const optimisticRowKeys = useRef(new Map<string, string>());
   const [status, setStatus] = useState<ChatStatus>("ready");
+  useStreamWakeLock(status === "streaming");
   const [streamConnectionNotice, setStreamConnectionNotice] =
     useState<StreamConnectionNotice | null>(null);
   const [selectionMenu, setSelectionMenu] = useState<TextSelectionMenu | null>(null);
@@ -3954,6 +3957,7 @@ export function ChatCanvasPage() {
           setLocalMessages(current => current.filter(item => item.session_id !== sessionId));
           setHistoryHasMoreBefore(false);
           setHistoryTotalCount(0);
+          clearLastWorkspaceRouteIfMatches(workspaceId, `/w/${workspaceId}/chat/${sessionId}`);
         }
         throw error;
       }
@@ -3977,6 +3981,16 @@ export function ChatCanvasPage() {
     gcTime: 15_000,
   });
   const sessions = useSessionNeighborhood(workspaceId, sessionId);
+  useEffect(() => {
+    if (
+      sessionId !== "new" &&
+      sessions.isError &&
+      sessions.error instanceof ApiError &&
+      (sessions.error.status === 403 || sessions.error.status === 404)
+    ) {
+      clearLastWorkspaceRouteIfMatches(workspaceId, `/w/${workspaceId}/chat/${sessionId}`);
+    }
+  }, [sessionId, sessions.error, sessions.isError, workspaceId]);
 
   // Reset older-page cursor state when the active session changes.
   useEffect(() => {

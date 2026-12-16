@@ -3,6 +3,7 @@ import { skipToken, useInfiniteQuery, useQuery, useQueryClient, type InfiniteDat
 import { getSession, listSessionPage, type SessionPage, type SessionPageParam, type SessionScope, type SessionSummary } from '@/api/session-browser'
 import type { Session } from '@/types/sessions'
 import { workspaceQueryKey } from './query-keys'
+import { clearLastWorkspaceRouteIfMatches } from './pwa-route-restore'
 
 export const sessionDetailKey = (workspaceId: string, id: string) => workspaceQueryKey(workspaceId, 'sessions', 'detail', id)
 export const sessionBrowserKey = (workspaceId: string) => workspaceQueryKey(workspaceId, 'sessions', 'browser')
@@ -121,6 +122,7 @@ export function removeSessionsFromCaches(client: QueryClient, workspaceId: strin
   if (!removed.size) return
   for (const id of removed) {
     client.removeQueries({ queryKey: sessionDetailKey(workspaceId, id), exact: true })
+    clearLastWorkspaceRouteIfMatches(workspaceId, `/w/${workspaceId}/chat/${id}`)
   }
   client.setQueryData<Session[]>(workspaceQueryKey(workspaceId, 'sessions'), previous =>
     previous?.filter(item => !removed.has(item.id)))

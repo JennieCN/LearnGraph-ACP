@@ -3,6 +3,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { workspaceQueryPrefix } from "@/lib/query-keys";
 import { cancelSessionRefresh } from "@/lib/session-refresh";
 import { clearPersistedQueryCache } from "@/lib/query-persistence";
+import { clearLastWorkspaceRoute, clearSavedScrollPositions } from "@/lib/pwa-route-restore";
 
 let activeQueryClient: QueryClient | null = null;
 let authInvalidated: (() => void) | null = null;
@@ -37,6 +38,8 @@ export async function clearWorkspaceClientState(workspaceId: string) {
 
 export async function clearAuthenticatedClientState() {
   clearPersistedQueryCache({ all: true });
+  clearLastWorkspaceRoute();
+  clearSavedScrollPositions();
   if (!activeQueryClient) return;
   cancelSessionRefresh(activeQueryClient);
   await activeQueryClient.cancelQueries();

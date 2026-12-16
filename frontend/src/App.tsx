@@ -1,5 +1,5 @@
 import { legacySettingsRoutes } from '@/components/shared/settings-nav-data'
-import { Suspense } from 'react'
+import { Suspense, useEffect } from 'react'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { createBrowserRouter, RouterProvider, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { ProductMark } from '@/components/shared/product-mark'
@@ -19,6 +19,11 @@ import { registerAuthQueryClient } from '@/lib/auth-query-cache'
 import { lazyWithRetry } from '@/lib/lazy-with-retry'
 import { offlineOutbox } from '@/lib/offline-outbox'
 import { hydratePersistedQueryCache, startPersistedQueryCache } from '@/lib/query-persistence'
+import {
+  clearLastWorkspaceRouteIfMatches,
+  MobileRetentionBridge,
+  resolveRootRedirectTarget,
+} from '@/lib/pwa-route-restore'
 import { VoiceSessionProvider } from '@/features/voice/voice-session-controller'
 import { useExperimentalFeatures } from '@/features/settings/use-experimental-features'
 import { useI18n } from '@/lib/i18n'
@@ -93,17 +98,19 @@ startPersistedQueryCache(queryClient)
 registerAuthQueryClient(queryClient)
 offlineOutbox.bindQueryClient(queryClient)
 
-function RootRedirect() {
+export function RootRedirect() {
   const auth = useAuth()
   if (!auth.authenticated && auth.restoring) {
     return <RouteLoading />
   }
-  if (auth.mustChangePassword) {
-    return <Navigate replace to="/auth/change-password" />
-  }
-  // New visitors should land in a blank conversation; the LearnGraph mark in
-  // the sidebar remains the explicit link back to the workspace dashboard.
-  return <Navigate replace to={auth.authenticated ? `/w/${auth.workspaceId}/chat/new` : '/auth/login'} />
+  // Desktop non-PWA visitors always land in a blank conversation; mobile /
+  // standalone PWA resumes the last valid workspace route when available.
+  const target = resolveRootRedirectTarget({
+    authenticated: auth.authenticated,
+    workspaceId: auth.workspaceId,
+    mustChangePassword: auth.mustChangePassword,
+  })
+  return <Navigate replace to={target} />
 }
 
 function GoalModeRedirect() {
@@ -126,6 +133,11 @@ function NotFound() {
   const { tx } = useI18n()
   const auth = useAuth()
   const location = useLocation()
+  useEffect(() => {
+    if (auth.workspaceId) {
+      clearLastWorkspaceRouteIfMatches(auth.workspaceId, location.pathname)
+    }
+  }, [auth.workspaceId, location.pathname])
   return (
     <main className="not-found grid min-h-svh place-items-center p-6"><div className="max-w-lg text-center"><ProductMark className="mx-auto size-12" /><h1 className="mt-5 text-2xl font-semibold">{tx('页面不存在', 'Page not found')}</h1><p className="mt-2 text-sm leading-6 text-muted-foreground">{tx('没有找到', 'Could not find')} <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{location.pathname}</code>{tx('。它可能属于尚未启用的扩展。', '. It may belong to an extension that is not enabled yet.')}</p><Button asChild className="mt-5"><a href={auth.authenticated ? `/w/${auth.workspaceId}/chat/new` : '/auth/login'}>{tx('返回 LearnGraph', 'Back to LearnGraph')}</a></Button></div></main>
   )
@@ -167,7 +179,7 @@ function LegacySettingsRedirect({ target }: { target: string }) {
 
 function AppRoutes() {
   return (
-    <RouteErrorBoundary><Suspense fallback={<RouteLoading />}><Routes>
+    <RouteErrorBoundary><MobileRetentionBridge queryClient={queryClient} /><Suspense fallback={<RouteLoading />}><Routes>
       <Route element={<RootRedirect />} path="/" />
       <Route element={<LoginPage />} path="/auth/login" />
       <Route element={<ChangePasswordPage />} path="/auth/change-password" />

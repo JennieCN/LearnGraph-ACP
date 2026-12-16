@@ -253,6 +253,26 @@ export function hydratePersistedQueryCache(queryClient: QueryClient): void {
   }
 }
 
+const activeFlushers = new WeakMap<QueryClient, () => void>();
+let lastStartedQueryClient: QueryClient | null = null;
+
+/**
+ * Synchronously flush the persisted React Query cache to storage right now,
+ * cancelling any pending debounced write timer. Useful on mobile/PWA background
+ * transitions (`visibilitychange === 'hidden'` / `pagehide`) before iOS Jetsam
+ * can suspend or evict the WebView.
+ */
+export function flushPersistedQueryCacheNow(queryClient?: QueryClient): void {
+  const target = queryClient ?? lastStartedQueryClient;
+  if (!target) return;
+  const flusher = activeFlushers.get(target);
+  if (flusher) {
+    flusher();
+    return;
+  }
+  persistQueryCache(target);
+}
+
 /**
  * Subscribe once to cache changes and write a debounced snapshot. The caller
  * owns the returned cleanup function (the app normally lives for the whole
@@ -280,6 +300,9 @@ export function startPersistedQueryCache(queryClient: QueryClient): () => void {
     }, WRITE_DELAY_MS);
   };
 
+  activeFlushers.set(queryClient, flush);
+  lastStartedQueryClient = queryClient;
+
   const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
     if (event.query.queryKey[2] === "paper-search-ui") return;
     if (
@@ -294,6 +317,12 @@ export function startPersistedQueryCache(queryClient: QueryClient): () => void {
 
   return () => {
     stopped = true;
+    if (activeFlushers.get(queryClient) === flush) {
+      activeFlushers.delete(queryClient);
+    }
+    if (lastStartedQueryClient === queryClient) {
+      lastStartedQueryClient = null;
+    }
     unsubscribe();
     window.removeEventListener("pagehide", flush);
     window.removeEventListener("beforeunload", flush);

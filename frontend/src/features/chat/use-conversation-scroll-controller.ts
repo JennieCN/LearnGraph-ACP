@@ -729,14 +729,57 @@ export function useConversationScrollController(): ConversationScrollController 
       if (!detail?.messageId) return;
       scrollMessageIntoView(detail.messageId, detail.block);
     };
+    const onConversationRestoreScroll = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          scrollTop?: number;
+          smooth?: boolean;
+        }>
+      ).detail;
+      const top = detail?.scrollTop;
+      if (typeof top !== "number" || !Number.isFinite(top) || top < 0) return;
+      const element = scrollElementRef.current;
+      if (!element) return;
+      event.preventDefault();
+      setMode("MANUAL_READING");
+      setHasNewContent(false);
+      const next = clamp(top, 0, maxScrollTop(element));
+      markProgrammaticScroll(next);
+      if (detail?.smooth && typeof element.scrollTo === "function") {
+        try {
+          element.scrollTo({ top: next, behavior: "smooth" });
+        } catch {
+          element.scrollTop = next;
+        }
+      } else {
+        element.scrollTop = next;
+      }
+      lastScrollTopRef.current = next;
+      refreshAtBottom();
+      window.requestAnimationFrame(adoptManualAnchor);
+    };
     window.addEventListener("learngraph:conversation-jump", onConversationJump);
+    window.addEventListener(
+      "learngraph:conversation-restore-scroll",
+      onConversationRestoreScroll,
+    );
     return () => {
       window.removeEventListener(
         "learngraph:conversation-jump",
         onConversationJump,
       );
+      window.removeEventListener(
+        "learngraph:conversation-restore-scroll",
+        onConversationRestoreScroll,
+      );
     };
-  }, [scrollMessageIntoView]);
+  }, [
+    adoptManualAnchor,
+    markProgrammaticScroll,
+    refreshAtBottom,
+    scrollMessageIntoView,
+    setMode,
+  ]);
 
   useEffect(
     () => () => {

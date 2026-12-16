@@ -5,6 +5,7 @@ import { authStore } from "@/api/auth-store";
 
 import {
   clearPersistedQueryCache,
+  flushPersistedQueryCacheNow,
   hydratePersistedQueryCache,
   startPersistedQueryCache,
 } from "./query-persistence";
@@ -136,5 +137,31 @@ describe("query persistence", () => {
     expect(
       restored.getQueryData(["workspace", "workspace-cache", "messages", "s1"]),
     ).toBeUndefined();
+  });
+
+  it("flushes the persisted cache synchronously before the debounce timer fires", () => {
+    const source = new QueryClient();
+    const stop = startPersistedQueryCache(source);
+    const write = vi.spyOn(Storage.prototype, "setItem");
+
+    source.setQueryData(["workspace", "workspace-cache", "messages", "s-now"], [
+      { id: "m-now", content: "immediate flush" },
+    ]);
+    // Debounce has not elapsed yet
+    expect(write).not.toHaveBeenCalled();
+
+    flushPersistedQueryCacheNow(source);
+    expect(write).toHaveBeenCalledTimes(1);
+
+    // Advancing past the original debounce window should not double-write.
+    vi.advanceTimersByTime(1000);
+    expect(write).toHaveBeenCalledTimes(1);
+    stop();
+
+    const restored = new QueryClient();
+    hydratePersistedQueryCache(restored);
+    expect(
+      restored.getQueryData(["workspace", "workspace-cache", "messages", "s-now"]),
+    ).toEqual([{ id: "m-now", content: "immediate flush" }]);
   });
 });
