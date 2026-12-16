@@ -228,6 +228,57 @@ describe("installIosViewportGuard & resetRootWindowScroll", () => {
     }
   });
 
+  it("never keeps a permanent non-passive touchmove listener during normal vertical chat scrolling", () => {
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(max-width: 767px)",
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+    }));
+
+    const addSpy = vi.spyOn(document, "addEventListener");
+    const removeSpy = vi.spyOn(document, "removeEventListener");
+
+    const cleanup = installIosViewportGuard();
+    try {
+      // No permanent touchmove listener registered on install.
+      const installTouchMoves = addSpy.mock.calls.filter(([type]) => type === "touchmove");
+      expect(installTouchMoves).toHaveLength(0);
+
+      // Touching inside the conversation scroller must never attach touchmove.
+      const scroller = document.createElement("div");
+      scroller.setAttribute("data-conversation-scroll", "true");
+      const para = document.createElement("p");
+      scroller.appendChild(para);
+      document.body.appendChild(scroller);
+
+      para.dispatchEvent(
+        makeTouchEvent("touchstart", [{ identifier: 10, clientX: 180, clientY: 420 }]),
+      );
+      expect(addSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(0);
+      para.dispatchEvent(
+        makeTouchEvent("touchmove", [{ identifier: 10, clientX: 180, clientY: 260 }]),
+      );
+      para.dispatchEvent(makeTouchEvent("touchend", []));
+      expect(addSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(0);
+
+      // Touching fixed chrome attaches scoped touchmove and removes it on touchend.
+      const topbar = document.createElement("header");
+      topbar.className = "workspace-topbar";
+      document.body.appendChild(topbar);
+      topbar.dispatchEvent(
+        makeTouchEvent("touchstart", [{ identifier: 11, clientX: 160, clientY: 20 }]),
+      );
+      expect(addSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(1);
+      topbar.dispatchEvent(makeTouchEvent("touchend", []));
+      expect(removeSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("syncs --visual-viewport-height and --visual-viewport-bottom-inset on mobile without adding offsetTop", () => {
     const originalVisualViewport = window.visualViewport;
     const originalInnerHeight = window.innerHeight;

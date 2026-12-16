@@ -173,13 +173,37 @@ export function RouteMotion({
     transitionKind !== "tab" &&
     transitionKind !== "none";
 
+  const internalRef = useRef<HTMLDivElement | null>(null);
+  const assignRef = (node: HTMLDivElement | null) => {
+    internalRef.current = node;
+    if (contentRef) {
+      contentRef.current = node;
+    }
+  };
+
+  useEffect(() => {
+    const node = internalRef.current;
+    if (!node || !shouldAnimate) return;
+    const clearAnimationLayer = (event: AnimationEvent) => {
+      if (event.target !== node) return;
+      // Release animation/compositing layer once push/pop/enter finishes so
+      // iOS Safari never keeps a huge transformed texture over the chat scroll.
+      node.removeAttribute("data-route-animate");
+      node.style.willChange = "auto";
+    };
+    node.addEventListener("animationend", clearAnimationLayer);
+    return () => {
+      node.removeEventListener("animationend", clearAnimationLayer);
+    };
+  }, [routeKey, shouldAnimate]);
+
   return (
     <div
       className="workspace-route-motion"
       data-route-animate={shouldAnimate ? "true" : undefined}
       data-route-transition={hasNavigatedRef.current ? transitionKind : undefined}
       key={routeKey}
-      ref={contentRef}
+      ref={assignRef}
     >
       {children}
     </div>

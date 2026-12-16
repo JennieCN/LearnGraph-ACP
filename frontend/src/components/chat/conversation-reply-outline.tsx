@@ -24,6 +24,11 @@ export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
   const [active, setActive] = useState<HTMLElement>();
   const [expanded, setExpanded] = useState(false);
   const [topbarActionsHost, setTopbarActionsHost] = useState<HTMLElement | null>(null);
+  const isPhoneRef = useRef(isPhone);
+  isPhoneRef.current = isPhone;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const refreshActiveRef = useRef<(() => void) | null>(null);
 
   useLayoutEffect(() => {
     const host = layer.current;
@@ -133,11 +138,16 @@ export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
         setHeadings(previous => sameHeadings(previous, next) ? previous : next);
         if (next.length === 0) setExpanded(false);
       }
-      let chapter = found[0]?.target;
-      for (const { target } of found) {
-        if (target.getBoundingClientRect().top <= readingLine) chapter = target;
+      // On phone (< 768px) while the outline sheet is closed, only the icon's
+      // presence (`headings.length > 0`) is visible — skip per-heading
+      // getBoundingClientRect() + setActive re-renders on every scroll frame.
+      if (!isPhoneRef.current || expandedRef.current) {
+        let chapter = found[0]?.target;
+        for (const { target } of found) {
+          if (target.getBoundingClientRect().top <= readingLine) chapter = target;
+        }
+        setActive(previous => (previous === chapter ? previous : chapter));
       }
-      setActive(chapter);
 
       // Strict read-then-write separation: only touch CSS custom properties on
       // initial mount or resize/ResizeObserver, never during scroll frames, and
@@ -154,6 +164,17 @@ export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
       }
     };
 
+    refreshActiveRef.current = () => {
+      if (!found.length) return;
+      const scrollBox = scroll.getBoundingClientRect();
+      const top = scrollBox.top + scroll.clientTop;
+      const readingLine = top + Math.max(minReadingOffset, cachedToolbarBottom + 58);
+      let chapter = found[0]?.target;
+      for (const { target } of found) {
+        if (target.getBoundingClientRect().top <= readingLine) chapter = target;
+      }
+      setActive(previous => (previous === chapter ? previous : chapter));
+    };
     const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => {
       layoutDirty = true;
       if (headingCount === 2) dirty = true;
@@ -171,10 +192,17 @@ export function ConversationReplyOutline({ sessionId }: { sessionId: string }) {
       scroll.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", updateHeadings);
       cancelAnimationFrame(frame);
+      refreshActiveRef.current = null;
       scroller.current = null;
       setTopbarActionsHost(null);
     };
   }, [sessionId]);
+
+  useLayoutEffect(() => {
+    if (isPhone && expanded) {
+      refreshActiveRef.current?.();
+    }
+  }, [isPhone, expanded]);
 
   if (isPhone) {
     const baseLevel = headings.length > 0 ? Math.min(...headings.map(item => item.level)) : 1;

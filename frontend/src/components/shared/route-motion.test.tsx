@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter, Outlet, RouterProvider, useParams } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -205,9 +205,15 @@ describe("route motion transitions (phone < 768px Paradigm A)", () => {
     await act(async () => {
       await router.navigate("/w/one/chat/sess-1");
     });
-    const pushEl = screen.getByRole("textbox").closest(".workspace-route-motion")!;
+    const pushEl = screen.getByRole("textbox").closest(".workspace-route-motion") as HTMLElement;
     expect(pushEl).toHaveAttribute("data-route-transition", "push");
     expect(pushEl).toHaveAttribute("data-route-animate", "true");
+
+    // Finishing the push animation clears data-route-animate so iOS Safari
+    // releases any compositing layer immediately.
+    fireEvent.animationEnd(pushEl);
+    expect(pushEl).not.toHaveAttribute("data-route-animate");
+    expect(pushEl.style.willChange).toBe("auto");
 
     markMobileBackNavigation();
     await act(async () => {

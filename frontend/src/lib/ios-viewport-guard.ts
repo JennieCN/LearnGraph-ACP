@@ -190,9 +190,30 @@ function findTouch(list: TouchList, identifier: number): Touch | null {
   return null;
 }
 
+function isLockedChromeTouchStart(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target.closest(EXEMPT_INTERACTIVE_SELECTOR)) return false;
+  const textarea = target.closest("textarea");
+  if (
+    textarea instanceof HTMLTextAreaElement &&
+    textarea.scrollHeight > textarea.clientHeight + OVERFLOW_TOLERANCE_PX
+  ) {
+    return false;
+  }
+  return Boolean(target.closest(LOCKED_CHROME_SELECTOR));
+}
+
 /**
  * Installs mobile root-viewport overscroll protection on `document` & `window`.
  * Inactive on desktop (`>= 1024px`) and non-PWA tablet (`768px-1023px`).
+ *
+ * Performance contract (iOS WebKit compositor scrolling):
+ * - NEVER keeps a permanent `{ passive: false }` `touchmove` listener on
+ *   `document` (which forces WebKit onto synchronous main-thread scrolling for
+ *   every frame of every scroll container).
+ * - Dynamically attaches `{ passive: false }` `touchmove` ONLY for the lifespan
+ *   of a touch that actually started on a locked non-scrolling chrome surface,
+ *   and removes it immediately on `touchend` / `touchcancel`.
  */
 export function installIosViewportGuard(): () => void {
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -201,7 +222,20 @@ export function installIosViewportGuard(): () => void {
 
   let active = isViewportGuardActive();
   let track: TouchTrack | null = null;
+  let touchMoveBound = false;
   let viewportFrame = 0;
+
+  const unbindTouchMove = () => {
+    if (!touchMoveBound) return;
+    touchMoveBound = false;
+    document.removeEventListener("touchmove", onTouchMove);
+  };
+
+  const bindTouchMove = () => {
+    if (touchMoveBound) return;
+    touchMoveBound = true;
+    document.addEventListener("touchmove", onTouchMove, { passive: false });
+  };
 
   const scheduleViewportSync = () => {
     if (viewportFrame) return;
@@ -216,6 +250,7 @@ export function installIosViewportGuard(): () => void {
     syncMobileVisualViewportVars();
     if (!active) {
       track = null;
+      unbindTouchMove();
       return;
     }
     resetRootWindowScroll();
@@ -223,8 +258,9 @@ export function installIosViewportGuard(): () => void {
 
   const onTouchStart = (event: TouchEvent) => {
     if (!active) return;
-    if (event.touches.length !== 1) {
+    if (event.touches.length !== 1 || !isLockedChromeTouchStart(event.target)) {
       track = null;
+      unbindTouchMove();
       return;
     }
     const touch = event.touches[0];
@@ -236,12 +272,14 @@ export function installIosViewportGuard(): () => void {
       lastX: touch.clientX,
       lastY: touch.clientY,
     };
+    bindTouchMove();
   };
 
   const onTouchMove = (event: TouchEvent) => {
     if (!active || !track || event.defaultPrevented) return;
     if (event.touches.length !== 1) {
       track = null;
+      unbindTouchMove();
       return;
     }
     const touch = findTouch(event.touches, track.identifier);
@@ -269,9 +307,13 @@ export function installIosViewportGuard(): () => void {
   };
 
   const onTouchFinish = (event: TouchEvent) => {
-    if (!track) return;
+    if (!track) {
+      unbindTouchMove();
+      return;
+    }
     if (!findTouch(event.touches, track.identifier)) {
       track = null;
+      unbindTouchMove();
     }
   };
 
@@ -294,7 +336,6 @@ export function installIosViewportGuard(): () => void {
   const unbindTablet = bindMedia(standaloneTabletMedia);
 
   document.addEventListener("touchstart", onTouchStart, { passive: true });
-  document.addEventListener("touchmove", onTouchMove, { passive: false });
   document.addEventListener("touchend", onTouchFinish, { passive: true });
   document.addEventListener("touchcancel", onTouchFinish, { passive: true });
   window.addEventListener("scroll", onWindowScroll, { passive: true });
@@ -308,7 +349,7 @@ export function installIosViewportGuard(): () => void {
     unbindPhone();
     unbindTablet();
     document.removeEventListener("touchstart", onTouchStart);
-    document.removeEventListener("touchmove", onTouchMove);
+    unbindTouchMove();
     document.removeEventListener("touchend", onTouchFinish);
     document.removeEventListener("touchcancel", onTouchFinish);
     window.removeEventListener("scroll", onWindowScroll);

@@ -371,6 +371,50 @@ describe("真·整页跟手左缘右滑返回", () => {
     });
     expect(onEdgeBack).not.toHaveBeenCalled();
   });
+
+  it("普通中部纵滑绝不注册全局 passive:false touchmove，仅左缘起手按需挂载并在纵滑/松手后立即解绑", () => {
+    mockPhoneMatchMedia(true);
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+
+    function Harness() {
+      useMobileDrawerDrag({
+        leftAvailable: false,
+        rightAvailable: false,
+        onCommit: vi.fn(),
+        edgeBackEnabled: true,
+        onEdgeBack: vi.fn(),
+      });
+      return <main className="workspace-main" data-testid="page-main" />;
+    }
+
+    const view = render(<Harness />);
+    const main = view.getByTestId("page-main");
+
+    // Mount 时不常驻 touchmove
+    expect(addSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(0);
+
+    // 屏幕中部起手（clientX = 180 > 28）：不挂 touchmove，保证 WebKit 异步合成滚动
+    act(() => {
+      touch("touchstart", main, [{ identifier: 51, clientX: 180, clientY: 400 }]);
+      touch("touchmove", main, [{ identifier: 51, clientX: 180, clientY: 220 }]);
+      touch("touchend", main, [], [{ identifier: 51, clientX: 180, clientY: 220 }]);
+    });
+    expect(addSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(0);
+
+    // 左缘起手（clientX = 12 <= 28）但转为纵向滑动：挂载后立刻在轴向判死时解绑
+    act(() => {
+      touch("touchstart", main, [{ identifier: 52, clientX: 12, clientY: 400 }]);
+    });
+    expect(addSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(1);
+    act(() => {
+      touch("touchmove", main, [{ identifier: 52, clientX: 14, clientY: 360 }]);
+    });
+    expect(removeSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(1);
+    act(() => {
+      touch("touchend", main, [], [{ identifier: 52, clientX: 14, clientY: 360 }]);
+    });
+  });
 });
 
 describe("useMobilePullToRefresh 实体阻尼下拉刷新", () => {

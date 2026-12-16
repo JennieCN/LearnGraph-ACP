@@ -63,10 +63,26 @@
   margin-block: 0;
 }
 /* Skip offscreen layout/paint for settled long-answer markdown blocks (e.g.
-   dense KaTeX paragraphs/tables). Never apply while a message is streaming. */
+   dense KaTeX paragraphs/tables). Never apply while a message is streaming.
+   Disabled on phones (< 768px) and iOS WebKit where nested content-visibility
+   on flex children clips text / leaves blank blocks and stutters scrolling. */
 .is-assistant:not([data-streaming="true"]) [data-message-content] .answer-markdown-flow > * {
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
+}
+@media (max-width: 767px) {
+  .is-assistant:not([data-streaming="true"]) [data-message-content] .answer-markdown-flow > * {
+    content-visibility: visible !important;
+    contain: none !important;
+    contain-intrinsic-size: auto none !important;
+  }
+}
+@supports (-webkit-touch-callout: none) {
+  .is-assistant:not([data-streaming="true"]) [data-message-content] .answer-markdown-flow > * {
+    content-visibility: visible !important;
+    contain: none !important;
+    contain-intrinsic-size: auto none !important;
+  }
 }
 .is-assistant [data-message-content] .answer-flow :is(
   .answer-markdown-flow > :is(h1,h2,h3,h4):not(:first-child),

@@ -567,6 +567,22 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
   useEffect(() => {
     let track: GestureTrack | null = null;
     let cancelEdgeBackSettle: (() => void) | null = null;
+    let touchMoveBound = false;
+
+    const unbindTouchMove = () => {
+      if (!touchMoveBound) return;
+      touchMoveBound = false;
+      window.removeEventListener("touchmove", onTouchMove, { capture: true });
+    };
+
+    const bindTouchMove = () => {
+      if (touchMoveBound) return;
+      touchMoveBound = true;
+      window.addEventListener("touchmove", onTouchMove, {
+        capture: true,
+        passive: false,
+      });
+    };
 
     const findTouch = (list: TouchList, identifier: number) => {
       for (let index = 0; index < list.length; index += 1) {
@@ -620,6 +636,32 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       return false;
     };
 
+    /**
+     * Only attach a non-passive `touchmove` listener when the touch starts in an
+     * eligible edge/drawer zone. Normal center-screen vertical scrolling never
+     * registers a `{ passive: false }` `touchmove` listener on `window`, keeping
+     * iOS WebKit's 60/120fps asynchronous scroll compositor fully active.
+     */
+    const isTouchStartEligible = (target: Element, startX: number): boolean => {
+      if (target.closest(".mobile-bottom-sheet__panel")) return false;
+      const { edgeBackEnabled, onEdgeBack, leftAvailable, rightAvailable } = latest.current;
+      const fromLeftEdge = startX <= EDGE_BACK_START_MAX_X;
+      if (isPhoneViewport()) {
+        return Boolean(edgeBackEnabled && onEdgeBack && fromLeftEdge);
+      }
+      const surfaceElement = target.closest(`[${SURFACE_ATTR}]`);
+      const surface = (surfaceElement?.getAttribute(SURFACE_ATTR) ??
+        "canvas") as DrawerSurface;
+      if (surface === "nav") return leftAvailable;
+      if (surface === "graph") return rightAvailable;
+      if (fromLeftEdge && (leftAvailable || (edgeBackEnabled && Boolean(onEdgeBack)))) {
+        return true;
+      }
+      const viewportW = window.innerWidth || 0;
+      const fromRightEdge = viewportW > 0 && viewportW - startX <= EDGE_BACK_START_MAX_X;
+      return Boolean(rightAvailable && fromRightEdge);
+    };
+
     const onTouchStart = (event: TouchEvent) => {
       if (event.touches.length !== 1) return;
       if (cancelEdgeBackSettle) {
@@ -628,10 +670,15 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       if (track) {
         if (findTouch(event.touches, track.identifier)) return;
         track = null;
+        unbindTouchMove();
       }
       const target = event.target;
       const touch = event.touches[0];
       if (!touch || !(target instanceof Element)) return;
+      if (!isTouchStartEligible(target, touch.clientX)) {
+        unbindTouchMove();
+        return;
+      }
       flushPendingCommit();
       const now = performance.now();
       track = {
@@ -648,6 +695,7 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
         samples: [{ pos: touch.clientX, time: now }],
         pageTarget: null,
       };
+      bindTouchMove();
     };
 
     const onTouchMove = (event: TouchEvent) => {
@@ -659,12 +707,13 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       const now = performance.now();
 
       if (track.axis === "pending") {
-        // 纵向先动：让位给原生垂直滚动，立即作废。
+        // 纵向先动：让位给原生垂直滚动，立即作废并解绑非被动 touchmove。
         if (
           Math.abs(dy) >= GESTURE_LOCK_DISTANCE_PX &&
           Math.abs(dy) >= Math.abs(dx)
         ) {
           track.axis = "dead";
+          unbindTouchMove();
           return;
         }
         if (Math.abs(dx) <= GESTURE_LOCK_DISTANCE_PX) return;
@@ -673,6 +722,7 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
 
         if (isBlockedByOverlayOrSelection()) {
           track.axis = "dead";
+          unbindTouchMove();
           return;
         }
 
@@ -683,6 +733,7 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
         // 非模态 MobileBottomSheet（如 PDF AI 伴读）内操作不得误触发整页边缘返回
         if (track.target.closest(".mobile-bottom-sheet__panel")) {
           track.axis = "dead";
+          unbindTouchMove();
           return;
         }
 
@@ -709,12 +760,14 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
 
         if (shouldIgnoreDrawerSwipe(track.target)) {
           track.axis = "dead";
+          unbindTouchMove();
           return;
         }
 
         const resolved = resolveTabletDrawerDrag(surface, dx, track.startX);
         if (!resolved) {
           track.axis = "dead";
+          unbindTouchMove();
           return;
         }
         track.axis = "horizontal";
@@ -747,10 +800,14 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
     };
 
     const onTouchFinish = (event: TouchEvent) => {
-      if (!track) return;
+      if (!track) {
+        unbindTouchMove();
+        return;
+      }
       if (findTouch(event.touches, track.identifier)) return;
       const gesture = track;
       track = null;
+      unbindTouchMove();
 
       if (gesture.axis === "edge-back") {
         const vx = computeVelocityPxPerMs(gesture.samples);
@@ -832,10 +889,6 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       capture: true,
       passive: true,
     });
-    window.addEventListener("touchmove", onTouchMove, {
-      capture: true,
-      passive: false,
-    });
     window.addEventListener("touchend", onTouchFinish, {
       capture: true,
       passive: true,
@@ -846,7 +899,7 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
     });
     return () => {
       window.removeEventListener("touchstart", onTouchStart, { capture: true });
-      window.removeEventListener("touchmove", onTouchMove, { capture: true });
+      unbindTouchMove();
       window.removeEventListener("touchend", onTouchFinish, { capture: true });
       window.removeEventListener("touchcancel", onTouchFinish, { capture: true });
       if (cancelEdgeBackSettle) {

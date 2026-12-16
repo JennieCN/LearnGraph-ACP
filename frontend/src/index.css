@@ -2501,7 +2501,15 @@ body.is-resizing .workspace-resizer {
 .context-references-list > .message-attachment--image {
   width: min(180px, 100%);
 }
-.message-content .katex-display, .message-response .katex-display { overflow-x: auto; overflow-y: hidden; padding: 6px 0; }
+.message-content .katex-display,
+.message-response .katex-display,
+[data-message-content] .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px 0;
+}
 
 /* Keep fenced code visually continuous and preserve its language while scrolling. */
 /* Limit fallback/streaming code frames to chat text, not learning packages
@@ -4511,6 +4519,22 @@ body.is-resizing .workspace-resizer {
 .workspace-main--channels,
 .workspace-main--sources { display: grid !important; height: 100dvh; min-height: 0 !important; grid-template-rows: minmax(0, 1fr) !important; grid-template-columns: minmax(0, 1fr); overflow: hidden !important; }
 .workspace-main--sources { height: min(100dvh, var(--library-visible-height, 100dvh)); }
+.workspace-main--chat > .workspace-route-motion {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.workspace-main--chat > .workspace-route-motion > .chat-canvas-page {
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
 .workspace-main--chat .chat-canvas-page,
 .workspace-main--channels [data-testid="channel-hub-page"],
 .workspace-main--sources .file-library-page { height: 100%; min-height: 0; }
@@ -8568,11 +8592,11 @@ path.knowledge-plan-edge.is-selected { opacity: .7 !important; }
       animation: none !important;
     }
 
-    .workspace-route-motion[data-route-transition="push"] {
+    .workspace-route-motion[data-route-animate="true"][data-route-transition="push"] {
       animation: lg-mobile-route-push 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
     }
 
-    .workspace-route-motion[data-route-transition="pop"] {
+    .workspace-route-motion[data-route-animate="true"][data-route-transition="pop"] {
       animation: lg-mobile-route-pop 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
     }
   }
@@ -9652,6 +9676,20 @@ html.is-pwa-standalone body {
     height: min(100%, var(--chat-visible-height, 100%)) !important;
     min-height: 0 !important;
     overflow: hidden !important;
+  }
+
+  .workspace-main--chat > .workspace-route-motion {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .conversation-jump-nav {
+    display: none;
   }
 
   /* P1: iOS Frosted-Glass Bottom Tab Bar (Paradigm A: 4 primary tabs) */

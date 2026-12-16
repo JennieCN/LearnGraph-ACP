@@ -2300,8 +2300,6 @@ function LazyMessageMount({
           ? undefined
           : {
               minHeight: measuredHeightRef.current,
-              contentVisibility: "auto",
-              containIntrinsicSize: `auto ${measuredHeightRef.current}px`,
             }
       }
     >
@@ -5168,7 +5166,9 @@ export function ChatCanvasPage() {
   );
   activeConversationQuestionIdRef.current = activeConversationQuestionId;
   useEffect(() => {
-    if (!conversationJumpBaseItems.length) {
+    // ConversationJumpNav is hidden on phone (< 768px); skip scroll-time DOM
+    // measurement and ChatCanvasPage re-renders while scrolling on mobile.
+    if (isPhoneViewport || !conversationJumpBaseItems.length) {
       if (activeConversationQuestionIdRef.current !== null) {
         activeConversationQuestionIdRef.current = null;
         setActiveConversationQuestionId(null);
@@ -5211,7 +5211,7 @@ export function ChatCanvasPage() {
       window.removeEventListener("resize", scheduleUpdate);
       if (rafId !== 0) window.cancelAnimationFrame(rafId);
     };
-  }, [conversationJumpBaseItems, sessionId]);
+  }, [conversationJumpBaseItems, isPhoneViewport, sessionId]);
 
   useEffect(() => {
     // Promote sandbox_auth_required status parts into an authorization dialog.
@@ -11563,18 +11563,20 @@ ${detail.text!.trim()}` : detail.text!.trim(),
           workspaceId={workspaceId}
         />
       ) : null}
-      <ConversationJumpNav
-        branches={conversationBranchLinks}
-        items={conversationJumpItems}
-        onBranchJump={(targetSessionId) => {
-          if (targetSessionId !== sessionId)
-            navigate(`/w/${workspaceId}/chat/${targetSessionId}`);
-        }}
-        onJump={(messageId) => {
-          setActiveConversationQuestionId(messageId);
-          scrollMessageIntoView(messageId, "center");
-        }}
-      />
+      {!isPhoneViewport ? (
+        <ConversationJumpNav
+          branches={conversationBranchLinks}
+          items={conversationJumpItems}
+          onBranchJump={(targetSessionId) => {
+            if (targetSessionId !== sessionId)
+              navigate(`/w/${workspaceId}/chat/${targetSessionId}`);
+          }}
+          onJump={(messageId) => {
+            setActiveConversationQuestionId(messageId);
+            scrollMessageIntoView(messageId, "center");
+          }}
+        />
+      ) : null}
       <ConversationReplyOutline sessionId={sessionId} />
       <Conversation
         className={cn("min-h-0 flex-1", showNewChatWelcome && "new-chat-conversation")}

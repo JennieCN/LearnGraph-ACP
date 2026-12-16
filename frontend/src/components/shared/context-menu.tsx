@@ -324,13 +324,13 @@ export function useContextMenu() {
         doc.addEventListener("pointerdown", clear, true);
       }, 500);
       cancelRef.current = cancel;
-      doc.addEventListener("pointerdown", cancel, true);
-      doc.addEventListener("pointermove", move, true);
-      doc.addEventListener("pointerup", cancel, true);
-      doc.addEventListener("pointercancel", cancel, true);
-      doc.addEventListener("scroll", cancel, true);
-      doc.addEventListener("wheel", cancel, true);
-      doc.addEventListener("dragstart", cancel, true);
+      doc.addEventListener("pointerdown", cancel, { capture: true, passive: true });
+      doc.addEventListener("pointermove", move, { capture: true, passive: true });
+      doc.addEventListener("pointerup", cancel, { capture: true, passive: true });
+      doc.addEventListener("pointercancel", cancel, { capture: true, passive: true });
+      doc.addEventListener("scroll", cancel, { capture: true, passive: true });
+      doc.addEventListener("wheel", cancel, { capture: true, passive: true });
+      doc.addEventListener("dragstart", cancel, { capture: true, passive: true });
     },
   };
   const trigger = (target: ContextTarget) => ({

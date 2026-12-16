@@ -71,12 +71,33 @@ html.is-native-app .chat-canvas-page {
   box-sizing: border-box;
 }
 
-/* Isolate layout and paint of settled offscreen messages so browsers (including
-   Safari 18+) skip thousands of offscreen KaTeX/Markdown nodes during scroll
-   and composer typing. Active streaming/editing rows stay uncontained. */
+/* Isolate layout and paint of settled offscreen messages so desktop browsers
+   skip thousands of offscreen KaTeX/Markdown nodes during scroll and typing.
+   Active streaming/editing rows stay uncontained.
+   On iOS WebKit / phones (< 768px), nested `content-visibility: auto` inside
+   flex/container-query scrollers clips newly-settled text blocks and fires
+   ResizeObserver layout feedback loops during momentum scroll, so disable it. */
 .chat-canvas-page .chat-messages-content > .chat-message-mount[data-settled="true"] {
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
+}
+
+@media (max-width: 767px) {
+  .chat-canvas-page .chat-messages-content > .chat-message-mount[data-settled="true"],
+  .chat-canvas-page .chat-messages-content [data-language] {
+    content-visibility: visible !important;
+    contain: none !important;
+    contain-intrinsic-size: auto none !important;
+  }
+}
+
+@supports (-webkit-touch-callout: none) {
+  .chat-canvas-page .chat-messages-content > .chat-message-mount[data-settled="true"],
+  .chat-canvas-page .chat-messages-content [data-language] {
+    content-visibility: visible !important;
+    contain: none !important;
+    contain-intrinsic-size: auto none !important;
+  }
 }
 
 /* User message bubbles stay content-sized and right-aligned to the rail edge;
