@@ -110,4 +110,63 @@ describe("useMobileChatViewport", () => {
     expect(main.style.getPropertyValue("--chat-viewport-top")).toBe("");
     expect(main.dataset.keyboardOpen).toBeUndefined();
   });
+
+  it("resets window scrollY drift when keyboard is closed and clamps excessive offsetTop when open", async () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockViewport = {
+      height: 852,
+      offsetTop: 0,
+      scale: 1,
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+    const emit = async (type: string) => {
+      await act(async () => {
+        listeners.get(type)?.forEach((fn) => fn(new Event(type)));
+        await Promise.resolve();
+      });
+    };
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 852 });
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: mockViewport });
+    Object.defineProperty(window, "scrollY", { configurable: true, value: 64 });
+
+    function Harness() {
+      const ref = useRef<HTMLDivElement>(null);
+      useMobileChatViewport(ref, true);
+      return (
+        <main className="workspace-main--chat">
+          <div className="chat-canvas-page is-phone-chat" ref={ref} />
+        </main>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const main = container.querySelector<HTMLElement>(".workspace-main--chat")!;
+
+    // Even with keyboard closed, initial drift must be reset immediately to 0.
+    expect(window.scrollTo).toHaveBeenCalledWith(0, 0);
+    expect(main.style.getPropertyValue("--chat-viewport-top")).toBe("");
+    expect(main.dataset.keyboardOpen).toBeUndefined();
+
+    // Window scroll events while keyboard is closed also snap back to 0.
+    vi.mocked(window.scrollTo).mockClear();
+    window.dispatchEvent(new Event("scroll"));
+    expect(window.scrollTo).toHaveBeenCalledWith(0, 0);
+
+    // Transient WebKit offsetTop larger than (layoutHeight - visibleHeight) is clamped
+    // so the container can never translate past the bottom edge.
+    mockViewport.height = 516;
+    mockViewport.offsetTop = 420;
+    await emit("resize");
+    expect(main.style.getPropertyValue("--chat-visible-height")).toBe("516px");
+    expect(main.style.getPropertyValue("--chat-viewport-top")).toBe("336px");
+
+    Object.defineProperty(window, "scrollY", { configurable: true, value: 0 });
+  });
 });

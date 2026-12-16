@@ -1,11 +1,12 @@
 import { useLayoutEffect, type RefObject } from "react";
+import { resetRootWindowScroll } from "@/lib/ios-viewport-guard";
 
 const KEYBOARD_HEIGHT_THRESHOLD_PX = 100;
 
 /**
  * Fit the mobile chat container to the visible viewport when the soft keyboard
  * opens, without letting iOS Safari visualViewport panning (`offsetTop`) or
- * idle scroll jitters bounce the composer vertically.
+ * idle scroll jitters bounce the composer vertically or expose bottom whitespace.
  */
 export function useMobileChatViewport(canvas: RefObject<HTMLDivElement | null>, enabled: boolean) {
   useLayoutEffect(() => {
@@ -22,6 +23,7 @@ export function useMobileChatViewport(canvas: RefObject<HTMLDivElement | null>, 
     };
     const update = () => {
       frame = 0;
+      resetRootWindowScroll();
       if (Math.abs(viewport.scale - 1) > 0.01) {
         clear();
         return;
@@ -37,8 +39,8 @@ export function useMobileChatViewport(canvas: RefObject<HTMLDivElement | null>, 
       }
       const keyboardOpen = layoutHeight - viewport.height > KEYBOARD_HEIGHT_THRESHOLD_PX;
       if (!keyboardOpen) {
-        // When the keyboard is closed, let pure 100dvh own the container height
-        // so minor iOS scroll / rubber-band viewport events never nudge the composer.
+        // When the keyboard is closed, let the fixed 100% viewport container own
+        // the height so minor iOS scroll / rubber-band events never nudge the composer.
         clear();
         return;
       }
@@ -49,25 +51,28 @@ export function useMobileChatViewport(canvas: RefObject<HTMLDivElement | null>, 
       main.style.setProperty("--chat-bottom-safe-area", "0px");
       main.dataset.keyboardOpen = "true";
 
-      if (window.scrollY > 0) {
-        window.scrollTo(0, 0);
-      }
-      const offsetTop = Math.max(0, Math.round(viewport.offsetTop));
+      const maxOffsetTop = Math.max(0, layoutHeight - visibleHeight);
+      const offsetTop = Math.min(Math.max(0, Math.round(viewport.offsetTop)), maxOffsetTop);
       if (offsetTop > 0) {
         main.style.setProperty("--chat-viewport-top", `${offsetTop}px`);
       } else {
         main.style.removeProperty("--chat-viewport-top");
       }
     };
+    const onWindowScroll = () => {
+      resetRootWindowScroll();
+    };
     const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
     update();
     viewport.addEventListener("resize", schedule);
     viewport.addEventListener("scroll", schedule);
     window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", onWindowScroll, { passive: true });
     return () => {
       viewport.removeEventListener("resize", schedule);
       viewport.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", onWindowScroll);
       cancelAnimationFrame(frame);
       clear();
     };

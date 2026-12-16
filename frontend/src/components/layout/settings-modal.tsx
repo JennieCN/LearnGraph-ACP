@@ -136,7 +136,7 @@ export function SettingsModal({
           "settings-modal grid grid-cols-1 gap-0 overflow-hidden p-0",
           // Mobile: full-screen page — fill the viewport, no card chrome.
           // Override DialogContent's default top-1/2 left-1/2 -translate centering.
-          "fixed inset-0 top-0 left-0 h-dvh max-h-dvh w-full max-w-none",
+          "fixed inset-0 top-0 left-0 h-full max-h-full w-full max-w-none",
           "translate-x-0 translate-y-0 rounded-none border-0 shadow-none ring-0",
           // ≥sm: ChatGPT-style centered secondary window with balanced max-width.
           "sm:inset-auto sm:top-1/2 sm:left-1/2 sm:right-auto sm:bottom-auto",

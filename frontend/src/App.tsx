@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-quer
 import { createBrowserRouter, RouterProvider, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { ProductMark } from '@/components/shared/product-mark'
 import { AppToaster } from '@/components/shared/app-toaster'
+import { IosViewportGuard } from '@/lib/ios-viewport-guard'
 
 import { WorkspaceShell } from '@/components/layout/workspace-shell'
 import { RouteErrorBoundary } from '@/components/shared/route-error-boundary'
@@ -238,6 +239,7 @@ export default function App() {
       <TooltipProvider delayDuration={220}>
         <AuthProvider>
           <VoiceSessionProvider>
+            <IosViewportGuard />
             <RouterProvider router={router} />
           </VoiceSessionProvider>
           <AppToaster />

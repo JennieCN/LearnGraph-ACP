@@ -2,6 +2,18 @@
   height: min(100dvh, var(--chat-visible-height, 100dvh));
 }
 
+@media (max-width: 767px) {
+  .workspace-main--chat:has(.is-phone-chat) {
+    height: min(100%, var(--chat-visible-height, 100%));
+  }
+}
+
+@media (max-width: 1023px) {
+  html.is-pwa-standalone .workspace-main--chat:has(.is-phone-chat) {
+    height: min(100%, var(--chat-visible-height, 100%));
+  }
+}
+
 .workspace-main--chat[data-keyboard-open="true"]:has(.is-phone-chat) {
   transform: translate3d(0, var(--chat-viewport-top, 0px), 0);
 }
@@ -21,6 +33,8 @@
   --conversation-scrollbar-gutter: auto;
   scrollbar-width: none;
   scroll-padding-block-start: calc(56px + env(safe-area-inset-top, 0px));
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* The mobile composer spans the canvas independently of the reply-outline lane. */
@@ -48,6 +62,8 @@
 .chat-canvas-page.is-phone-chat.is-new-chat-welcome {
   scrollbar-gutter: auto;
   padding-block-start: calc(48px + env(safe-area-inset-top, 0px));
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .chat-canvas-page.is-phone-chat.is-new-chat-welcome .chat-composer-dock:not(.is-enlarged) {
