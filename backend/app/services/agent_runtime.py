@@ -9092,19 +9092,33 @@ class AgentToolRuntime:
                         offset=offset_val,
                         max_chars=max_chars_val,
                     )
+                    extra_rendered = payload.pop("_extra_rendered_images", None) or []
                     if image_bytes is not None:
                         if len(image_bytes) <= AGENT_IMAGE_INPUT_MAX_BYTES and model_supports_image_input:
                             mime_type, width, height = self._validated_image_bytes(
                                 image_bytes, file_id=file.id
                             )
                             encoded = base64.b64encode(image_bytes).decode("ascii")
-                            image_part = {
-                                "type": "input_image",
-                                "image_url": f"data:{mime_type};base64,{encoded}",
-                                "detail": "auto",
-                                "file_id": file.id,
-                                "original_name": Path(entry_path).name,
-                            }
+                            image_parts = [
+                                {
+                                    "type": "input_image",
+                                    "image_url": f"data:{mime_type};base64,{encoded}",
+                                    "detail": "auto",
+                                    "file_id": file.id,
+                                    "original_name": Path(entry_path).name,
+                                }
+                            ]
+                            for extra_page, extra_bytes, extra_mime in extra_rendered:
+                                if len(extra_bytes) <= AGENT_IMAGE_INPUT_MAX_BYTES:
+                                    image_parts.append(
+                                        {
+                                            "type": "input_image",
+                                            "image_url": f"data:{extra_mime};base64,{base64.b64encode(extra_bytes).decode('ascii')}",
+                                            "detail": "auto",
+                                            "file_id": file.id,
+                                            "original_name": f"{Path(entry_path).stem}_page_{extra_page}.png",
+                                        }
+                                    )
                             return self._success(
                                 {
                                     **payload,
@@ -9112,14 +9126,15 @@ class AgentToolRuntime:
                                     "width": width,
                                     "height": height,
                                     "image_attached": True,
-                                    "note": "压缩包内的图片已作为原生多模态图像附带在工具结果中，可直接查看。",
+                                    "note": payload.get("note")
+                                    or "压缩包内的图片已作为原生多模态图像附带在工具结果中，可直接查看。",
                                 },
                                 {
                                     "tool": "read_session_file",
                                     "file_id": file.id,
                                     "entry_path": payload.get("entry_path"),
                                     "image_attached": True,
-                                    "model_image_parts": [image_part],
+                                    "model_image_parts": image_parts,
                                 },
                                 [],
                             )
@@ -9158,7 +9173,7 @@ class AgentToolRuntime:
                         "note": (
                             "已安全读取 ZIP 压缩包目录（无需 Docker 沙箱）。"
                             "如需阅读包内任意文件（PDF/DOCX/PPTX/XLSX/MD/TXT/代码/图片），"
-                            "请传入 entry_path/locator='<包内路径>'（PDF 可附加 page/page_end 分页阅读）；"
+                            "请传入 locator='<包内路径>'（PDF 可附加 page/page_end 分页阅读）；"
                             "如需将包内资料批量解包导入当前工作区资料库与会话文件，请使用 action='extract' 或 target='extract'。"
                         ),
                     },
@@ -9300,6 +9315,83 @@ class AgentToolRuntime:
                 },
                 [],
             )
+
+        # On-demand built-in document reading (PDF/DOCX/PPTX/XLSX/XLS) even when
+        # parse_status == 'not_requested' (e.g. freshly extracted from a ZIP).
+        # Run this BEFORE raw UTF-8 decoding so ASCII-clean PDFs never dump raw PDF syntax.
+        from app.services.document_harness import DocumentHarnessService
+        from app.services.document_parsers import BUILT_IN_DOCUMENT_EXTENSIONS
+
+        is_built_in_doc = (
+            Path(file.original_name or "").suffix.casefold() in BUILT_IN_DOCUMENT_EXTENSIONS
+            or file.parse_capability == "built_in_document"
+        )
+        if is_built_in_doc and file.storage_status == "stored" and file.object_key:
+            page_arg = arguments.get("page")
+            if page_arg is None:
+                page_arg = arguments.get("page_start")
+            page_end_arg = arguments.get("page_end")
+            max_chars_val = max(400, min(24_000, int(arguments.get("max_chars") or 8000)))
+            harness = DocumentHarnessService(
+                self.extensions.db,
+                self.workspace_id,
+                self.actor_id,
+                self.settings or get_settings(),
+                chat_session_id=chat_session_id,
+            )
+            try:
+                doc_data = harness.file_read(
+                    file.id,
+                    page_start=int(page_arg) if isinstance(page_arg, int) else None,
+                    page_end=int(page_end_arg) if isinstance(page_end_arg, int) else None,
+                    max_tokens=max(400, max_chars_val // 2),
+                    model_supports_image_input=model_supports_image_input,
+                )
+                image_parts = doc_data.pop("_model_image_parts", None)
+                chunks_list = doc_data.get("chunks") or []
+                rendered_text = "\n\n".join(
+                    f"[{c.get('locator')}]\n{c.get('content')}" for c in chunks_list
+                )
+                offset_val = max(0, int(arguments.get("offset") or 0))
+                sliced_text = rendered_text[offset_val : offset_val + max_chars_val]
+                truncated = (offset_val + len(sliced_text) < len(rendered_text)) or bool(
+                    doc_data.get("has_more")
+                )
+                payload_out: dict[str, Any] = {
+                    **base_result,
+                    "kind": "document",
+                    "on_demand_parsed": bool(doc_data.get("on_demand_parsed", True)),
+                    "text": sliced_text,
+                    "text_truncated": truncated,
+                    "pages": doc_data.get("pages") or [],
+                    "has_more": bool(doc_data.get("has_more")),
+                    "next_cursor": doc_data.get("next_cursor"),
+                }
+                if doc_data.get("total_pages") is not None:
+                    payload_out["total_pages"] = doc_data["total_pages"]
+                    payload_out["page_count"] = doc_data["total_pages"]
+                if doc_data.get("scanned_pdf"):
+                    payload_out["scanned_pdf"] = True
+                    payload_out["image_attached"] = bool(doc_data.get("image_attached"))
+                if doc_data.get("note"):
+                    payload_out["note"] = doc_data["note"]
+                elif doc_data.get("total_pages") and doc_data.get("has_more"):
+                    payload_out["note"] = (
+                        f"已按需解析文档（共 {doc_data['total_pages']} 页）。"
+                        "如需继续阅读后续页面，请传入 page / page_end（或调用 lg_document_read(action='read', file_id=..., page_start=..., page_end=...)）。"
+                    )
+                meta_out: dict[str, Any] = {
+                    "tool": "read_session_file",
+                    "file_id": file.id,
+                    "on_demand_parsed": True,
+                    "text_truncated": truncated,
+                }
+                if image_parts:
+                    meta_out["model_image_parts"] = image_parts
+                    meta_out["image_attached"] = True
+                return self._success(payload_out, meta_out, [])
+            except AppError:
+                pass
 
         if file.size_bytes <= SESSION_FILE_TEXT_MAX_BYTES:
             content = self._read_stored_file_bytes(

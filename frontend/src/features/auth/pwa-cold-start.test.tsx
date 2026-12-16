@@ -145,4 +145,98 @@ describe('iPhone Standalone PWA cold-start auth persistence', () => {
     expect(authStore.getAccessToken()).toBe('token-180d')
     expect(screen.getByTestId('workspace-ready')).toBeInTheDocument()
   })
+
+  it('shows route loading instead of flashing the login form while cookie session restoration is pending', async () => {
+    let resolveRestore!: (value: Awaited<ReturnType<typeof restoreAuthSession>>) => void
+    vi.mocked(restoreAuthSession).mockReturnValue(
+      new Promise((resolve) => {
+        resolveRestore = resolve
+      }),
+    )
+
+    renderColdStartApp('/w/ws-personal/chat/new')
+
+    expect(screen.getByText('正在载入工作区…')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '继续学习' })).not.toBeInTheDocument()
+
+    resolveRestore({
+      access_token: 'cookie-restored-token',
+      token_type: 'bearer',
+      expires_at: '2027-06-13T00:00:00Z',
+      session_id: 'sess-180d',
+      user_id: 'bootstrap-admin',
+      username: 'yjc',
+      display_name: 'yjc',
+      avatar_url: null,
+      default_workspace_id: 'ws-personal',
+      must_change_password: false,
+    })
+
+    expect(await screen.findByTestId('workspace-ready')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '继续学习' })).not.toBeInTheDocument()
+  })
+
+  it('retries cookie session restoration once on online after a transient cold-start network error', async () => {
+    vi.mocked(restoreAuthSession)
+      .mockRejectedValueOnce(
+        new ApiError({
+          status: 0,
+          code: 'network_error',
+          message: 'Load failed',
+          method: 'POST',
+          url: '/api/v1/auth/restore',
+        }),
+      )
+      .mockResolvedValueOnce({
+        access_token: 'retried-cookie-token',
+        token_type: 'bearer',
+        expires_at: '2027-06-13T00:00:00Z',
+        session_id: 'sess-180d',
+        user_id: 'bootstrap-admin',
+        username: 'yjc',
+        display_name: 'yjc',
+        avatar_url: null,
+        default_workspace_id: 'ws-personal',
+        must_change_password: false,
+      })
+
+    renderColdStartApp('/w/ws-personal/chat/new')
+
+    expect(await screen.findByRole('heading', { name: '继续学习' })).toBeInTheDocument()
+    expect(restoreAuthSession).toHaveBeenCalledTimes(1)
+
+    window.dispatchEvent(new Event('online'))
+
+    expect(await screen.findByTestId('workspace-ready')).toBeInTheDocument()
+    expect(restoreAuthSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not call /auth/me when visibilitychange transitions to hidden', async () => {
+    authStore.setSession({
+      accessToken: 'token-180d',
+      workspaceId: 'ws-personal',
+      userId: 'bootstrap-admin',
+      username: 'yjc',
+      mustChangePassword: false,
+    })
+
+    renderColdStartApp('/w/ws-personal/chat/new')
+
+    expect(await screen.findByTestId('workspace-ready')).toBeInTheDocument()
+    await waitFor(() => expect(getCurrentUser).toHaveBeenCalledTimes(1))
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(getCurrentUser).toHaveBeenCalledTimes(1)
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await waitFor(() => expect(getCurrentUser).toHaveBeenCalledTimes(2))
+  })
 })

@@ -15,6 +15,7 @@ import {
   selectWorkspace,
 } from "@/api/auth";
 import { authStore } from "@/api/auth-store";
+import { ApiError } from "@/api/client";
 import { getCurrentUser } from "@/api/control";
 import {
   clearAuthenticatedClientState,
@@ -28,27 +29,76 @@ import {
   useAuth,
   type AuthContextValue,
 } from "./auth-context-value";
+import { RouteLoading } from "./workspace-route-guard";
+
+function isTransientRestoreError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  return true;
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState(() => authStore.getSession());
+  const [restoring, setRestoring] = useState(
+    () => !authStore.getSession() && typeof restorePersistedSession === "function",
+  );
   const [workspaceName, setWorkspaceName] = useState("");
   const [permissionScope, setPermissionScope] = useState<{ token: string; workspaceId: string; permissions: string[] } | null>(null);
   const [adminScope, setAdminScope] = useState<{ token: string; isAdmin: boolean } | null>(null);
   const workspaceSelectionRequestRef = useRef(0);
   const profileVersionRef = useRef(0);
+  const restoreRetryPendingRef = useRef(false);
+  const restoreInFlightRef = useRef(false);
 
   useEffect(() => {
-    if (authStore.getSession() || typeof restorePersistedSession !== "function") return;
+    if (authStore.getSession() || typeof restorePersistedSession !== "function") {
+      setRestoring(false);
+      return;
+    }
     let cancelled = false;
-    void restorePersistedSession()
-      .then((restored) => {
-        if (cancelled || !restored || authStore.getSession()) return;
-        authStore.setLoginResponse(restored);
-        setSession(authStore.getSession());
-      })
-      .catch(() => undefined);
+    const attemptRestore = async (isRetry: boolean) => {
+      if (cancelled || restoreInFlightRef.current || authStore.getSession()) return;
+      restoreInFlightRef.current = true;
+      try {
+        const restored = await restorePersistedSession();
+        if (cancelled) return;
+        restoreRetryPendingRef.current = false;
+        if (restored && !authStore.getSession()) {
+          authStore.setLoginResponse(restored);
+          setSession(authStore.getSession());
+        }
+      } catch (error) {
+        if (cancelled) return;
+        restoreRetryPendingRef.current = !isRetry && isTransientRestoreError(error);
+      } finally {
+        restoreInFlightRef.current = false;
+        if (!cancelled) {
+          setRestoring(false);
+        }
+      }
+    };
+
+    const retryIfPending = () => {
+      if (cancelled || !restoreRetryPendingRef.current || authStore.getSession()) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      restoreRetryPendingRef.current = false;
+      void attemptRestore(true);
+    };
+
+    const handleOnline = () => retryIfPending();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") retryIfPending();
+    };
+
+    window.addEventListener("online", handleOnline);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    void attemptRestore(false);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("online", handleOnline);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
 
@@ -134,20 +184,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (document.visibilityState === 'hidden') return;
       checkSession();
     }, 30_000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      checkSession();
+    };
     window.addEventListener('focus', checkSession);
-    document.addEventListener('visibilitychange', checkSession);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       cancelled = true;
       window.clearInterval(interval);
       window.removeEventListener('focus', checkSession);
-      document.removeEventListener('visibilitychange', checkSession);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [session?.accessToken, session?.workspaceId]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
       authenticated: Boolean(session?.accessToken && session.workspaceId),
+      restoring,
       username: session?.displayName ?? session?.username ?? "",
       avatarUrl: session?.avatarUrl ?? null,
       updateProfile(profile) {
@@ -185,6 +240,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await clearAuthenticatedClientState();
         const response = await loginAccount({ username, password });
         const nextSession = authStore.getSession();
+        restoreRetryPendingRef.current = false;
+        setRestoring(false);
         setSession(nextSession);
         if (!response.default_workspace_id) {
           throw new Error("This account has no accessible workspace");
@@ -198,6 +255,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await clearAuthenticatedClientState();
         const response = await demoLoginAccount();
         const nextSession = authStore.getSession();
+        restoreRetryPendingRef.current = false;
+        setRestoring(false);
         setSession(nextSession);
         if (!response.default_workspace_id) {
           throw new Error("This account has no accessible workspace");
@@ -211,6 +270,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await clearAuthenticatedClientState();
         const response = await registerAccount(payload);
         const nextSession = authStore.getSession();
+        restoreRetryPendingRef.current = false;
+        setRestoring(false);
         setSession(nextSession);
         if (!response.default_workspace_id) {
           throw new Error("This account has no accessible workspace");
@@ -248,7 +309,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       },
     }),
-    [session, workspaceName, permissionScope, adminScope],
+    [session, restoring, workspaceName, permissionScope, adminScope],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -258,6 +319,9 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   useUiLocale();
   const auth = useAuth();
   const location = useLocation();
+  if (!auth.authenticated && auth.restoring) {
+    return <RouteLoading />;
+  }
   if (!auth.authenticated) {
     return (
       <Navigate

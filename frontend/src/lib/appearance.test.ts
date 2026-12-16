@@ -92,10 +92,16 @@ describe('appearance restoration and contrast', () => {
     applyAppearance({ theme: 'dark', colorTheme: 'mono' }, false)
     expect(lightMeta.getAttribute('content')).toBe('#0b0d10')
     expect(darkMeta.getAttribute('content')).toBe('#0b0d10')
+    expect(document.documentElement).toHaveClass('dark')
+    expect(document.documentElement).not.toHaveClass('light')
+    expect(document.documentElement.style.backgroundColor).toBe('rgb(11, 13, 16)')
 
     applyAppearance({ theme: 'light', colorTheme: 'mono' }, false)
     expect(lightMeta.getAttribute('content')).toBe('#f7f7f7')
     expect(darkMeta.getAttribute('content')).toBe('#f7f7f7')
+    expect(document.documentElement).toHaveClass('light')
+    expect(document.documentElement).not.toHaveClass('dark')
+    expect(document.documentElement.style.backgroundColor).toBe('rgb(247, 247, 247)')
 
     lightMeta.remove()
     darkMeta.remove()

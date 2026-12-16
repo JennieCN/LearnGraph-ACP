@@ -68,6 +68,7 @@ import {
 import {
   FilePreviewContent,
 } from "@/components/resources/file-preview-content";
+import { ArchivePreview } from "@/features/chat/session-file-preview";
 import { DocumentImageViewer } from "@/components/resources/document-image-viewer";
 import { AudioTranscriptPanel } from "@/components/resources/audio-transcript-panel";
 import { requiresLearningIndex, resolveFilePreviewKind } from "@/lib/file-preview";
@@ -1283,6 +1284,16 @@ function DocumentLearningWorkspace() {
               className="document-learning-image"
               fileId={file.id}
               key={`${file.id}:${previewAttempt}`}
+            />
+          ) : previewKind === "archive" && hasOriginalPreview ? (
+            <ArchivePreview
+              key={`${file.id}:${previewAttempt}`}
+              workspaceId={workspaceId ?? ""}
+              file={{
+                file_id: file.id,
+                filename: file.original_name,
+                mime_type: file.mime_type,
+              }}
             />
           ) : hasOriginalPreview ? (
             <FilePreviewContent

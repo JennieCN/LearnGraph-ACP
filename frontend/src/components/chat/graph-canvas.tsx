@@ -196,7 +196,7 @@ export function GraphCanvas({ snapshot: s, selected, onSelect, expanded = false 
       <label>{translateUi("缩放", "Zoom")}<input aria-label={translateUi("图谱缩放", "Graph zoom")} type="range" min="0.2" max="4" step="0.05" value={zoom} onChange={e => fit(Number(e.target.value))} /><output>{Math.round(zoom * 100)}%</output></label>
       <Button size="sm" variant="outline" type="button" onClick={() => {setPositions({}); updateCamera(1, {x: 0, y: 0}); setQuery(""); setFrozenBounds(null);}}>{translateUi("自动布局 / 适应画布", "Auto-layout / fit canvas")}</Button>
     </div>}
-    <div className="stream-ui__graph-scroll">
+    <div className="stream-ui__graph-scroll" data-ios-scroll-guard="ignore">
       <svg ref={svg} viewBox={`${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`} role="group" aria-label={s.props.title} tabIndex={0}
         onPointerDown={down} onPointerMove={move} onPointerUp={e => up(e)} onPointerCancel={e => up(e, true)} onLostPointerCapture={e => up(e, true)}
         onDoubleClick={event => {

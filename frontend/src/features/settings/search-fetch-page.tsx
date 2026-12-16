@@ -1193,31 +1193,39 @@ export function SearchFetchPage() {
     queryFn: getWebFetchSettings,
   });
   const nativeDesktop = isNativeDesktop(deployment.data) || settingsQuery.data?.native_effective === true;
+  const sandboxDisabled = deployment.data?.sandbox_enabled === false;
+  const sandboxQueryEnabled = !deployment.isPending && !sandboxDisabled;
   const { workspaceId = "" } = useParams();
   const egressPrefix = workspaceResourcePrefix(workspaceId, "egress-approvals");
   const pending = useQuery({
     queryKey: [...egressPrefix, "pending"],
     queryFn: () => listEgressApprovals({ status: "pending", limit: 100 }),
-    enabled: Boolean(workspaceId),
+    enabled: Boolean(workspaceId) && sandboxQueryEnabled,
   });
   const pendingItems = pending.data?.items ?? [];
   const accessPolicy = (
       <Surface className="space-y-5 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <SectionHeading
-            description="一层白名单：白名单内域名，搜索、抓取与出站均不拦截、无需审批。"
+            description={
+              sandboxDisabled
+                ? translateUi("一层白名单：白名单内域名，搜索与网页抓取均不拦截、无需审批。", "Single allowlist: domains listed here are allowed for search and web fetch without approval.")
+                : "一层白名单：白名单内域名，搜索、抓取与出站均不拦截、无需审批。"
+            }
             title="拦截策略"
           />
-          <StatePill
-            label={
-              pending.isLoading
-                ? translateUi("读取中…", "Loading…")
-                : pendingItems.length
-                  ? `${pendingItems.length} 条待审批`
-                  : "无待审批"
-            }
-            status={pendingItems.length ? "warning" : "healthy"}
-          />
+          {!sandboxDisabled ? (
+            <StatePill
+              label={
+                pending.isLoading
+                  ? translateUi("读取中…", "Loading…")
+                  : pendingItems.length
+                    ? `${pendingItems.length} 条待审批`
+                    : "无待审批"
+              }
+              status={pendingItems.length ? "warning" : "healthy"}
+            />
+          ) : null}
         </div>
         <UnifiedAllowlistEditor />
         <div className="border-t pt-5">
@@ -1236,8 +1244,10 @@ export function SearchFetchPage() {
       <PageIntro
         description={nativeDesktop
           ? translateUi("管理本机网页抓取、浏览器与搜索服务。", "Manage native web fetch, browser capabilities, and search services.")
-          : "统一管理搜索、网页抓取与沙箱出站的拦截策略与审批。"}
-        eyebrow="Search, fetch & egress"
+          : sandboxDisabled
+            ? translateUi("统一管理搜索与网页抓取的拦截策略与审批。", "Manage search and web fetch allowlists and approvals.")
+            : "统一管理搜索、网页抓取与沙箱出站的拦截策略与审批。"}
+        eyebrow={sandboxDisabled ? "Search & fetch" : "Search, fetch & egress"}
         title="搜索与抓取"
       />
       <SettingsSection title="搜索能力" description="搜索服务连接统一在模型与服务中管理。"><Button asChild variant="outline" size="sm"><Link to={`/w/${workspaceId}/settings/models?role=search`}>管理搜索服务连接</Link></Button></SettingsSection>
@@ -1249,21 +1259,33 @@ export function SearchFetchPage() {
         />
         <FetchChannelSettings
           nativeDesktop={nativeDesktop}
-          sandboxDisabled={deployment.data?.sandbox_enabled === false}
+          sandboxDisabled={sandboxDisabled}
           settingsQuery={settingsQuery}
         />
       </Surface>
       <BrowserProfilesSection />
-      {!nativeDesktop ? <EgressApprovalQueue /> : null}
-      <AdvancedSettings title="高级工具设置" description="沙箱联网控制、抓取审批历史与出站诊断">
-        {nativeDesktop ? <>{accessPolicy}<EgressApprovalQueue /></> : null}
-        <Surface className="space-y-5 p-5">
-        <SectionHeading
-          description="控制沙箱（Agent 代码执行环境）的出站网络。关闭时沙箱完全断网，仅能按白名单审批出网。"
-          title="沙箱联网"
-        />
-        <SandboxEgressSwitch />
-      </Surface><FetchApprovalHistory/><SandboxNetAuditHistory/></AdvancedSettings>
+      {!nativeDesktop && sandboxQueryEnabled ? <EgressApprovalQueue /> : null}
+      <AdvancedSettings
+        title="高级工具设置"
+        description={
+          sandboxDisabled
+            ? translateUi("抓取审批历史与策略诊断", "Fetch approval history and policy diagnostics")
+            : "沙箱联网控制、抓取审批历史与出站诊断"
+        }
+      >
+        {nativeDesktop ? <>{accessPolicy}{sandboxQueryEnabled ? <EgressApprovalQueue /> : null}</> : null}
+        {sandboxQueryEnabled ? (
+          <Surface className="space-y-5 p-5">
+            <SectionHeading
+              description="控制沙箱（Agent 代码执行环境）的出站网络。关闭时沙箱完全断网，仅能按白名单审批出网。"
+              title="沙箱联网"
+            />
+            <SandboxEgressSwitch />
+          </Surface>
+        ) : null}
+        <FetchApprovalHistory />
+        {sandboxQueryEnabled ? <SandboxNetAuditHistory /> : null}
+      </AdvancedSettings>
     </PageFrame>
   );
 }

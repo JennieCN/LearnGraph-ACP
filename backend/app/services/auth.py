@@ -324,10 +324,22 @@ class AuthService:
             or user.status != "active"
         ):
             return None
-        if (
-            _utc(auth_session.last_seen_at) + timedelta(minutes=5) < now
-            and not sqlite_write_gate_busy()
-        ):
+        session_ttl = timedelta(hours=max(1, int(self.settings.auth_session_hours)))
+        expires_utc = _utc(auth_session.expires_at)
+        remaining = expires_utc - now
+        target_expires_at = now + session_ttl
+        elapsed_since_renew = target_expires_at - expires_utc
+        should_renew = (
+            target_expires_at > expires_utc
+            and (
+                remaining <= (session_ttl / 2)
+                or elapsed_since_renew >= timedelta(days=7)
+            )
+        )
+        should_touch_last_seen = _utc(auth_session.last_seen_at) + timedelta(minutes=5) < now
+        if (should_renew or should_touch_last_seen) and not sqlite_write_gate_busy():
+            if should_renew:
+                auth_session.expires_at = target_expires_at
             auth_session.last_seen_at = now
             try:
                 self.db.commit()

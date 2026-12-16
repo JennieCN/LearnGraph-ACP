@@ -28,6 +28,7 @@ import { createPortal } from "react-dom";
 import { toast } from "@/lib/notifications";
 
 import { FilePreviewContent } from "@/components/resources/file-preview-content";
+import { ArchivePreview } from "@/features/chat/session-file-preview";
 import type { DocumentLocatorHint, PdfPageRect } from "@/components/resources/document-previewers";
 import { LoadingState } from "@/components/shared/page-elements";
 import { Button } from "@/components/ui/button";
@@ -564,20 +565,31 @@ export function FileWorkspace({
               onScroll={handlePreviewScroll}
               ref={previewScrollRef}
             >
-              <FilePreviewContent
-                fileId={inspectedFile.id}
-                pdfInkKey={isPdf ? pdfInkStorageKey(workspaceId, inspectedFile.id) : undefined}
-                fileSize={inspectedFile.size_bytes}
-                filename={inspectedFile.original_name}
-                htmlCompactHeader
-                imageInteractive
-                mimeType={inspectedFile.mime_type}
-                onPdfPageChange={isPdf ? changeReaderPage : dismissSelection}
-                onTextSelection={handleTextSelection}
-                pdfHighlightsByPage={highlightsByPage}
-                pdfPage={isPdf ? readerPage : undefined}
-                pdfJumpTo={isPdf && readerPosition?.fileId === inspectedFile.id ? readerPosition.jumpTo : undefined}
-              />
+              {resolveFilePreviewKind(inspectedFile.original_name, inspectedFile.mime_type) === "archive" ? (
+                <ArchivePreview
+                  workspaceId={workspaceId}
+                  file={{
+                    file_id: inspectedFile.id,
+                    filename: inspectedFile.original_name,
+                    mime_type: inspectedFile.mime_type,
+                  }}
+                />
+              ) : (
+                <FilePreviewContent
+                  fileId={inspectedFile.id}
+                  pdfInkKey={isPdf ? pdfInkStorageKey(workspaceId, inspectedFile.id) : undefined}
+                  fileSize={inspectedFile.size_bytes}
+                  filename={inspectedFile.original_name}
+                  htmlCompactHeader
+                  imageInteractive
+                  mimeType={inspectedFile.mime_type}
+                  onPdfPageChange={isPdf ? changeReaderPage : dismissSelection}
+                  onTextSelection={handleTextSelection}
+                  pdfHighlightsByPage={highlightsByPage}
+                  pdfPage={isPdf ? readerPage : undefined}
+                  pdfJumpTo={isPdf && readerPosition?.fileId === inspectedFile.id ? readerPosition.jumpTo : undefined}
+                />
+              )}
             </div>
             </div>
 

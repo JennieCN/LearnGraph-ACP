@@ -167,6 +167,8 @@ export function applyAppearance(value: unknown, persist = true): AppearancePrefe
   const root = document.documentElement
   const dark = preferences.theme === 'dark' || (preferences.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
   root.classList.toggle('dark', dark)
+  root.classList.toggle('light', !dark)
+  root.style.backgroundColor = dark ? THEME_COLOR_DARK : THEME_COLOR_LIGHT
   root.dataset.themeMode = preferences.theme
   root.dataset.colorMode = preferences.colorTheme
   syncThemeColorMeta(dark)

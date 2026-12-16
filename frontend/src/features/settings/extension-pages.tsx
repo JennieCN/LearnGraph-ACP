@@ -161,7 +161,7 @@ export function ExtensionsPage() {
           ))}
         </TabsList>
         <TabsContent className="mt-5 space-y-5" value="overview">
-          <ExtensionsOverviewPanel embedded />
+          <ExtensionsOverviewPanel embedded sandboxDisabled={sandboxDisabled} />
         </TabsContent>
         <TabsContent className="mt-5 space-y-5" value="skills">
           <ToolsPage embedded focus="skills" />
@@ -198,12 +198,17 @@ export function ExtensionsPage() {
 
 export function ExtensionsOverviewPanel({
   embedded = false,
+  sandboxDisabled: sandboxDisabledProp,
 }: {
   embedded?: boolean;
+  sandboxDisabled?: boolean;
 }) {
   useUiLocale();
   const { workspaceId = "" } = useParams();
   const queryClient = useQueryClient();
+  const deployment = useDesktopDeployment();
+  const sandboxDisabled =
+    sandboxDisabledProp ?? deployment.data?.sandbox_enabled === false;
   const plugins = useQuery({ queryKey: workspaceQueryKey(workspaceId, "plugins"), queryFn: listPlugins });
   const skills = useQuery({ queryKey: workspaceQueryKey(workspaceId, "skills"), queryFn: listSkills });
   const mcpServers = useQuery({ queryKey: workspaceQueryKey(workspaceId, "mcp-servers"), queryFn: listMcpServers });
@@ -362,7 +367,7 @@ export function ExtensionsOverviewPanel({
             <Button asChild size="sm" variant="outline">
               <Link to={`/w/${workspaceId}/settings/tools?tab=extensions&extensionTab=sandbox`}>
                 <TerminalSquare className="size-4" />
-                沙箱管理
+                {sandboxDisabled ? translateUi("预览域名设置", "Preview origin settings") : "沙箱管理"}
               </Link>
             </Button>
           </div>

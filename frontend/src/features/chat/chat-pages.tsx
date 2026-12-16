@@ -576,7 +576,7 @@ type ConversationJumpItem = {
 type ConversationBranchLink = { id: string; label: string; active: boolean };
 
 /** Matches the phone breakpoint used by the workspace CSS (index.css). */
-const PHONE_LAYOUT_QUERY = "(max-width: 1024px)";
+const PHONE_LAYOUT_QUERY = "(max-width: 1023px)";
 
 function usePhoneLayout() {
   const [isPhone, setIsPhone] = useState(
@@ -3347,6 +3347,8 @@ export function ChatCanvasPage() {
   const [composerInstanceKey, setComposerInstanceKey] = useState(0);
   const resumeInFlightRef = useRef<string | null>(null);
   const resumeRetryCountsRef = useRef(new Map<string, number>());
+  const lastSendAtRef = useRef<number>(0);
+  const activeStreamForegroundWakeRef = useRef<(() => void) | null>(null);
   const [rejectProposalId, setRejectProposalId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
   const [closeDialogOpen, setCloseDialogOpen] = useState(false);
@@ -5106,6 +5108,7 @@ export function ChatCanvasPage() {
       );
       let completed = false;
       let terminalFailure = "";
+      let scheduledRetry = false;
       let snapshotSeeded = false;
       let lastEventId = "";
       const seenEventIds = new Set<string>();
@@ -5401,6 +5404,7 @@ export function ChatCanvasPage() {
         const retryCount = (resumeRetryCountsRef.current.get(inFlight.id) ?? 0) + 1;
         resumeRetryCountsRef.current.set(inFlight.id, retryCount);
         if (!controller.signal.aborted && retryCount <= 2) {
+          scheduledRetry = true;
           window.setTimeout(() => {
             if (resumeInFlightRef.current === inFlight.id) {
               resumeInFlightRef.current = null;
@@ -5434,9 +5438,9 @@ export function ChatCanvasPage() {
       } finally {
         if (completed || terminalFailure) {
           resumeRetryCountsRef.current.delete(inFlight.id);
-          if (resumeInFlightRef.current === inFlight.id) {
-            resumeInFlightRef.current = null;
-          }
+        }
+        if (!scheduledRetry && resumeInFlightRef.current === inFlight.id) {
+          resumeInFlightRef.current = null;
         }
         clearSessionStream(streamSessionId, controller);
         if (abortRef.current === controller) abortRef.current = null;
@@ -5451,6 +5455,49 @@ export function ChatCanvasPage() {
     // keep replaying until the user stops this session or it finishes.
     return undefined;
   }, [history.data, history.isSuccess, queryClient, sessionId, setLocalMessages, status, workspaceId]);
+
+  // Mobile lock-screen / background return recovery: immediately reconcile
+  // messages and probe/wake any stalled SSE connection instead of waiting 30s.
+  useEffect(() => {
+    const handleForegroundResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      const targetId =
+        activeStreamSessionId.current ||
+        (sessionId !== "new" ? sessionId : "");
+      const recentlySent = Date.now() - lastSendAtRef.current < 120_000;
+      const shouldRecover =
+        status === "streaming" ||
+        status === "submitted" ||
+        (Boolean(targetId) && isSessionStreaming(targetId)) ||
+        Boolean(resumeInFlightRef.current) ||
+        recentlySent;
+      if (!shouldRecover || !targetId) return;
+
+      resumeRetryCountsRef.current.clear();
+      if (resumeInFlightRef.current && !isSessionStreaming(targetId)) {
+        resumeInFlightRef.current = null;
+      }
+      activeStreamForegroundWakeRef.current?.();
+      void queryClient.invalidateQueries({
+        exact: true,
+        queryKey: workspaceQueryKey(workspaceId, "messages", targetId),
+      });
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") handleForegroundResume();
+    };
+    const onPageShow = () => {
+      handleForegroundResume();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [queryClient, sessionId, status, workspaceId]);
 
 
   useEffect(() => {
@@ -7012,6 +7059,14 @@ export function ChatCanvasPage() {
         }),
       );
       markSessionTouched(targetSessionId);
+      lastSendAtRef.current = Date.now();
+      const priorMessageIds = new Set(
+        (
+          queryClient.getQueryData<Message[]>(
+            workspaceQueryKey(workspaceId, "messages", targetSessionId),
+          ) ?? []
+        ).map((item) => item.id),
+      );
       const controller = new AbortController();
       abortRef.current = controller;
       activeStreamSessionId.current = targetSessionId;
@@ -7087,6 +7142,7 @@ export function ChatCanvasPage() {
       let completed = false;
       let persistedAssistantId = "";
       let persistedUserId = "";
+      let reconciledFromServerList = false;
       let autoTitleRequested = false;
       let autoTitlePromise: Promise<void> | null = null;
       const markPersistedId = (localId: string, persistedId: string) => {
@@ -7155,6 +7211,51 @@ export function ChatCanvasPage() {
           });
         })();
       };
+      const reconcileFromSessionMessages = async (): Promise<
+        "completed" | "in_flight" | "terminal_failed" | "missing"
+      > => {
+        try {
+          const latest = await listSessionMessages(targetSessionId);
+          const freshMessages = latest.filter((item) => !priorMessageIds.has(item.id));
+          const matchedAssistant = [...freshMessages]
+            .reverse()
+            .find((item) => item.role === "assistant");
+          if (!matchedAssistant) return "missing";
+          const matchedUser = [...freshMessages]
+            .reverse()
+            .find((item) => item.role === "user");
+          persistedAssistantId = matchedAssistant.id;
+          if (matchedUser) persistedUserId = matchedUser.id;
+          queryClient.setQueryData<Message[]>(
+            workspaceQueryKey(workspaceId, "messages", targetSessionId),
+            latest,
+          );
+          if (optimisticSessionId.current === targetSessionId) {
+            optimisticSessionId.current = null;
+          }
+          setLocalMessages((current) =>
+            current.filter(
+              (message) => message.id !== user.id && message.id !== assistant.id,
+            ),
+          );
+          reconciledFromServerList = true;
+          if (
+            matchedAssistant.status === "completed" ||
+            matchedAssistant.status === "interrupted"
+          ) {
+            return "completed";
+          }
+          if (
+            matchedAssistant.status === "failed" ||
+            matchedAssistant.status === "cancelled"
+          ) {
+            return "terminal_failed";
+          }
+          return "in_flight";
+        } catch {
+          return "missing";
+        }
+      };
       // Always apply stream tokens into localMessages so returning to this
       // session mid-generation still shows the partial answer.
       const frameQueue = createStreamRenderQueue(
@@ -7170,13 +7271,65 @@ export function ChatCanvasPage() {
       );
       try {
         let consecutiveFailures = 0;
+        let foregroundWakeResumes = 0;
         while (!controller.signal.aborted) {
           let transientError: unknown;
           let terminalFailure = "";
           let receivedEventThisAttempt = false;
+          let lastEventAt = Date.now();
+          let wakeTimer: number | null = null;
+          const attemptController = new AbortController();
+          const onOuterAbort = () =>
+            attemptController.abort(controller.signal.reason);
+          controller.signal.addEventListener("abort", onOuterAbort, {
+            once: true,
+          });
+          const clearWakeTimer = () => {
+            if (wakeTimer !== null) {
+              window.clearTimeout(wakeTimer);
+              wakeTimer = null;
+            }
+          };
+          const wakeCurrentAttempt = () => {
+            if (controller.signal.aborted || attemptController.signal.aborted) {
+              return;
+            }
+            const observedEventAt = lastEventAt;
+            if (persistedAssistantId) {
+              void getMessageSnapshot(targetSessionId, persistedAssistantId)
+                .then((snapshot) => {
+                  if (
+                    controller.signal.aborted ||
+                    attemptController.signal.aborted
+                  ) {
+                    return;
+                  }
+                  if (
+                    TERMINAL_MESSAGE_STATUSES.includes(
+                      snapshot.status as (typeof TERMINAL_MESSAGE_STATUSES)[number],
+                    )
+                  ) {
+                    attemptController.abort("foreground_wake_completed");
+                  }
+                })
+                .catch(() => undefined);
+            }
+            clearWakeTimer();
+            wakeTimer = window.setTimeout(() => {
+              wakeTimer = null;
+              if (
+                !controller.signal.aborted &&
+                !attemptController.signal.aborted &&
+                lastEventAt === observedEventAt
+              ) {
+                attemptController.abort("foreground_wake_stale");
+              }
+            }, 1_500);
+          };
+          activeStreamForegroundWakeRef.current = wakeCurrentAttempt;
           try {
             for await (const event of streamSessionMessage(targetSessionId, request, {
-              signal: controller.signal,
+              signal: attemptController.signal,
               seenEventIds,
               headers: {
                 "Idempotency-Key": idempotencyKey,
@@ -7184,6 +7337,8 @@ export function ChatCanvasPage() {
               },
             })) {
               receivedEventThisAttempt = true;
+              lastEventAt = Date.now();
+              clearWakeTimer();
               consecutiveFailures = 0;
               if (event.id) lastEventId = event.id;
               if (isViewingStream()) {
@@ -7325,7 +7480,9 @@ export function ChatCanvasPage() {
                 if (errorCode === "document_context_too_large") {
                   terminalFailure =
                     errorMessage ??
-                    translateUi("该文件全文超过极速/思考模式可安全读取的上下文。请切换到智能体模式，以通过沙箱分段读取完整文件。", "This file exceeds the safe context size for Fast/Think mode. Switch to Agent mode to read the complete file in sections through the sandbox.");
+                    (deployment.data?.sandbox_enabled === false
+                      ? translateUi("该文件全文超过极速/思考模式可安全读取的上下文。请切换到智能体模式以分段读取完整文件。", "This file exceeds the safe context size for Fast/Think mode. Switch to Agent mode to read the complete file in sections.")
+                      : translateUi("该文件全文超过极速/思考模式可安全读取的上下文。请切换到智能体模式，以通过沙箱分段读取完整文件。", "This file exceeds the safe context size for Fast/Think mode. Switch to Agent mode to read the complete file in sections through the sandbox."));
                   setResponseMode("agentic");
                   toast.message(translateUi("已切换到智能体模式", "Switched to Agent mode"), {
                     description: translateUi("附件已保留，请再次发送问题以让智能体完整读取文件。", "Attachments were kept. Send the question again so the agent can read the full file."),
@@ -7349,6 +7506,53 @@ export function ChatCanvasPage() {
             }
           } catch (error) {
             if (controller.signal.aborted) throw error;
+            if (attemptController.signal.aborted) {
+              const reason = attemptController.signal.reason;
+              if (reason === "foreground_wake_completed") {
+                completed = true;
+                break;
+              }
+              if (reason === "foreground_wake_stale") {
+                foregroundWakeResumes += 1;
+                if (persistedAssistantId) {
+                  try {
+                    const snapshot = await getMessageSnapshot(
+                      targetSessionId,
+                      persistedAssistantId,
+                    );
+                    if (
+                      TERMINAL_MESSAGE_STATUSES.includes(
+                        snapshot.status as (typeof TERMINAL_MESSAGE_STATUSES)[number],
+                      )
+                    ) {
+                      completed = true;
+                      break;
+                    }
+                  } catch {
+                    // Fall through to immediate reconnect below.
+                  }
+                } else {
+                  const state = await reconcileFromSessionMessages();
+                  if (state === "completed" || state === "terminal_failed") {
+                    completed = true;
+                    break;
+                  }
+                  if (state === "in_flight") {
+                    // Durable assistant exists and is still running; hand off to
+                    // the replay effect cleanly without fabricating a failure.
+                    markSessionRunning(targetSessionId, false);
+                    if (isViewingStream()) {
+                      setStatus("ready");
+                      setStreamConnectionNotice(null);
+                    }
+                    return;
+                  }
+                }
+                if (foregroundWakeResumes <= DEFAULT_STREAM_RECONNECTS) {
+                  continue;
+                }
+              }
+            }
             if (error instanceof ApiError && error.code === "last_event_not_found") {
               lastEventId = "";
               if (!receivedEventThisAttempt) {
@@ -7379,6 +7583,12 @@ export function ChatCanvasPage() {
               throw error;
             }
             transientError = error;
+          } finally {
+            clearWakeTimer();
+            controller.signal.removeEventListener("abort", onOuterAbort);
+            if (activeStreamForegroundWakeRef.current === wakeCurrentAttempt) {
+              activeStreamForegroundWakeRef.current = null;
+            }
           }
 
           if (completed) break;
@@ -7405,18 +7615,20 @@ export function ChatCanvasPage() {
         if (!completed) throw new Error(translateUi("消息流结束但没有收到完成事件。", "The message stream ended without a completion event."));
         if (autoTitlePromise) void autoTitlePromise;
         if (isViewingStream()) setGraphAction("none");
-        try {
-          await reconcilePersisted(["completed"]);
-        } catch {
-          if (isViewingStream()) {
-            setStatus("ready");
-            toast.message(translateUi("回答已完成，消息记录正在后台同步。", "Response complete. Message history is syncing in the background."));
+        if (!reconciledFromServerList) {
+          try {
+            await reconcilePersisted(["completed"]);
+          } catch {
+            if (isViewingStream()) {
+              setStatus("ready");
+              toast.message(translateUi("回答已完成，消息记录正在后台同步。", "Response complete. Message history is syncing in the background."));
+            }
+            markSessionGenerationFinished(targetSessionId, {
+              viewing: isViewingStream(),
+            });
+            retryPersistedReconciliation();
+            return;
           }
-          markSessionGenerationFinished(targetSessionId, {
-            viewing: isViewingStream(),
-          });
-          retryPersistedReconciliation();
-          return;
         }
         if (activeLearningNode?.nodeId) {
           await queryClient.invalidateQueries({
@@ -7482,6 +7694,31 @@ export function ChatCanvasPage() {
                 ),
               );
             }
+          } else {
+            // Disconnected before receiving `message.accepted` (e.g. mobile lock
+            // screen right after hitting Send): check whether the backend already
+            // persisted this turn before marking the local message as failed.
+            const serverState = await reconcileFromSessionMessages();
+            if (serverState === "completed" || serverState === "terminal_failed") {
+              markSessionGenerationFinished(targetSessionId, {
+                viewing: isViewingStream(),
+                error: serverState === "terminal_failed",
+              });
+              if (isViewingStream()) {
+                setStatus("ready");
+                setStreamConnectionNotice(null);
+              }
+              void scheduleSessionRefresh(queryClient, workspaceId);
+              return;
+            }
+            if (serverState === "in_flight") {
+              markSessionRunning(targetSessionId, false);
+              if (isViewingStream()) {
+                setStatus("ready");
+                setStreamConnectionNotice(null);
+              }
+              return;
+            }
           }
           markSessionGenerationFinished(targetSessionId, {
             viewing: isViewingStream(),
@@ -7522,6 +7759,7 @@ export function ChatCanvasPage() {
           retryPersistedReconciliation();
         }
       } finally {
+        activeStreamForegroundWakeRef.current = null;
         clearSessionStream(targetSessionId, controller);
         if (abortRef.current === controller) {
           abortRef.current = null;
@@ -7564,6 +7802,7 @@ export function ChatCanvasPage() {
       responseMode,
       effectiveAgentMode,
       effectiveThinkingMode,
+      deployment.data?.sandbox_enabled,
       ensureAgentSandboxReady,
       ensureDraftSession,
       searchRoute,

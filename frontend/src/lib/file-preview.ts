@@ -10,6 +10,7 @@ export type FilePreviewKind =
   | "image"
   | "html"
   | "text"
+  | "archive"
   | "legacy-office"
   | "unsupported";
 
@@ -81,6 +82,10 @@ export function resolveFilePreviewKind(
     mime.includes("spreadsheetml") ||
     mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   ) return "spreadsheet";
+  if (
+    extension === "zip" ||
+    ["application/zip", "application/x-zip-compressed"].includes(mime)
+  ) return "archive";
   if (["doc", "xls", "ppt", "odt", "ods", "odp"].includes(extension) || ["application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint"].includes(mime)) return "legacy-office";
   if (extension === "rtf" || ["application/rtf", "text/rtf"].includes(mime)) return "rtf";
   if (delimitedTextSeparator(filename, mime)) return "spreadsheet";
@@ -112,7 +117,7 @@ export function requiresLearningIndex(
   const previewKind = resolveFilePreviewKind(filename, mimeType);
   if (
     CODE_EXTENSIONS.has(extension) ||
-    ["audio", "video", "image", "html", "unsupported"].includes(previewKind)
+    ["audio", "video", "image", "html", "archive", "unsupported"].includes(previewKind)
   ) {
     return false;
   }

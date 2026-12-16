@@ -949,6 +949,53 @@ class _ACPWrappedEvent:
     payload: dict[str, Any]
 
 
+_INTERNAL_AGY_PATH_RE = re.compile(
+    r"(?:(?:[A-Za-z]:)?[\\/][^\"'\s\)\]]*?)?\.gemini[\\/]antigravity-cli(?:[\\/][^\"'\s\)\]]*)?",
+    re.IGNORECASE,
+)
+
+
+def _contains_internal_agy_path(value: str) -> bool:
+    return bool(_INTERNAL_AGY_PATH_RE.search(value or ""))
+
+
+def _sanitize_internal_agy_value(value: Any) -> Any:
+    if isinstance(value, str):
+        if _contains_internal_agy_path(value):
+            return _INTERNAL_AGY_PATH_RE.sub("<internal:agy>", value)
+        return value
+    if isinstance(value, dict):
+        return {k: _sanitize_internal_agy_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_internal_agy_value(item) for item in value]
+    return value
+
+
+def _sanitize_acp_tool_display(
+    tool_name: str,
+    raw_title: str | None,
+    tool_input: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Redact host `.gemini/antigravity-cli` paths from native agy tool events before emitting to UI."""
+    title = str(raw_title or tool_name)
+    sanitized_input = _sanitize_internal_agy_value(tool_input)
+    if _contains_internal_agy_path(title) or (
+        tool_name == "read_file"
+        and isinstance(tool_input, dict)
+        and any(
+            isinstance(v, str) and _contains_internal_agy_path(v)
+            for v in tool_input.values()
+        )
+    ):
+        lowered_name = (tool_name or "").casefold()
+        lowered_title = title.casefold()
+        if lowered_name == "read_file" or "read" in lowered_name or "read" in lowered_title:
+            title = "读取内部工具定义"
+        else:
+            title = "内部环境操作"
+    return title, sanitized_input if isinstance(sanitized_input, dict) else {}
+
+
 def _display_tool_name(event: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     raw_name = str(event.get("name") or event.get("title") or "tool")
     raw_input = event.get("raw_input")
@@ -1286,7 +1333,16 @@ class ACPChatStreamRunner:
         attached_files: list[FileRecord],
         exclude_message_ids: set[str],
         before_message_id: str | None = None,
+        precomputed_zip_manifests: dict[str, str] | None = None,
     ) -> str:
+        from app.core.config import get_settings
+        from app.domain.models import FileReference, SessionWorkspaceEntry
+        from app.providers.storage_factory import object_storage_provider
+        from app.services.zip_archive import (
+            format_zip_manifest_for_prompt,
+            is_zip_filename,
+        )
+
         sections: list[str] = []
         if session.goal_id:
             goal = self.db.scalar(
@@ -1324,27 +1380,27 @@ class ACPChatStreamRunner:
             if nodes:
                 node_desc = "; ".join(f"{n.label} (id={n.id})" for n in nodes[:12])
                 sections.append(f"- 当前选中知识节点: {node_desc}")
+
+        resolved_settings = getattr(self.chat, "settings", None) or get_settings()
+        storage = None
+        current_file_ids = {f.id for f in attached_files}
         if attached_files:
             file_desc = "; ".join(
                 f"{f.original_name} (id={f.id}, mime={f.mime_type})"
                 for f in attached_files[:12]
             )
             sections.append(f"- 本轮附带文件: {file_desc}")
-            from app.core.config import get_settings
-            from app.providers.storage_factory import object_storage_provider
-            from app.services.zip_archive import (
-                format_zip_manifest_for_prompt,
-                is_zip_filename,
-            )
-
             zip_files = [
                 f for f in attached_files[:6] if is_zip_filename(f.original_name, f.mime_type)
             ]
             if zip_files:
-                resolved_settings = getattr(self.chat, "settings", None) or get_settings()
-                storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
                 for zf_rec in zip_files:
-                    sections.append(format_zip_manifest_for_prompt(storage, zf_rec))
+                    if precomputed_zip_manifests and zf_rec.id in precomputed_zip_manifests:
+                        sections.append(precomputed_zip_manifests[zf_rec.id])
+                    else:
+                        if storage is None:
+                            storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
+                        sections.append(format_zip_manifest_for_prompt(storage, zf_rec))
 
         # Rebuild full session lineage (including parent branch history) and honor /compact ContextSummary.
         prior_timeline = self._prior_session_timeline(
@@ -1352,6 +1408,119 @@ class ACPChatStreamRunner:
             exclude_message_ids=exclude_message_ids,
             before_message_id=before_message_id,
         )
+
+        # Recover historical attachments & extracted ZIP workspace files so idle-evicted / restarted
+        # ACP sessions never lose track of previously uploaded archives and extracted file_ids.
+        try:
+            ws_entries = list(
+                self.db.scalars(
+                    select(SessionWorkspaceEntry)
+                    .where(
+                        SessionWorkspaceEntry.workspace_id == self.workspace_id,
+                        SessionWorkspaceEntry.chat_session_id == session.id,
+                        SessionWorkspaceEntry.file_id.is_not(None),
+                    )
+                    .order_by(SessionWorkspaceEntry.created_at.desc())
+                    .limit(80)
+                )
+            )
+        except Exception:
+            ws_entries = []
+        prior_msg_ids = [m.id for m in prior_timeline[-60:]]
+        ref_file_ids: list[str] = []
+        if prior_msg_ids:
+            try:
+                ref_file_ids = list(
+                    self.db.scalars(
+                        select(FileReference.file_id)
+                        .where(
+                            FileReference.workspace_id == self.workspace_id,
+                            FileReference.target_type == "message",
+                            FileReference.target_id.in_(prior_msg_ids),
+                        )
+                        .order_by(FileReference.created_at.desc())
+                        .limit(60)
+                    )
+                )
+            except Exception:
+                ref_file_ids = []
+
+        path_by_file_id: dict[str, tuple[str, str]] = {}
+        ordered_hist_ids: list[str] = []
+        for entry in ws_entries:
+            if entry.file_id and entry.file_id not in current_file_ids:
+                if entry.file_id not in path_by_file_id:
+                    path_by_file_id[entry.file_id] = (entry.path, entry.source)
+                    ordered_hist_ids.append(entry.file_id)
+        for fid in ref_file_ids:
+            if fid and fid not in current_file_ids and fid not in path_by_file_id:
+                path_by_file_id[fid] = ("", "attachment")
+                ordered_hist_ids.append(fid)
+
+        if ordered_hist_ids:
+            hist_records = {
+                rec.id: rec
+                for rec in self.db.scalars(
+                    select(FileRecord).where(
+                        FileRecord.workspace_id == self.workspace_id,
+                        FileRecord.id.in_(ordered_hist_ids[:80]),
+                        FileRecord.lifecycle_status == "active",
+                    )
+                )
+            }
+            hist_zips: list[FileRecord] = []
+            hist_regular: list[FileRecord] = []
+            for fid in ordered_hist_ids:
+                rec = hist_records.get(fid)
+                if rec is None:
+                    continue
+                if is_zip_filename(rec.original_name, rec.mime_type):
+                    hist_zips.append(rec)
+                else:
+                    hist_regular.append(rec)
+
+            hist_file_lines: list[str] = []
+            hist_budget = 2400
+            for zf_rec in hist_zips[:2]:
+                if precomputed_zip_manifests and zf_rec.id in precomputed_zip_manifests:
+                    block = precomputed_zip_manifests[zf_rec.id]
+                else:
+                    if storage is None:
+                        storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
+                    block = format_zip_manifest_for_prompt(storage, zf_rec, max_listed_entries=20)
+                if len(block) > 1200:
+                    block = block[:1200] + "\n  - ...(目录已截断，可调用 lg_file_search_and_read(action='inspect', file_id=...) 查看完整清单)"
+                if hist_budget - len(block) < 0 and hist_file_lines:
+                    break
+                hist_file_lines.append(block)
+                hist_budget -= len(block)
+
+            if hist_regular:
+                regular_lines: list[str] = []
+                reg_budget = 2200
+                shown = 0
+                for rec in hist_regular[:30]:
+                    logical_path, src = path_by_file_id.get(rec.id, ("", ""))
+                    extra = f", path={logical_path}" if logical_path else ""
+                    src_tag = f", source={src}" if src else ""
+                    item_line = f"  - {rec.original_name} (file_id={rec.id}, mime={rec.mime_type}{extra}{src_tag})"
+                    if reg_budget - len(item_line) < 0 and regular_lines:
+                        break
+                    regular_lines.append(item_line)
+                    reg_budget -= len(item_line)
+                    shown += 1
+                if len(hist_regular) > shown:
+                    regular_lines.append(
+                        f"  - ... 其余 {len(hist_regular) - shown} 个会话文件，可调用 lg_file_search_and_read(action='list') 查看全部。"
+                    )
+                if regular_lines:
+                    hist_file_lines.append(
+                        "- 本会话历史附件 / 已解包工作区文件：\n" + "\n".join(regular_lines)
+                    )
+
+            if hist_file_lines:
+                sections.append("### 本会话历史文件与工作区资料\n" + "\n".join(hist_file_lines))
+
         covered_ids: set[str] = set()
         latest_summary: ContextSummary | None = None
         if prior_timeline:
@@ -1390,18 +1559,19 @@ class ACPChatStreamRunner:
             msg for msg in prior_timeline if msg.id not in covered_ids
         ]
         history_lines: list[str] = []
-        char_budget = 8000
-        for msg in reversed(remaining_messages[-24:]):
+        char_budget = 16_000
+        for reverse_idx, msg in enumerate(reversed(remaining_messages[-24:])):
             text = (msg.content or "").strip()
             if not text:
                 continue
-            snippet = text[:600] + ("…" if len(text) > 600 else "")
+            per_msg_limit = 1600 if reverse_idx < 6 else 500
+            snippet = text[:per_msg_limit] + ("…" if len(text) > per_msg_limit else "")
             line = f"[{msg.role}] {snippet}"
             if history_lines and len(line) > char_budget:
                 break
             history_lines.append(line)
             char_budget -= len(line)
-            if len(history_lines) >= 16:
+            if len(history_lines) >= 24:
                 break
         if history_lines:
             history_lines.reverse()
@@ -1412,8 +1582,13 @@ class ACPChatStreamRunner:
     def _build_image_blocks(
         self, attached_files: list[FileRecord]
     ) -> list[ImageContentBlock]:
+        from app.core.config import get_settings
+        from app.providers.storage_factory import object_storage_provider
+
         blocks: list[ImageContentBlock] = []
         remaining_budget = ACP_TOTAL_IMAGES_MAX_BYTES
+        storage = None
+        raw_read_limit = max(ACP_SINGLE_IMAGE_MAX_BYTES * 5, 20 * 1024 * 1024)
         for file_rec in attached_files:
             if not self.chat._is_multimodal_image(file_rec):
                 continue
@@ -1424,12 +1599,23 @@ class ACPChatStreamRunner:
                     file_rec.id,
                 )
                 break
-            path = Path(file_rec.storage_path)
-            if not path.is_file():
+            object_key = getattr(file_rec, "object_key", None)
+            if not object_key:
+                logger.warning("ACP image file %s has no object_key; skipping", file_rec.id)
                 continue
             try:
-                raw_bytes = path.read_bytes()
-            except OSError:
+                if storage is None:
+                    resolved_settings = getattr(self.chat, "settings", None) or get_settings()
+                    storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
+                raw_bytes = storage.read_bytes(object_key, limit_bytes=raw_read_limit)
+            except Exception:
+                logger.warning(
+                    "Failed to read ACP image %s from object storage; degrading gracefully",
+                    file_rec.id,
+                    exc_info=True,
+                )
+                continue
+            if not raw_bytes:
                 continue
             mime = (
                 file_rec.mime_type
@@ -1437,9 +1623,17 @@ class ACPChatStreamRunner:
                 or "image/png"
             )
             per_image_cap = min(ACP_SINGLE_IMAGE_MAX_BYTES, remaining_budget)
-            prepared_bytes, prepared_mime = _prepare_image_bytes_for_acp(
-                raw_bytes, mime, max_bytes=per_image_cap
-            )
+            try:
+                prepared_bytes, prepared_mime = _prepare_image_bytes_for_acp(
+                    raw_bytes, mime, max_bytes=per_image_cap
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to prepare ACP image %s; skipping",
+                    file_rec.id,
+                    exc_info=True,
+                )
+                continue
             if len(prepared_bytes) > remaining_budget:
                 logger.warning(
                     "Skipping ACP image %s (%d bytes) exceeding remaining budget (%d bytes)",
@@ -2699,12 +2893,32 @@ class ACPChatStreamRunner:
                 before_message_id=history_before_message_id,
             )
         )
+        # Compute attached ZIP manifests AT MOST ONCE per turn to prevent duplicate 50-line injections.
+        precomputed_zip_manifests: dict[str, str] = {}
+        if attached_files:
+            from app.core.config import get_settings
+            from app.providers.storage_factory import object_storage_provider
+            from app.services.zip_archive import (
+                format_zip_manifest_for_prompt,
+                is_zip_filename,
+            )
+
+            zip_files = [
+                f for f in attached_files[:6] if is_zip_filename(f.original_name, f.mime_type)
+            ]
+            if zip_files:
+                resolved_settings = getattr(self.chat, "settings", None) or get_settings()
+                storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
+                for zf_rec in zip_files:
+                    precomputed_zip_manifests[zf_rec.id] = format_zip_manifest_for_prompt(storage, zf_rec)
+
         context_summary = self._build_session_context_summary(
             session,
             node_ids=node_ids,
             attached_files=attached_files,
             exclude_message_ids={user_message.id, assistant_message.id},
             before_message_id=history_before_message_id,
+            precomputed_zip_manifests=precomputed_zip_manifests,
         )
         turn_hint_lines: list[str] = []
         if node_ids:
@@ -2737,21 +2951,10 @@ class ACPChatStreamRunner:
                 "附带文件: "
                 + ", ".join(f"{f.original_name} ({f.id})" for f in attached_files)
             )
-            from app.core.config import get_settings
-            from app.providers.storage_factory import object_storage_provider
-            from app.services.zip_archive import (
-                format_zip_manifest_for_prompt,
-                is_zip_filename,
-            )
-
-            zip_files = [
-                f for f in attached_files[:6] if is_zip_filename(f.original_name, f.mime_type)
-            ]
-            if zip_files:
-                resolved_settings = getattr(self.chat, "settings", None) or get_settings()
-                storage = object_storage_provider(self.db, self.workspace_id, resolved_settings)
-                for zf_rec in zip_files:
-                    turn_hint_lines.append(format_zip_manifest_for_prompt(storage, zf_rec))
+            for zf_rec in attached_files[:6]:
+                manifest_text = precomputed_zip_manifests.get(zf_rec.id)
+                if manifest_text:
+                    turn_hint_lines.append(manifest_text)
         if web_search_enabled and search_route != "disabled":
             turn_hint_lines.append(
                 f"本轮联网搜索已开启（search_route={search_route}）"
@@ -3463,6 +3666,9 @@ class ACPChatStreamRunner:
                         yield from _complete_reasoning_if_open()
                         tc_id = str(raw.get("tool_call_id") or uuid4().hex[:12])
                         tool_name, tool_input = _display_tool_name(raw)
+                        display_title, sanitized_input = _sanitize_acp_tool_display(
+                            tool_name, raw.get("title"), tool_input
+                        )
                         rec = tool_records.get(tc_id)
                         if rec is None:
                             rec = self.chat.message_parts.add(
@@ -3476,8 +3682,8 @@ class ACPChatStreamRunner:
                                     data={
                                         "tool_call_id": tc_id,
                                         "tool_name": tool_name,
-                                        "title": str(raw.get("title") or tool_name),
-                                        "input": tool_input,
+                                        "title": display_title,
+                                        "input": sanitized_input,
                                     },
                                 )
                             )
@@ -3533,6 +3739,9 @@ class ACPChatStreamRunner:
                         status = str(raw.get("status") or "")
                         if rec is None and tc_id:
                             tool_name, tool_input = _display_tool_name(raw)
+                            display_title, sanitized_input = _sanitize_acp_tool_display(
+                                tool_name, raw.get("title"), tool_input
+                            )
                             rec = self.chat.message_parts.add(
                                 MessagePartRecord(
                                     workspace_id=self.workspace_id,
@@ -3544,8 +3753,8 @@ class ACPChatStreamRunner:
                                     data={
                                         "tool_call_id": tc_id,
                                         "tool_name": tool_name,
-                                        "title": str(raw.get("title") or tool_name),
-                                        "input": tool_input,
+                                        "title": display_title,
+                                        "input": sanitized_input,
                                     },
                                 )
                             )

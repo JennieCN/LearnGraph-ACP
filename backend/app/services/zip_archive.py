@@ -13,8 +13,10 @@ import io
 import logging
 import mimetypes
 import posixpath
+import threading
 import unicodedata
 import zipfile
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -43,6 +45,7 @@ from app.services.document_parsers import (
     LOCAL_TEXT_EXTENSIONS,
     ProcessorUnavailable,
     parse_document,
+    render_pdf_pages_to_png,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,6 +62,95 @@ DEFAULT_MAX_RAW_ENTRIES = 2_000
 DEFAULT_MAX_DEPTH = 32
 DEFAULT_MAX_PATH_LENGTH = 1024
 DEFAULT_TIMEOUT_SECONDS = 30.0
+
+ZIP_MEMBER_CACHE_MAX_BYTES = 96 * MIB
+ZIP_MEMBER_CACHE_MAX_ENTRIES = 8
+ZIP_MEMBER_CACHE_TTL_SECONDS = 300.0
+ZIP_MANIFEST_CACHE_MAX_ENTRIES = 32
+ZIP_MANIFEST_CACHE_TTL_SECONDS = 300.0
+
+
+class _BoundedLRUTTLCache:
+    """Thread-safe bounded LRU + TTL cache for decompressed ZIP members / manifests."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int,
+        ttl_seconds: float,
+        max_bytes: int | None = None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl_seconds = max(1.0, float(ttl_seconds))
+        self._max_bytes = max_bytes
+        self._lock = threading.RLock()
+        self._store: OrderedDict[Any, tuple[float, int, Any]] = OrderedDict()
+        self._total_bytes = 0
+
+    def _evict_expired(self, now: float) -> None:
+        expired = [k for k, (ts, _sz, _val) in self._store.items() if now - ts > self._ttl_seconds]
+        for k in expired:
+            _, sz, _ = self._store.pop(k)
+            self._total_bytes -= sz
+
+    def get(self, key: Any) -> Any | None:
+        now = monotonic()
+        with self._lock:
+            item = self._store.get(key)
+            if item is None:
+                return None
+            ts, sz, val = item
+            if now - ts > self._ttl_seconds:
+                self._store.pop(key, None)
+                self._total_bytes -= sz
+                return None
+            self._store.move_to_end(key)
+            return val
+
+    def put(self, key: Any, value: Any, *, size_bytes: int = 0) -> None:
+        if self._max_bytes is not None and size_bytes > self._max_bytes:
+            return
+        now = monotonic()
+        with self._lock:
+            self._evict_expired(now)
+            old = self._store.pop(key, None)
+            if old is not None:
+                self._total_bytes -= old[1]
+            while len(self._store) >= self._max_entries:
+                _, (_, ev_sz, _) = self._store.popitem(last=False)
+                self._total_bytes -= ev_sz
+            if self._max_bytes is not None:
+                while self._store and self._total_bytes + size_bytes > self._max_bytes:
+                    _, (_, ev_sz, _) = self._store.popitem(last=False)
+                    self._total_bytes -= ev_sz
+            self._store[key] = (now, size_bytes, value)
+            self._total_bytes += size_bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._total_bytes = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"entries": len(self._store), "total_bytes": self._total_bytes}
+
+
+_ZIP_MEMBER_BYTES_CACHE = _BoundedLRUTTLCache(
+    max_entries=ZIP_MEMBER_CACHE_MAX_ENTRIES,
+    ttl_seconds=ZIP_MEMBER_CACHE_TTL_SECONDS,
+    max_bytes=ZIP_MEMBER_CACHE_MAX_BYTES,
+)
+_ZIP_MANIFEST_CACHE = _BoundedLRUTTLCache(
+    max_entries=ZIP_MANIFEST_CACHE_MAX_ENTRIES,
+    ttl_seconds=ZIP_MANIFEST_CACHE_TTL_SECONDS,
+)
+
+
+def clear_zip_caches() -> None:
+    """Clear in-process ZIP manifest and decompressed-member LRU caches."""
+    _ZIP_MEMBER_BYTES_CACHE.clear()
+    _ZIP_MANIFEST_CACHE.clear()
 
 EXTRA_TEXT_EXTENSIONS = frozenset(
     {
@@ -658,8 +750,14 @@ def inspect_zip_from_storage(
     limits: ZipLimits = ZipLimits(),
 ) -> ZipManifest:
     """Inspect a stored ``FileRecord`` ZIP archive without loading the whole archive into RAM."""
+    cache_key = (record.object_key, record.sha256, record.size_bytes, limits)
+    cached = _ZIP_MANIFEST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     with open_stored_zip(storage, record.object_key, record.size_bytes, limits=limits) as (zf, _deadline):
-        return _inspect_open_zip(zf, archive_size_bytes=record.size_bytes, limits=limits)
+        manifest = _inspect_open_zip(zf, archive_size_bytes=record.size_bytes, limits=limits)
+    _ZIP_MANIFEST_CACHE.put(cache_key, manifest)
+    return manifest
 
 
 def _resolve_manifest_entry(
@@ -847,8 +945,19 @@ def _parse_member_to_payload(
         )
 
     if entry.is_document:
+        push_start: int | None = None
+        push_end: int | None = None
+        if page is not None or page_end is not None:
+            push_start = max(1, int(page)) if page is not None else 1
+            push_end = max(push_start, int(page_end if page_end is not None else push_start))
         try:
-            parsed = parse_document(PurePosixPath(entry.path).name, raw_bytes)
+            parsed = parse_document(
+                PurePosixPath(entry.path).name,
+                raw_bytes,
+                page_start=push_start if entry.extension in {".pdf", ".pptx"} else None,
+                page_end=push_end if entry.extension in {".pdf", ".pptx"} else None,
+                allow_empty=True,
+            )
         except (DocumentParseError, ProcessorUnavailable) as exc:
             return (
                 {
@@ -863,7 +972,81 @@ def _parse_member_to_payload(
 
         selected_chunks = list(parsed.chunks)
         page_count = parsed.metadata.get("page_count")
-        if page is not None:
+
+        # Scanned / image-only PDF fallback inside ZIP archive.
+        if entry.extension == ".pdf" and not selected_chunks and isinstance(page_count, int) and page_count > 0:
+            render_start = push_start if push_start is not None else 1
+            render_end = min(
+                page_count,
+                min(push_end if push_end is not None else render_start, render_start + 2),
+            )
+            if render_start <= page_count:
+                rendered, renderer_name = render_pdf_pages_to_png(
+                    raw_bytes,
+                    page_start=render_start,
+                    page_end=render_end,
+                    max_pages=3,
+                )
+                if rendered:
+                    page_nums = [p for p, _, _ in rendered]
+                    primary_bytes = rendered[0][1]
+                    primary_mime = rendered[0][2]
+                    res_payload: dict[str, Any] = {
+                        "ok": True,
+                        "kind": "document",
+                        "entry_path": entry.path,
+                        "size_bytes": len(raw_bytes),
+                        "parser": parsed.parser_name,
+                        "page_count": page_count,
+                        "scanned_pdf": True,
+                        "rendered_pages": page_nums,
+                        "renderer": renderer_name,
+                        "mime_type": primary_mime,
+                        "text": "",
+                        "note": (
+                            f"压缩包内 PDF「{entry.path}」第 {page_nums[0]}-{page_nums[-1]} 页未检测到可提取文字（疑似扫描版/纯图片 PDF），"
+                            f"已通过本地渲染器（{renderer_name}）将页面渲染为图片随结果返回。"
+                        ),
+                    }
+                    if len(rendered) > 1:
+                        res_payload["_extra_rendered_images"] = [
+                            (p, b, m) for p, b, m in rendered[1:]
+                        ]
+                    return res_payload, primary_bytes
+                return (
+                    {
+                        "ok": True,
+                        "kind": "document",
+                        "entry_path": entry.path,
+                        "size_bytes": len(raw_bytes),
+                        "parser": parsed.parser_name,
+                        "page_count": page_count,
+                        "scanned_pdf": True,
+                        "text": "",
+                        "note": (
+                            f"压缩包内 PDF「{entry.path}」（共 {page_count} 页）所请求页未检测到可提取文字（疑似扫描版/纯图片 PDF），"
+                            "且当前环境未安装本地 PDF 页面渲染器，请让用户提供对应页面截图或安装本地渲染/OCR 工具。"
+                        ),
+                    },
+                    None,
+                )
+
+        if not selected_chunks and entry.extension != ".pdf":
+            return (
+                {
+                    "ok": False,
+                    "code": "zip_member_parse_failed",
+                    "entry_path": entry.path,
+                    "size_bytes": len(raw_bytes),
+                    "error": f"无法解析压缩包内文档「{entry.path}」：The document contains no extractable text",
+                },
+                None,
+            )
+
+        has_paged_locators = any(
+            chunk.locator.startswith(("page:", "slide:")) for chunk in selected_chunks
+        )
+        if page is not None and has_paged_locators:
             start_page = max(1, int(page))
             end_page = max(start_page, int(page_end if page_end is not None else start_page))
             filtered = []
@@ -899,7 +1082,8 @@ def _parse_member_to_payload(
         }
         if page_count is not None:
             result["page_count"] = page_count
-        if page is not None:
+            result["total_pages"] = page_count
+        if page is not None and has_paged_locators:
             result["page_range"] = [max(1, int(page)), max(int(page), int(page_end or page))]
         if parsed.metadata.get("pdf_outline"):
             result["outline"] = parsed.metadata["pdf_outline"][:60]
@@ -956,12 +1140,35 @@ def read_zip_member_from_storage(
     max_chars: int = 8000,
     limits: ZipLimits = ZipLimits(),
 ) -> tuple[dict[str, Any], bytes | None]:
-    """Safely extract and parse a single member from a stored ZIP archive."""
-    with open_stored_zip(storage, record.object_key, record.size_bytes, limits=limits) as (zf, deadline):
-        manifest = _inspect_open_zip(zf, archive_size_bytes=record.size_bytes, limits=limits)
-        entry = _resolve_manifest_entry(manifest, entry_path=entry_path, entry_index=entry_index)
-        info = zf.infolist()[entry.index]
-        raw_bytes = _read_member_stream_bounded(zf, info, entry, deadline=deadline, limits=limits)
+    """Safely extract and parse a single member from a stored ZIP archive (with LRU/TTL caching)."""
+    manifest_cache_key = (record.object_key, record.sha256, record.size_bytes, limits)
+    cached_manifest = _ZIP_MANIFEST_CACHE.get(manifest_cache_key)
+    raw_bytes: bytes | None = None
+    entry: ZipEntryInfo | None = None
+
+    if cached_manifest is not None:
+        entry = _resolve_manifest_entry(
+            cached_manifest, entry_path=entry_path, entry_index=entry_index
+        )
+        member_key = (record.object_key, record.sha256, entry.path, limits)
+        cached_bytes = _ZIP_MEMBER_BYTES_CACHE.get(member_key)
+        if cached_bytes is not None:
+            raw_bytes = cached_bytes
+
+    if raw_bytes is None or entry is None:
+        with open_stored_zip(storage, record.object_key, record.size_bytes, limits=limits) as (zf, deadline):
+            manifest = _inspect_open_zip(zf, archive_size_bytes=record.size_bytes, limits=limits)
+            _ZIP_MANIFEST_CACHE.put(manifest_cache_key, manifest)
+            entry = _resolve_manifest_entry(manifest, entry_path=entry_path, entry_index=entry_index)
+            member_key = (record.object_key, record.sha256, entry.path, limits)
+            cached_bytes = _ZIP_MEMBER_BYTES_CACHE.get(member_key)
+            if cached_bytes is not None:
+                raw_bytes = cached_bytes
+            else:
+                info = zf.infolist()[entry.index]
+                raw_bytes = _read_member_stream_bounded(zf, info, entry, deadline=deadline, limits=limits)
+                _ZIP_MEMBER_BYTES_CACHE.put(member_key, raw_bytes, size_bytes=len(raw_bytes))
+
     payload, image_bytes = _parse_member_to_payload(
         entry,
         raw_bytes,
@@ -1229,110 +1436,173 @@ def extract_zip_to_workspace(
     extracted: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     total_extracted_bytes = 0
+    newly_stored_keys: list[str] = []
+    staged: list[dict[str, Any]] = []
+    reserved_names: set[str] = set()
 
-    with open_stored_zip(storage, archive_record.object_key, archive_record.size_bytes, limits=limits) as (zf, deadline):
-        manifest = _inspect_open_zip(zf, archive_size_bytes=archive_record.size_bytes, limits=limits)
+    def _cleanup_orphans() -> None:
+        for key in newly_stored_keys:
+            try:
+                storage.delete(key)
+            except Exception:
+                logger.warning("Failed to clean up orphan object %s during ZIP extract rollback", key)
 
-        selected = list(manifest.entries)
-        if paths:
-            requested = [
-                unicodedata.normalize("NFC", p.strip().replace("\\", "/").lstrip("./"))
-                for p in paths
-                if isinstance(p, str) and p.strip()
-            ]
-            requested_set = {p.casefold() for p in requested}
-            selected = [
-                entry
-                for entry in selected
-                if entry.path.casefold() in requested_set
-                or PurePosixPath(entry.path).name.casefold() in requested_set
-            ]
-        elif path_filter and path_filter.strip():
-            needle = path_filter.strip().casefold()
-            selected = [entry for entry in selected if needle in entry.path.casefold()]
+    try:
+        # Phase 1 (ZERO DB write lock): decompress, hash, and persist new blobs to object storage.
+        with open_stored_zip(storage, archive_record.object_key, archive_record.size_bytes, limits=limits) as (zf, deadline):
+            manifest = _inspect_open_zip(zf, archive_size_bytes=archive_record.size_bytes, limits=limits)
 
-        if max_extract_files is not None and max_extract_files > 0:
-            selected = selected[: int(max_extract_files)]
+            selected = list(manifest.entries)
+            if paths:
+                requested = [
+                    unicodedata.normalize("NFC", p.strip().replace("\\", "/").lstrip("./"))
+                    for p in paths
+                    if isinstance(p, str) and p.strip()
+                ]
+                requested_set = {p.casefold() for p in requested}
+                selected = [
+                    entry
+                    for entry in selected
+                    if entry.path.casefold() in requested_set
+                    or PurePosixPath(entry.path).name.casefold() in requested_set
+                ]
+            elif path_filter and path_filter.strip():
+                needle = path_filter.strip().casefold()
+                selected = [entry for entry in selected if needle in entry.path.casefold()]
 
-        root_folder = _ensure_library_folder(
-            db,
-            workspace_id=workspace_id,
-            actor_id=actor_id,
-            raw_path=root_folder_label,
-        )
+            if max_extract_files is not None and max_extract_files > 0:
+                selected = selected[: int(max_extract_files)]
 
-        infos = zf.infolist()
-        for entry in selected:
-            if entry.is_blocked_executable:
-                skipped.append(
-                    {
-                        "archive_path": entry.path,
-                        "reason": "blocked_executable",
-                        "message": "出于安全策略跳过可执行程序或镜像文件",
-                    }
+            infos = zf.infolist()
+            for entry in selected:
+                if entry.is_blocked_executable:
+                    skipped.append(
+                        {
+                            "archive_path": entry.path,
+                            "reason": "blocked_executable",
+                            "message": "出于安全策略跳过可执行程序或镜像文件",
+                        }
+                    )
+                    continue
+
+                info = infos[entry.index]
+                raw_bytes = _read_member_stream_bounded(zf, info, entry, deadline=deadline, limits=limits)
+                total_extracted_bytes += len(raw_bytes)
+                if total_extracted_bytes > limits.max_total_uncompressed_bytes:
+                    raise ZipArchiveError(
+                        413,
+                        "zip_bomb_detected",
+                        f"累计解压体积超过安全限制（最大 {limits.max_total_uncompressed_bytes // MIB} MB），已中止导入。",
+                    )
+
+                rel = PurePosixPath(entry.path)
+                filename = rel.name[:255] or f"entry_{entry.index}.bin"
+                sub_dir = str(rel.parent) if str(rel.parent) not in {"", "."} else ""
+                target_folder_path = f"{root_folder_label}/{sub_dir}" if sub_dir else root_folder_label
+
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                existing = db.scalar(
+                    select(FileRecord).where(
+                        FileRecord.workspace_id == workspace_id,
+                        FileRecord.sha256 == digest,
+                        FileRecord.original_name == filename,
+                    )
                 )
-                continue
+                if existing is not None:
+                    staged.append(
+                        {
+                            "deduped": True,
+                            "existing_id": existing.id,
+                            "archive_path": entry.path,
+                            "target_folder_path": target_folder_path,
+                        }
+                    )
+                    continue
 
-            info = infos[entry.index]
-            raw_bytes = _read_member_stream_bounded(zf, info, entry, deadline=deadline, limits=limits)
-            total_extracted_bytes += len(raw_bytes)
-            if total_extracted_bytes > limits.max_total_uncompressed_bytes:
-                raise ZipArchiveError(
-                    413,
-                    "zip_bomb_detected",
-                    f"累计解压体积超过安全限制（最大 {limits.max_total_uncompressed_bytes // MIB} MB），已中止导入。",
-                )
-
-            rel = PurePosixPath(entry.path)
-            filename = rel.name[:255] or f"entry_{entry.index}.bin"
-            sub_dir = str(rel.parent) if str(rel.parent) not in {"", "."} else ""
-            target_folder_path = f"{root_folder_label}/{sub_dir}" if sub_dir else root_folder_label
-            folder = _ensure_library_folder(
-                db,
-                workspace_id=workspace_id,
-                actor_id=actor_id,
-                raw_path=target_folder_path,
-            ) or root_folder
-
-            digest = hashlib.sha256(raw_bytes).hexdigest()
-            existing = db.scalar(
-                select(FileRecord).where(
-                    FileRecord.workspace_id == workspace_id,
-                    FileRecord.sha256 == digest,
-                    FileRecord.original_name == filename,
-                )
-            )
-            if existing is not None:
-                record = existing
-                deduped = True
-                if record.folder_id is None and folder is not None:
-                    record.folder_id = folder.id
-            else:
                 resolved_name = file_service._unique_original_name(
                     db,
                     workspace_id,
                     filename,
                     digest,
                 ) or filename
+                # Also disambiguate intra-ZIP duplicate filenames before DB insertion.
+                if resolved_name.casefold() in reserved_names:
+                    stem = Path(resolved_name).stem
+                    suffix = Path(resolved_name).suffix
+                    counter = 2
+                    while True:
+                        candidate = f"{stem} ({counter}){suffix}"[:255]
+                        if candidate.casefold() not in reserved_names:
+                            resolved_name = candidate
+                            break
+                        counter += 1
+                reserved_names.add(resolved_name.casefold())
+
                 object_key, stored_sha, stored_size = _store_bytes_sync(
                     storage,
                     workspace_id=workspace_id,
                     original_name=resolved_name,
                     data=raw_bytes,
                 )
+                newly_stored_keys.append(object_key)
                 guessed_mime, _ = mimetypes.guess_type(resolved_name)
                 capability = _classify_parse_capability(resolved_name)
+                staged.append(
+                    {
+                        "deduped": False,
+                        "archive_path": entry.path,
+                        "target_folder_path": target_folder_path,
+                        "original_name": resolved_name,
+                        "object_key": object_key,
+                        "mime_type": guessed_mime or "application/octet-stream",
+                        "size_bytes": stored_size,
+                        "sha256": stored_sha,
+                        "parse_capability": capability,
+                    }
+                )
+
+        # Phase 2 (short DB transaction): write folders, FileRecords, and session links.
+        root_folder = _ensure_library_folder(
+            db,
+            workspace_id=workspace_id,
+            actor_id=actor_id,
+            raw_path=root_folder_label,
+        )
+        folder_cache: dict[str, FileLibraryFolder | None] = {root_folder_label: root_folder}
+
+        for item in staged:
+            target_folder_path = item["target_folder_path"]
+            if target_folder_path not in folder_cache:
+                folder_cache[target_folder_path] = (
+                    _ensure_library_folder(
+                        db,
+                        workspace_id=workspace_id,
+                        actor_id=actor_id,
+                        raw_path=target_folder_path,
+                    )
+                    or root_folder
+                )
+            folder = folder_cache[target_folder_path]
+
+            if item["deduped"]:
+                record = db.get(FileRecord, item["existing_id"])
+                if record is None:
+                    continue
+                if record.folder_id is None and folder is not None:
+                    record.folder_id = folder.id
+                deduped = True
+            else:
                 record = FileRecord(
                     id=new_id(),
                     workspace_id=workspace_id,
-                    original_name=resolved_name,
+                    original_name=item["original_name"],
                     folder_id=folder.id if folder is not None else None,
-                    object_key=object_key,
-                    mime_type=guessed_mime or "application/octet-stream",
-                    size_bytes=stored_size,
-                    sha256=stored_sha,
+                    object_key=item["object_key"],
+                    mime_type=item["mime_type"],
+                    size_bytes=item["size_bytes"],
+                    sha256=item["sha256"],
                     storage_status="stored",
-                    parse_capability=capability,
+                    parse_capability=item["parse_capability"],
                     parse_status="not_requested",
                     source="zip_extract" if chat_session_id else "library_upload",
                     created_by=actor_id,
@@ -1360,7 +1630,7 @@ def extract_zip_to_workspace(
                 {
                     "file_id": record.id,
                     "original_name": record.original_name,
-                    "archive_path": entry.path,
+                    "archive_path": item["archive_path"],
                     "folder_path": folder.path if folder is not None else root_folder_label,
                     "mime_type": record.mime_type,
                     "size_bytes": record.size_bytes,
@@ -1370,10 +1640,18 @@ def extract_zip_to_workspace(
                 }
             )
 
-    if commit:
-        db.commit()
-    else:
-        db.flush()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+    except Exception:
+        if commit:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        _cleanup_orphans()
+        raise
 
     return {
         "ok": True,

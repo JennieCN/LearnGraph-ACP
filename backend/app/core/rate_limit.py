@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import time
 import threading
 from collections import defaultdict, deque
@@ -7,6 +8,35 @@ from collections import defaultdict, deque
 from fastapi import Request
 
 from app.core.errors import AppError
+
+
+def _parse_valid_ip(raw: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    # Strip optional IPv6 bracket notation or port suffix if a proxy added one.
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1 : candidate.index("]")]
+    try:
+        return ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+
+
+def _is_trusted_local_proxy(host: str | None) -> bool:
+    if not host:
+        return False
+    parsed = _parse_valid_ip(host)
+    if parsed is None:
+        return False
+    if parsed.is_loopback:
+        return True
+    # IPv4-mapped IPv6 loopback (e.g. ::ffff:127.0.0.1)
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped.is_loopback
+    return False
 
 
 class SlidingWindowRateLimiter:
@@ -46,12 +76,23 @@ class SlidingWindowRateLimiter:
 
 
 def client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
-    return request.client.host if request.client else "unknown"
+    peer_host = request.client.host if request.client else ""
+    if _is_trusted_local_proxy(peer_host):
+        cf_ip = _parse_valid_ip(request.headers.get("cf-connecting-ip"))
+        if cf_ip is not None:
+            return str(cf_ip)
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            for item in reversed(forwarded.split(",")):
+                parsed = _parse_valid_ip(item)
+                if parsed is None:
+                    continue
+                if parsed.is_loopback:
+                    continue
+                if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None and parsed.ipv4_mapped.is_loopback:
+                    continue
+                return str(parsed)
+    return peer_host or "unknown"
 
 
 def enforce_auth_rate_limit(request: Request, limiter: SlidingWindowRateLimiter) -> None:

@@ -3,6 +3,7 @@ import type { UserProfile } from '@/types/auth'
 
 export type AuthContextValue = {
   authenticated: boolean
+  restoring: boolean
   username: string
   avatarUrl: string | null
   updateProfile: (profile: UserProfile) => void

@@ -39,7 +39,7 @@ from starlette.background import BackgroundTask
 from app.api.deps import AppSettings, DB
 from app.api.routers.artifact_gateway import download_shared_artifact
 from app.api.routers import runtime_libs as runtime_libs_router
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.database import init_database
 from app.core.errors import install_error_handlers
 from app.providers.storage_factory import object_storage_provider
@@ -448,7 +448,7 @@ def serve_bundle_preview(
         "Cross-Origin-Resource-Policy": "cross-origin",
         "Content-Security-Policy": (
             "default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; "
-            "frame-src 'none'; object-src 'none'; manifest-src 'none'; script-src 'self' https: http:; "
+            "frame-src 'none'; object-src 'none'; manifest-src 'none'; script-src 'self'; "
             "style-src 'self' 'unsafe-inline' https: http:; img-src 'self' data: blob: https: http:; "
             "font-src 'self' data: https: http:; media-src 'self' data: blob: https: http:; "
             "worker-src blob:"
@@ -467,8 +467,8 @@ def serve_bundle_preview(
             import_map_json = json.dumps(import_map, separators=(",", ":"))
             digest = base64.b64encode(hashlib.sha256(import_map_json.encode("utf-8")).digest()).decode("ascii")
             headers["Content-Security-Policy"] = headers["Content-Security-Policy"].replace(
-                "script-src 'self' https: http:;",
-                f"script-src 'self' 'sha256-{digest}' https: http:;",
+                "script-src 'self';",
+                f"script-src 'self' 'sha256-{digest}';",
                 1,
             )
         payload = _inject_runtime_shim(
@@ -495,8 +495,19 @@ async def lifespan(_: FastAPI):
     yield
 
 
-preview_app = FastAPI(title="LearnGraph subapp preview", lifespan=lifespan)
-install_error_handlers(preview_app)
-preview_app.include_router(router)
-preview_app.include_router(health_router)
-preview_app.include_router(runtime_libs_router.router, prefix="/api/v1")
+def create_preview_app(app_settings: Settings | None = None) -> FastAPI:
+    resolved = app_settings or get_settings()
+    docs_kwargs = (
+        {}
+        if resolved.api_docs_enabled
+        else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    )
+    instance = FastAPI(title="LearnGraph subapp preview", lifespan=lifespan, **docs_kwargs)
+    install_error_handlers(instance)
+    instance.include_router(router)
+    instance.include_router(health_router)
+    instance.include_router(runtime_libs_router.router, prefix="/api/v1")
+    return instance
+
+
+preview_app = create_preview_app()

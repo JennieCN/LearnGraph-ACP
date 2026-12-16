@@ -431,6 +431,17 @@ def _summarize_parameters_schema(parameters: Any) -> dict[str, Any]:
     return summary
 
 
+def _merge_flat_args(
+    arguments: dict[str, Any] | None = None,
+    **flat: Any,
+) -> dict[str, Any]:
+    """Fold top-level compatibility kwargs into an ``arguments`` dict (explicit ``arguments`` wins)."""
+    merged: dict[str, Any] = {k: v for k, v in flat.items() if v is not None}
+    if isinstance(arguments, dict):
+        merged.update(arguments)
+    return merged
+
+
 def _resolve_action(
     action: str,
     mapping: dict[str, str],
@@ -741,8 +752,12 @@ class LearnGraphMCPTools:
         kind: str = "all",
         limit: int = 20,
         offset: int = 0,
+        cross_session: bool | None = None,
+        graph_id: str | None = None,
+        goal_id: str | None = None,
         _token: str | None = None,
     ) -> str:
+        _ = (cross_session, graph_id, goal_id)
         ctx = self.resolve_turn_context(_token)
         try:
             bounded_limit = max(1, min(50, int(limit)))
@@ -1193,30 +1208,71 @@ class LearnGraphMCPTools:
         *,
         node_id: str | None = None,
         limit: int = 100,
+        graph_id: str | None = None,
+        goal_id: str | None = None,
+        cross_session: bool | None = None,
+        arguments: dict[str, Any] | None = None,
         _token: str | None = None,
     ) -> str:
+        _ = cross_session
         ctx = self.resolve_turn_context(_token)
         try:
-            bounded_limit = max(1, min(100, int(limit)))
+            merged = _merge_flat_args(
+                arguments,
+                node_id=node_id,
+                limit=limit,
+                graph_id=graph_id,
+                goal_id=goal_id,
+            )
+            resolved_node_id = merged.get("node_id")
+            resolved_graph_id = merged.get("graph_id")
+            resolved_goal_id = merged.get("goal_id")
+            bounded_limit = max(1, min(100, int(merged.get("limit") or 100)))
             with self._open_db(ctx) as db:
                 ws_ctx = self._build_workspace_context(db, ctx)
                 from app.services.authorization import AuthorizationService
                 from app.services.learning import EvidenceService
 
                 authz = AuthorizationService(db, ws_ctx.principal)
-                if node_id and not authz.can_access_bindings(
-                    ws_ctx.workspace, "read", node_id=str(node_id)
+                if resolved_node_id and not authz.can_access_bindings(
+                    ws_ctx.workspace, "read", node_id=str(resolved_node_id)
                 ):
                     raise AppError(
                         404, "graph_node_not_found", "Graph node was not found"
                     )
+                allowed_node_ids: set[str] | None = None
+                if resolved_graph_id or resolved_goal_id:
+                    target_graph_ids: list[str] = []
+                    if resolved_graph_id:
+                        target_graph_ids.append(str(resolved_graph_id))
+                    elif resolved_goal_id:
+                        target_graph_ids = list(
+                            db.scalars(
+                                select(Graph.id).where(
+                                    Graph.workspace_id == ctx.workspace_id,
+                                    Graph.goal_id == str(resolved_goal_id),
+                                )
+                            )
+                        )
+                    if target_graph_ids:
+                        allowed_node_ids = set(
+                            db.scalars(
+                                select(GraphNode.id).where(
+                                    GraphNode.workspace_id == ctx.workspace_id,
+                                    GraphNode.graph_id.in_(target_graph_ids),
+                                )
+                            )
+                        )
+                    else:
+                        allowed_node_ids = set()
                 mastery = EvidenceService(
                     db, ctx.workspace_id, ctx.actor_id
                 ).mastery()
                 visible = [
                     item
                     for item in mastery
-                    if (not node_id or item.node_id == node_id)
+                    if (not resolved_node_id or item.node_id == resolved_node_id)
+                    and (allowed_node_ids is None or item.node_id in allowed_node_ids)
                     and authz.can_access_bindings(
                         ws_ctx.workspace, "read", node_id=item.node_id
                     )
@@ -1513,16 +1569,51 @@ class LearnGraphMCPTools:
         file_id: str | None = None,
         resource_kind: str = "file",
         page: int | None = None,
+        page_start: int | None = None,
         page_end: int | None = None,
         locator: str | None = None,
+        entry_path: str | None = None,
+        paths: list[str] | None = None,
+        folder_name: str | None = None,
         offset: int = 0,
         max_chars: int = 4000,
         limit: int = 8,
         session_id: str | None = None,
+        cross_session: bool | None = None,
+        arguments: dict[str, Any] | None = None,
         _token: str | None = None,
     ) -> Any:
+        _ = cross_session
         ctx = self.resolve_turn_context(_token)
         try:
+            merged = _merge_flat_args(
+                arguments,
+                query=query,
+                file_id=file_id,
+                resource_kind=resource_kind,
+                page=page if page is not None else page_start,
+                page_end=page_end,
+                locator=locator if locator is not None else entry_path,
+                paths=paths,
+                folder_name=folder_name,
+                offset=offset,
+                max_chars=max_chars,
+                limit=limit,
+                session_id=session_id,
+            )
+            query = merged.get("query")
+            file_id = merged.get("file_id") or merged.get("resource_id")
+            resource_kind = str(merged.get("resource_kind") or "file")
+            page = merged.get("page") if merged.get("page") is not None else merged.get("page_start")
+            page_end = merged.get("page_end")
+            locator = merged.get("locator") or merged.get("entry_path")
+            paths = merged.get("paths")
+            folder_name = merged.get("folder_name")
+            offset = int(merged.get("offset") or 0)
+            max_chars = int(merged.get("max_chars") or 4000)
+            limit = int(merged.get("limit") or 8)
+            session_id = merged.get("session_id")
+
             normalized_action = (action or "list").strip().casefold()
             if normalized_action == "list":
                 args: dict[str, Any] = {}
@@ -1543,10 +1634,14 @@ class LearnGraphMCPTools:
                     "file_id": file_id,
                     "target": "extract",
                 }
-                if locator and locator.strip():
-                    extract_args["entry_path"] = locator.strip()
-                elif query and query.strip():
-                    extract_args["entry_path"] = query.strip()
+                if paths:
+                    extract_args["paths"] = paths
+                if folder_name and str(folder_name).strip():
+                    extract_args["folder_name"] = str(folder_name).strip()
+                if locator and str(locator).strip():
+                    extract_args["entry_path"] = str(locator).strip()
+                elif query and str(query).strip():
+                    extract_args["entry_path"] = str(query).strip()
                 return self._dispatch_runtime_tool(ctx, "read_session_file", extract_args)
 
             if normalized_action == "read" and file_id and resource_kind == "file":
@@ -1569,17 +1664,16 @@ class LearnGraphMCPTools:
                         "file_id": file_id,
                         "target": "context",
                     }
-                    if is_zip_target:
-                        if locator and locator.strip():
-                            read_session_args["entry_path"] = locator.strip()
-                        if page is not None:
-                            read_session_args["page"] = int(page)
-                        if page_end is not None:
-                            read_session_args["page_end"] = int(page_end)
-                        if offset:
-                            read_session_args["offset"] = max(0, int(offset))
-                        if max_chars:
-                            read_session_args["max_chars"] = max(200, min(24_000, int(max_chars)))
+                    if is_zip_target and locator and str(locator).strip():
+                        read_session_args["entry_path"] = str(locator).strip()
+                    if page is not None:
+                        read_session_args["page"] = int(page)
+                    if page_end is not None:
+                        read_session_args["page_end"] = int(page_end)
+                    if offset:
+                        read_session_args["offset"] = max(0, int(offset))
+                    if max_chars:
+                        read_session_args["max_chars"] = max(200, min(24_000, int(max_chars)))
                     return self._dispatch_runtime_tool(
                         ctx,
                         "read_session_file",
@@ -1630,6 +1724,7 @@ class LearnGraphMCPTools:
                         "resource_kind": resource_kind,
                         "resource_id": file_id,
                         "max_chars": max(200, min(12_000, int(max_chars))),
+                        "_model_supports_image_input": True,
                     }
                     if page is not None:
                         read_args["page"] = int(page)
@@ -1647,7 +1742,9 @@ class LearnGraphMCPTools:
                         arguments=read_args,
                         settings=self._get_settings(),
                     )
-                    return _truncate_json(res)
+                    raw_images = res.pop("_model_image_parts", None) if isinstance(res, dict) else None
+                    image_contents = _convert_model_image_parts(raw_images)
+                    return _pack_multimodal_result(_truncate_json(res), image_contents)
 
                 return _truncate_json(
                     {
@@ -1671,6 +1768,16 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        goal_id: str | None = None,
+        question: str | None = None,
+        questions: list[dict[str, Any]] | None = None,
+        options: list[Any] | None = None,
+        title: str | None = None,
+        intent: str | None = None,
+        time_limit: str | None = None,
+        desired_outcome: str | None = None,
+        constraints: dict[str, Any] | None = None,
+        assumptions: list[dict[str, Any]] | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1678,7 +1785,20 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _GOAL_CLARIFY_ACTIONS, tool_label="lg_goal_clarify"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                goal_id=goal_id,
+                question=question,
+                questions=questions,
+                options=options,
+                title=title,
+                intent=intent,
+                time_limit=time_limit,
+                desired_outcome=desired_outcome,
+                constraints=constraints,
+                assumptions=assumptions,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1690,6 +1810,14 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        graph_id: str | None = None,
+        node_id: str | None = None,
+        title: str | None = None,
+        label: str | None = None,
+        description: str | None = None,
+        theme: str | None = None,
+        color: str | None = None,
+        cover_config: dict[str, Any] | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1697,7 +1825,18 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _GRAPH_MANAGE_ACTIONS, tool_label="lg_graph_manage"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                graph_id=graph_id,
+                node_id=node_id,
+                title=title,
+                label=label,
+                description=description,
+                theme=theme,
+                color=color,
+                cover_config=cover_config,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1709,6 +1848,21 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        goal_id: str | None = None,
+        graph_id: str | None = None,
+        node_id: str | None = None,
+        schedule_id: str | None = None,
+        item_id: str | None = None,
+        title: str | None = None,
+        status: str | None = None,
+        due_at: str | None = None,
+        scheduled_for: str | None = None,
+        priority: str | None = None,
+        notes: str | None = None,
+        reason: str | None = None,
+        limit: int | None = None,
+        days: int | None = None,
+        tz_offset_minutes: int | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1718,7 +1872,25 @@ class LearnGraphMCPTools:
                 _ROADMAP_SCHEDULE_ACTIONS,
                 tool_label="lg_roadmap_and_schedule",
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                goal_id=goal_id,
+                graph_id=graph_id,
+                node_id=node_id,
+                schedule_id=schedule_id,
+                item_id=item_id,
+                title=title,
+                status=status,
+                due_at=due_at,
+                scheduled_for=scheduled_for,
+                priority=priority,
+                notes=notes,
+                reason=reason,
+                limit=limit,
+                days=days,
+                tz_offset_minutes=tz_offset_minutes,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1766,6 +1938,37 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        file_id: str | None = None,
+        file_ids: list[str] | None = None,
+        page: int | None = None,
+        page_start: int | None = None,
+        page_end: int | None = None,
+        section: str | None = None,
+        chunk_start: int | None = None,
+        chunk_end: int | None = None,
+        paragraph_start: int | None = None,
+        paragraph_end: int | None = None,
+        query: str | None = None,
+        cursor: str | None = None,
+        max_tokens: int | None = None,
+        table_index: int | None = None,
+        sheet: str | None = None,
+        image_index: int | None = None,
+        scan_id: str | None = None,
+        task: str | None = None,
+        batch_index: int | None = None,
+        summary: str | None = None,
+        findings: Any = None,
+        error: str | None = None,
+        batch_tokens: int | None = None,
+        max_workers: int | None = None,
+        result_ref: str | None = None,
+        field: str | None = None,
+        pattern: str | None = None,
+        max_chars: int | None = None,
+        locator: str | None = None,
+        entry_path: str | None = None,
+        limit: int | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1773,7 +1976,48 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _DOCUMENT_READ_ACTIONS, tool_label="lg_document_read"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                file_id=file_id,
+                file_ids=file_ids,
+                page=page,
+                page_start=page_start,
+                page_end=page_end,
+                section=section,
+                chunk_start=chunk_start,
+                chunk_end=chunk_end,
+                paragraph_start=paragraph_start,
+                paragraph_end=paragraph_end,
+                query=query,
+                cursor=cursor,
+                max_tokens=max_tokens,
+                table_index=table_index,
+                sheet=sheet,
+                image_index=image_index,
+                scan_id=scan_id,
+                task=task,
+                batch_index=batch_index,
+                summary=summary,
+                findings=findings,
+                error=error,
+                batch_tokens=batch_tokens,
+                max_workers=max_workers,
+                result_ref=result_ref,
+                field=field,
+                pattern=pattern,
+                max_chars=max_chars,
+                locator=locator if locator is not None else entry_path,
+                limit=limit,
+            )
+            if target == "file_read" and "page" in args:
+                p_val = args.pop("page")
+                if p_val is not None:
+                    args.setdefault("page_start", p_val)
+                    args.setdefault("page_end", p_val)
+            if target in {"file_inspect", "file_outline", "file_search", "file_read", "file_read_table", "file_read_image", "file_summary"}:
+                args.pop("limit", None)
+                args.pop("locator", None)
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1785,6 +2029,10 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        file_id: str | None = None,
+        prompt: str | None = None,
+        language: str | None = None,
+        model_id: str | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1792,7 +2040,14 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _MEDIA_ANALYZE_ACTIONS, tool_label="lg_media_analyze"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                file_id=file_id,
+                prompt=prompt,
+                language=language,
+                model_id=model_id,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1857,6 +2112,15 @@ class LearnGraphMCPTools:
         *,
         action: str = "emit",
         arguments: dict[str, Any] | None = None,
+        title: str | None = None,
+        preview_html: str | None = None,
+        html: str | None = None,
+        content: str | None = None,
+        fallback_text: str | None = None,
+        height_mode: str | None = None,
+        preferred_height: int | None = None,
+        card_id: str | None = None,
+        artifact_id: str | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1864,7 +2128,18 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _CANVAS_MAGIC_CARD_ACTIONS, tool_label="lg_canvas_magic_card"
             )
-            payload_args = dict(arguments or {})
+            payload_args = _merge_flat_args(
+                arguments,
+                title=title,
+                preview_html=preview_html,
+                html=html,
+                content=content,
+                fallback_text=fallback_text,
+                height_mode=height_mode,
+                preferred_height=preferred_height,
+                card_id=card_id,
+                artifact_id=artifact_id,
+            )
             if target == "canvas_emit_magic_card" and not payload_args.get("preview_html"):
                 for alias in ("html", "html_content", "content"):
                     candidate = payload_args.get(alias)
@@ -1884,6 +2159,10 @@ class LearnGraphMCPTools:
         *,
         action: str = "emit",
         arguments: dict[str, Any] | None = None,
+        component: str | None = None,
+        title: str | None = None,
+        props: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1891,7 +2170,14 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _CANVAS_COMPONENT_ACTIONS, tool_label="lg_canvas_component"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                component=component,
+                title=title,
+                props=props,
+                data=data,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1903,12 +2189,27 @@ class LearnGraphMCPTools:
         *,
         action: str = "create",
         arguments: dict[str, Any] | None = None,
+        title: str | None = None,
+        chart_type: str | None = None,
+        spec: dict[str, Any] | None = None,
+        data: Any = None,
+        chart_id: str | None = None,
+        file_id: str | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
         try:
             target = _resolve_action(action, _CHART_ACTIONS, tool_label="lg_chart")
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                title=title,
+                chart_type=chart_type,
+                spec=spec,
+                data=data,
+                chart_id=chart_id,
+                file_id=file_id,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1920,6 +2221,13 @@ class LearnGraphMCPTools:
         *,
         action: str = "show_widget",
         arguments: dict[str, Any] | None = None,
+        widget_type: str | None = None,
+        title: str | None = None,
+        props: dict[str, Any] | None = None,
+        query: str | None = None,
+        key: str | None = None,
+        setting_key: str | None = None,
+        value: Any = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -1927,7 +2235,17 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _WIDGET_SHOW_ACTIONS, tool_label="lg_widget_show"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                widget_type=widget_type,
+                title=title,
+                props=props,
+                query=query,
+                key=key,
+                setting_key=setting_key,
+                value=value,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1939,12 +2257,27 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        subapp_session_id: str | None = None,
+        session_id: str | None = None,
+        state: dict[str, Any] | None = None,
+        patch: dict[str, Any] | None = None,
+        base_version: int | None = None,
+        limit: int | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
         try:
             target = _resolve_action(action, _SUBAPP_ACTIONS, tool_label="lg_subapp")
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                subapp_session_id=subapp_session_id,
+                session_id=session_id,
+                state=state,
+                patch=patch,
+                base_version=base_version,
+                limit=limit,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -1960,6 +2293,11 @@ class LearnGraphMCPTools:
         *,
         action: str = "search",
         query: str | None = None,
+        queries: list[str] | None = None,
+        limit: int | None = None,
+        max_results: int | None = None,
+        time_range: str | None = None,
+        topic: str | None = None,
         arguments: dict[str, Any] | None = None,
         _token: str | None = None,
     ) -> Any:
@@ -1968,7 +2306,14 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _WEB_SEARCH_ACTIONS, tool_label="lg_web_search"
             )
-            args = dict(arguments or {})
+            args = _merge_flat_args(
+                arguments,
+                queries=queries,
+                limit=limit,
+                max_results=max_results,
+                time_range=time_range,
+                topic=topic,
+            )
             if query is not None and "query" not in args and target == "search_web":
                 args["query"] = query
             return self._dispatch_runtime_tool(ctx, target, args)
@@ -1983,6 +2328,11 @@ class LearnGraphMCPTools:
         *,
         action: str = "fetch",
         url: str | None = None,
+        max_chars: int | None = None,
+        prompt: str | None = None,
+        repo: str | None = None,
+        path: str | None = None,
+        branch: str | None = None,
         arguments: dict[str, Any] | None = None,
         _token: str | None = None,
     ) -> Any:
@@ -1991,7 +2341,14 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _WEB_FETCH_ACTIONS, tool_label="lg_web_fetch"
             )
-            args = dict(arguments or {})
+            args = _merge_flat_args(
+                arguments,
+                max_chars=max_chars,
+                prompt=prompt,
+                repo=repo,
+                path=path,
+                branch=branch,
+            )
             if url is not None and "url" not in args:
                 args["url"] = url
             return self._dispatch_runtime_tool(ctx, target, args)
@@ -2087,6 +2444,12 @@ class LearnGraphMCPTools:
         *,
         action: str = "search",
         arguments: dict[str, Any] | None = None,
+        query: str | None = None,
+        prompt: str | None = None,
+        title: str | None = None,
+        limit: int | None = None,
+        size: str | None = None,
+        source_file_ids: list[str] | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -2094,7 +2457,16 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _IMAGE_TOOL_ACTIONS, tool_label="lg_image_tools"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                query=query,
+                prompt=prompt,
+                title=title,
+                limit=limit,
+                size=size,
+                source_file_ids=source_file_ids,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -2106,6 +2478,12 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        city: str | None = None,
+        location: str | None = None,
+        query: str | None = None,
+        timezone: str | None = None,
+        topic: str | None = None,
+        limit: int | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -2113,7 +2491,16 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _REALTIME_INFO_ACTIONS, tool_label="lg_realtime_info"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                city=city,
+                location=location,
+                query=query,
+                timezone=timezone,
+                topic=topic,
+                limit=limit,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -2129,6 +2516,14 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        path: str | None = None,
+        file_path: str | None = None,
+        pattern: str | None = None,
+        query: str | None = None,
+        content: str | None = None,
+        symbol: str | None = None,
+        cwd: str | None = None,
+        limit: int | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -2138,7 +2533,17 @@ class LearnGraphMCPTools:
                 _DESKTOP_WORKSPACE_ACTIONS,
                 tool_label="lg_desktop_workspace",
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                path=path if path is not None else file_path,
+                pattern=pattern,
+                query=query,
+                content=content,
+                symbol=symbol,
+                cwd=cwd,
+                limit=limit,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -2150,6 +2555,12 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        command: str | None = None,
+        cmd: str | None = None,
+        cwd: str | None = None,
+        timeout: int | None = None,
+        command_id: str | None = None,
+        pid: int | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -2157,7 +2568,15 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _DESKTOP_EXEC_ACTIONS, tool_label="lg_desktop_exec"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                command=command if command is not None else cmd,
+                cwd=cwd,
+                timeout=timeout,
+                command_id=command_id,
+                pid=pid,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -2169,6 +2588,16 @@ class LearnGraphMCPTools:
         *,
         action: str,
         arguments: dict[str, Any] | None = None,
+        command: str | None = None,
+        cmd: str | None = None,
+        code: str | None = None,
+        path: str | None = None,
+        file_path: str | None = None,
+        content: str | None = None,
+        pattern: str | None = None,
+        query: str | None = None,
+        job_id: str | None = None,
+        result_ref: str | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -2184,7 +2613,18 @@ class LearnGraphMCPTools:
                 target = raw
             else:
                 target = f"sandbox_{raw}"
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            args = _merge_flat_args(
+                arguments,
+                command=command if command is not None else cmd,
+                code=code,
+                path=path if path is not None else file_path,
+                content=content,
+                pattern=pattern,
+                query=query,
+                job_id=job_id,
+                result_ref=result_ref,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -2331,6 +2771,19 @@ class LearnGraphMCPTools:
         *,
         action: str = "list",
         arguments: dict[str, Any] | None = None,
+        skill_key: str | None = None,
+        key: str | None = None,
+        name: str | None = None,
+        path: str | None = None,
+        file_path: str | None = None,
+        script: str | None = None,
+        script_path: str | None = None,
+        content: str | None = None,
+        enabled: bool | None = None,
+        reason: str | None = None,
+        query: str | None = None,
+        source_url: str | None = None,
+        limit: int | None = None,
         _token: str | None = None,
     ) -> Any:
         ctx = self.resolve_turn_context(_token)
@@ -2338,7 +2791,21 @@ class LearnGraphMCPTools:
             target = _resolve_action(
                 action, _SKILL_MANAGE_ACTIONS, tool_label="lg_skill_manage"
             )
-            return self._dispatch_runtime_tool(ctx, target, dict(arguments or {}))
+            resolved_skill_key = skill_key if skill_key is not None else key
+            args = _merge_flat_args(
+                arguments,
+                skill_key=resolved_skill_key,
+                name=name,
+                path=path if path is not None else file_path,
+                script=script if script is not None else script_path,
+                content=content,
+                enabled=enabled,
+                reason=reason,
+                query=query,
+                source_url=source_url,
+                limit=limit,
+            )
+            return self._dispatch_runtime_tool(ctx, target, args)
         except ToolError:
             raise
         except Exception as exc:
@@ -2370,9 +2837,18 @@ def build_learngraph_fastmcp(
         kind: str = "all",
         limit: int = 20,
         offset: int = 0,
+        cross_session: bool | None = None,
+        graph_id: str | None = None,
+        goal_id: str | None = None,
     ) -> str:
         return tools.lg_workspace_search(
-            query=query, kind=kind, limit=limit, offset=offset
+            query=query,
+            kind=kind,
+            limit=limit,
+            offset=offset,
+            cross_session=cross_session,
+            graph_id=graph_id,
+            goal_id=goal_id,
         )
 
     @mcp.tool(
@@ -2506,13 +2982,24 @@ def build_learngraph_fastmcp(
 
     @mcp.tool(
         name="lg_learning_mastery_read",
-        description="查询有证据支撑的知识节点掌握度与复习进度。",
+        description="查询有证据支撑的知识节点掌握度与复习进度（支持按 node_id / graph_id / goal_id 过滤）。",
     )
     def lg_learning_mastery_read(
         node_id: str | None = None,
         limit: int = 100,
+        graph_id: str | None = None,
+        goal_id: str | None = None,
+        cross_session: bool | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> str:
-        return tools.lg_learning_mastery_read(node_id=node_id, limit=limit)
+        return tools.lg_learning_mastery_read(
+            node_id=node_id,
+            limit=limit,
+            graph_id=graph_id,
+            goal_id=goal_id,
+            cross_session=cross_session,
+            arguments=arguments,
+        )
 
     @mcp.tool(
         name="lg_review_list_due",
@@ -2628,11 +3115,11 @@ def build_learngraph_fastmcp(
     @mcp.tool(
         name="lg_file_search_and_read",
         description=(
-            "检索/列出会话附件与资料库并精确读段，原生支持免 Docker 沙箱直接读取/解压 .zip 压缩包与原生图像回传。"
+            "检索/列出会话附件与资料库并精确读段，原生支持免 Docker 沙箱直接读取/解压 .zip 压缩包、按需解析未索引 PDF/DOCX/PPTX/XLSX 与原生图像回传。"
             "action='list' 列出会话文件；'search' 按 query 检索文件与文本块；"
             "'inspect' 查看材料摘要或 .zip 压缩包完整目录清单；"
             "'read' 按 file_id（读取 .zip 内子文件时用 locator='<包内路径>'，PDF/PPTX 可附 page/page_end，大文件可附 offset/max_chars）直接提取原文或图片；"
-            "'extract' 将 .zip 压缩包内的学习资料安全解包并导入当前工作区资料库与会话文件（可选 locator/query 过滤路径）。"
+            "'extract' 将 .zip 压缩包内的学习资料安全解包并导入当前工作区资料库与会话文件（可选 locator/query/paths 过滤路径）。"
         ),
     )
     def lg_file_search_and_read(
@@ -2641,12 +3128,18 @@ def build_learngraph_fastmcp(
         file_id: str | None = None,
         resource_kind: str = "file",
         page: int | None = None,
+        page_start: int | None = None,
         page_end: int | None = None,
         locator: str | None = None,
+        entry_path: str | None = None,
+        paths: list[str] | None = None,
+        folder_name: str | None = None,
         offset: int = 0,
         max_chars: int = 4000,
         limit: int = 8,
         session_id: str | None = None,
+        cross_session: bool | None = None,
+        arguments: dict[str, Any] | None = None,
     ) -> Any:
         return tools.lg_file_search_and_read(
             action=action,
@@ -2654,12 +3147,18 @@ def build_learngraph_fastmcp(
             file_id=file_id,
             resource_kind=resource_kind,
             page=page,
+            page_start=page_start,
             page_end=page_end,
             locator=locator,
+            entry_path=entry_path,
+            paths=paths,
+            folder_name=folder_name,
             offset=offset,
             max_chars=max_chars,
             limit=limit,
             session_id=session_id,
+            cross_session=cross_session,
+            arguments=arguments,
         )
 
     # ---------------- Group 1: Learning Core Parity ----------------
@@ -2669,28 +3168,70 @@ def build_learngraph_fastmcp(
         description=(
             "目标澄清与草稿编辑工具。action 可选："
             "'ask'（发起单个结构化澄清提问）、'ask_batch'（一次批量提问卡片）、"
-            "'edit_draft'（修改当前 clarifying 目标草稿）。参数通过 arguments 传入。"
+            "'edit_draft'（修改当前 clarifying 目标草稿）。参数可通过 arguments 或常用平铺字段传入。"
         ),
     )
     def lg_goal_clarify(
         action: str,
         arguments: dict[str, Any] | None = None,
+        goal_id: str | None = None,
+        question: str | None = None,
+        questions: list[dict[str, Any]] | None = None,
+        options: list[Any] | None = None,
+        title: str | None = None,
+        intent: str | None = None,
+        time_limit: str | None = None,
+        desired_outcome: str | None = None,
+        constraints: dict[str, Any] | None = None,
+        assumptions: list[dict[str, Any]] | None = None,
     ) -> Any:
-        return tools.lg_goal_clarify(action=action, arguments=arguments)
+        return tools.lg_goal_clarify(
+            action=action,
+            arguments=arguments,
+            goal_id=goal_id,
+            question=question,
+            questions=questions,
+            options=options,
+            title=title,
+            intent=intent,
+            time_limit=time_limit,
+            desired_outcome=desired_outcome,
+            constraints=constraints,
+            assumptions=assumptions,
+        )
 
     @mcp.tool(
         name="lg_graph_manage",
         description=(
             "图谱封面与候选节点管理工具。action 可选："
             "'cover_read'（读取图谱封面配置）、'cover_update'（更新封面主题/配色）、"
-            "'update_candidate_node'（修改候选图谱节点信息）。参数通过 arguments 传入。"
+            "'update_candidate_node'（修改候选图谱节点信息）。参数可通过 arguments 或常用平铺字段传入。"
         ),
     )
     def lg_graph_manage(
         action: str,
         arguments: dict[str, Any] | None = None,
+        graph_id: str | None = None,
+        node_id: str | None = None,
+        title: str | None = None,
+        label: str | None = None,
+        description: str | None = None,
+        theme: str | None = None,
+        color: str | None = None,
+        cover_config: dict[str, Any] | None = None,
     ) -> Any:
-        return tools.lg_graph_manage(action=action, arguments=arguments)
+        return tools.lg_graph_manage(
+            action=action,
+            arguments=arguments,
+            graph_id=graph_id,
+            node_id=node_id,
+            title=title,
+            label=label,
+            description=description,
+            theme=theme,
+            color=color,
+            cover_config=cover_config,
+        )
 
     @mcp.tool(
         name="lg_roadmap_and_schedule",
@@ -2698,14 +3239,47 @@ def build_learngraph_fastmcp(
             "学习路线图与日程计划工具。action 可选："
             "'roadmap_read'（读取路线图）、'roadmap_replan'（重排路线图）、"
             "'schedule_list'（查看学习日程）、'schedule_create'（创建行动计划）、"
-            "'schedule_update'（更新计划状态）。参数通过 arguments 传入。"
+            "'schedule_update'（更新计划状态）。参数可通过 arguments 或常用平铺字段传入。"
         ),
     )
     def lg_roadmap_and_schedule(
         action: str,
         arguments: dict[str, Any] | None = None,
+        goal_id: str | None = None,
+        graph_id: str | None = None,
+        node_id: str | None = None,
+        schedule_id: str | None = None,
+        item_id: str | None = None,
+        title: str | None = None,
+        status: str | None = None,
+        due_at: str | None = None,
+        scheduled_for: str | None = None,
+        priority: str | None = None,
+        notes: str | None = None,
+        reason: str | None = None,
+        limit: int | None = None,
+        days: int | None = None,
+        tz_offset_minutes: int | None = None,
     ) -> Any:
-        return tools.lg_roadmap_and_schedule(action=action, arguments=arguments)
+        return tools.lg_roadmap_and_schedule(
+            action=action,
+            arguments=arguments,
+            goal_id=goal_id,
+            graph_id=graph_id,
+            node_id=node_id,
+            schedule_id=schedule_id,
+            item_id=item_id,
+            title=title,
+            status=status,
+            due_at=due_at,
+            scheduled_for=scheduled_for,
+            priority=priority,
+            notes=notes,
+            reason=reason,
+            limit=limit,
+            days=days,
+            tz_offset_minutes=tz_offset_minutes,
+        )
 
     @mcp.tool(
         name="lg_learning_evidence_record",
@@ -2736,31 +3310,107 @@ def build_learngraph_fastmcp(
     @mcp.tool(
         name="lg_document_read",
         description=(
-            "文档深读 Harness 工具（PDF/PPTX/DOCX/XLSX/Markdown 等，支持原生图像回传）。"
+            "文档深读 Harness 工具（PDF/PPTX/DOCX/XLSX/Markdown 等，支持未索引按需解析与原生图像回传）。"
             "action 可选：'inspect'(检查元数据)、'outline'(提取目录大纲)、'search'(全文定位)、"
             "'read'(按页/段精读)、'read_table'(读表格)、'read_image'(读取页面/插图并返回图片)、"
             "'scan'(多页速览)、'summary'(章节摘要)、'read_tool_result'(翻页阅读截断的工具结果)。"
-            "参数通过 arguments 传入（通常含 file_id 等）。"
+            "参数可通过 arguments 或常用平铺字段（如 file_id, page_start/page, page_end, query）传入。"
         ),
     )
     def lg_document_read(
         action: str,
         arguments: dict[str, Any] | None = None,
+        file_id: str | None = None,
+        file_ids: list[str] | None = None,
+        page: int | None = None,
+        page_start: int | None = None,
+        page_end: int | None = None,
+        section: str | None = None,
+        chunk_start: int | None = None,
+        chunk_end: int | None = None,
+        paragraph_start: int | None = None,
+        paragraph_end: int | None = None,
+        query: str | None = None,
+        cursor: str | None = None,
+        max_tokens: int | None = None,
+        table_index: int | None = None,
+        sheet: str | None = None,
+        image_index: int | None = None,
+        scan_id: str | None = None,
+        task: str | None = None,
+        batch_index: int | None = None,
+        summary: str | None = None,
+        findings: Any = None,
+        error: str | None = None,
+        batch_tokens: int | None = None,
+        max_workers: int | None = None,
+        result_ref: str | None = None,
+        field: str | None = None,
+        pattern: str | None = None,
+        max_chars: int | None = None,
+        locator: str | None = None,
+        entry_path: str | None = None,
+        limit: int | None = None,
     ) -> Any:
-        return tools.lg_document_read(action=action, arguments=arguments)
+        return tools.lg_document_read(
+            action=action,
+            arguments=arguments,
+            file_id=file_id,
+            file_ids=file_ids,
+            page=page,
+            page_start=page_start,
+            page_end=page_end,
+            section=section,
+            chunk_start=chunk_start,
+            chunk_end=chunk_end,
+            paragraph_start=paragraph_start,
+            paragraph_end=paragraph_end,
+            query=query,
+            cursor=cursor,
+            max_tokens=max_tokens,
+            table_index=table_index,
+            sheet=sheet,
+            image_index=image_index,
+            scan_id=scan_id,
+            task=task,
+            batch_index=batch_index,
+            summary=summary,
+            findings=findings,
+            error=error,
+            batch_tokens=batch_tokens,
+            max_workers=max_workers,
+            result_ref=result_ref,
+            field=field,
+            pattern=pattern,
+            max_chars=max_chars,
+            locator=locator,
+            entry_path=entry_path,
+            limit=limit,
+        )
 
     @mcp.tool(
         name="lg_media_analyze",
         description=(
             "多媒体理解工具。action 可选：'analyze_image'（视觉分析指定图片文件）、"
-            "'transcribe_audio'（音频转写为文字）。参数通过 arguments 传入（如 file_id, prompt）。"
+            "'transcribe_audio'（音频转写为文字）。参数可通过 arguments 或 file_id/prompt/language 传入。"
         ),
     )
     def lg_media_analyze(
         action: str,
         arguments: dict[str, Any] | None = None,
+        file_id: str | None = None,
+        prompt: str | None = None,
+        language: str | None = None,
+        model_id: str | None = None,
     ) -> Any:
-        return tools.lg_media_analyze(action=action, arguments=arguments)
+        return tools.lg_media_analyze(
+            action=action,
+            arguments=arguments,
+            file_id=file_id,
+            prompt=prompt,
+            language=language,
+            model_id=model_id,
+        )
 
     # ---------------- Group 3: Interactive UI / Canvas / Charts / Widgets / SubApp ----------------
 
@@ -2808,40 +3458,87 @@ def build_learngraph_fastmcp(
             "Magic Card 交互式 HTML 卡片与作品发布工具。action 可选："
             "'emit'（canvas_emit_magic_card 生成可交互 HTML 卡片并推送到聊天与作品库；arguments 必填 title 与 preview_html（完整自包含 HTML 文档），可选 fallback_text, height_mode('auto'|'aspect-ratio'|'fixed'|'bounded'), preferred_height, card_id）、"
             "'publish'（artifact_publish_card 归档发布卡片）、"
-            "'contract'（canvas_get_render_contract 查询渲染契约与运行时库）。参数通过 arguments 传入。"
+            "'contract'（canvas_get_render_contract 查询渲染契约与运行时库）。参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_canvas_magic_card(
         action: str = "emit",
         arguments: dict[str, Any] | None = None,
+        title: str | None = None,
+        preview_html: str | None = None,
+        html: str | None = None,
+        content: str | None = None,
+        fallback_text: str | None = None,
+        height_mode: str | None = None,
+        preferred_height: int | None = None,
+        card_id: str | None = None,
+        artifact_id: str | None = None,
     ) -> Any:
-        return tools.lg_canvas_magic_card(action=action, arguments=arguments)
+        return tools.lg_canvas_magic_card(
+            action=action,
+            arguments=arguments,
+            title=title,
+            preview_html=preview_html,
+            html=html,
+            content=content,
+            fallback_text=fallback_text,
+            height_mode=height_mode,
+            preferred_height=preferred_height,
+            card_id=card_id,
+            artifact_id=artifact_id,
+        )
 
     @mcp.tool(
         name="lg_canvas_component",
         description=(
             "可信原生交互组件工具。action 可选：'emit'（canvas_emit_trusted_component 发射已授权组件卡片）、"
-            "'list'（component_list 列出可用可信组件）。参数通过 arguments 传入。"
+            "'list'（component_list 列出可用可信组件）。参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_canvas_component(
         action: str = "emit",
         arguments: dict[str, Any] | None = None,
+        component: str | None = None,
+        title: str | None = None,
+        props: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
     ) -> Any:
-        return tools.lg_canvas_component(action=action, arguments=arguments)
+        return tools.lg_canvas_component(
+            action=action,
+            arguments=arguments,
+            component=component,
+            title=title,
+            props=props,
+            data=data,
+        )
 
     @mcp.tool(
         name="lg_chart",
         description=(
             "原生图表工具。action 可选：'create'（create_chart 生成可视化图表卡片）、"
-            "'read'（read_chart 读取已有图表并回传原生图片供模型查看）。参数通过 arguments 传入。"
+            "'read'（read_chart 读取已有图表并回传原生图片供模型查看）。参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_chart(
         action: str = "create",
         arguments: dict[str, Any] | None = None,
+        title: str | None = None,
+        chart_type: str | None = None,
+        spec: dict[str, Any] | None = None,
+        data: Any = None,
+        chart_id: str | None = None,
+        file_id: str | None = None,
     ) -> Any:
-        return tools.lg_chart(action=action, arguments=arguments)
+        return tools.lg_chart(
+            action=action,
+            arguments=arguments,
+            title=title,
+            chart_type=chart_type,
+            spec=spec,
+            data=data,
+            chart_id=chart_id,
+            file_id=file_id,
+        )
 
     @mcp.tool(
         name="lg_widget_show",
@@ -2850,14 +3547,31 @@ def build_learngraph_fastmcp(
             "'show_widget'（show_native_widget 展示原生交互控件）、"
             "'show_card'（show_interactive_card 展示交互确认/选择卡片）、"
             "'settings_search' / 'settings_read' / 'settings_present'（搜索、读取或向用户呈现设置修改卡）。"
-            "参数通过 arguments 传入。"
+            "参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_widget_show(
         action: str = "show_widget",
         arguments: dict[str, Any] | None = None,
+        widget_type: str | None = None,
+        title: str | None = None,
+        props: dict[str, Any] | None = None,
+        query: str | None = None,
+        key: str | None = None,
+        setting_key: str | None = None,
+        value: Any = None,
     ) -> Any:
-        return tools.lg_widget_show(action=action, arguments=arguments)
+        return tools.lg_widget_show(
+            action=action,
+            arguments=arguments,
+            widget_type=widget_type,
+            title=title,
+            props=props,
+            query=query,
+            key=key,
+            setting_key=setting_key,
+            value=value,
+        )
 
     @mcp.tool(
         name="lg_subapp",
@@ -2865,14 +3579,29 @@ def build_learngraph_fastmcp(
             "双向交互子应用（SubApp）状态读写与事件分析工具。action 可选："
             "'observe'（subapp_observe 读取用户触发的子应用事件与当前状态）、"
             "'patch_state'（subapp_patch_state 通过 CAS 写入更新后的子应用状态）、"
-            "'analyze_events'（subapp_analyze_events 分析历史交互事件）。参数通过 arguments 传入。"
+            "'analyze_events'（subapp_analyze_events 分析历史交互事件）。参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_subapp(
         action: str,
         arguments: dict[str, Any] | None = None,
+        subapp_session_id: str | None = None,
+        session_id: str | None = None,
+        state: dict[str, Any] | None = None,
+        patch: dict[str, Any] | None = None,
+        base_version: int | None = None,
+        limit: int | None = None,
     ) -> Any:
-        return tools.lg_subapp(action=action, arguments=arguments)
+        return tools.lg_subapp(
+            action=action,
+            arguments=arguments,
+            subapp_session_id=subapp_session_id,
+            session_id=session_id,
+            state=state,
+            patch=patch,
+            base_version=base_version,
+            limit=limit,
+        )
 
     # ---------------- Group 4: Web, Papers, Images & Realtime Info ----------------
 
@@ -2887,9 +3616,23 @@ def build_learngraph_fastmcp(
     def lg_web_search(
         action: str = "search",
         query: str | None = None,
+        queries: list[str] | None = None,
+        limit: int | None = None,
+        max_results: int | None = None,
+        time_range: str | None = None,
+        topic: str | None = None,
         arguments: dict[str, Any] | None = None,
     ) -> Any:
-        return tools.lg_web_search(action=action, query=query, arguments=arguments)
+        return tools.lg_web_search(
+            action=action,
+            query=query,
+            queries=queries,
+            limit=limit,
+            max_results=max_results,
+            time_range=time_range,
+            topic=topic,
+            arguments=arguments,
+        )
 
     @mcp.tool(
         name="lg_web_fetch",
@@ -2903,9 +3646,23 @@ def build_learngraph_fastmcp(
     def lg_web_fetch(
         action: str = "fetch",
         url: str | None = None,
+        max_chars: int | None = None,
+        prompt: str | None = None,
+        repo: str | None = None,
+        path: str | None = None,
+        branch: str | None = None,
         arguments: dict[str, Any] | None = None,
     ) -> Any:
-        return tools.lg_web_fetch(action=action, url=url, arguments=arguments)
+        return tools.lg_web_fetch(
+            action=action,
+            url=url,
+            max_chars=max_chars,
+            prompt=prompt,
+            repo=repo,
+            path=path,
+            branch=branch,
+            arguments=arguments,
+        )
 
     @mcp.tool(
         name="lg_browser_read",
@@ -2971,28 +3728,58 @@ def build_learngraph_fastmcp(
         name="lg_image_tools",
         description=(
             "图片搜索与 AI 生图工具。action 可选：'search'（search_images 按 query 搜图）、"
-            "'generate'（generate_image 文生图/图生图并生成图片产物）。参数通过 arguments 传入。"
+            "'generate'（generate_image 文生图/图生图并生成图片产物）。参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_image_tools(
         action: str = "search",
         arguments: dict[str, Any] | None = None,
+        query: str | None = None,
+        prompt: str | None = None,
+        title: str | None = None,
+        limit: int | None = None,
+        size: str | None = None,
+        source_file_ids: list[str] | None = None,
     ) -> Any:
-        return tools.lg_image_tools(action=action, arguments=arguments)
+        return tools.lg_image_tools(
+            action=action,
+            arguments=arguments,
+            query=query,
+            prompt=prompt,
+            title=title,
+            limit=limit,
+            size=size,
+            source_file_ids=source_file_ids,
+        )
 
     @mcp.tool(
         name="lg_realtime_info",
         description=(
             "实时基础信息查询工具。action 可选：'time'（get_current_time 当前时间）、"
             "'location'（get_user_location 用户位置）、'weather'（get_weather 天气预报并渲染原生天气卡）、"
-            "'news'（get_news 近期新闻订阅）。参数通过 arguments 传入。"
+            "'news'（get_news 近期新闻订阅）。参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_realtime_info(
         action: str,
         arguments: dict[str, Any] | None = None,
+        city: str | None = None,
+        location: str | None = None,
+        query: str | None = None,
+        timezone: str | None = None,
+        topic: str | None = None,
+        limit: int | None = None,
     ) -> Any:
-        return tools.lg_realtime_info(action=action, arguments=arguments)
+        return tools.lg_realtime_info(
+            action=action,
+            arguments=arguments,
+            city=city,
+            location=location,
+            query=query,
+            timezone=timezone,
+            topic=topic,
+            limit=limit,
+        )
 
     # ---------------- Group 5: Workspace Code, Desktop Terminal & Sandbox ----------------
 
@@ -3003,28 +3790,62 @@ def build_learngraph_fastmcp(
             "action 可选：list_files, read_file, glob, grep, write_file, edit_file, apply_patch, "
             "file_outline, file_summary, read_symbol, file_diff, replace_symbol, publish_file, "
             "preview_start, preview_status, preview_stop, validate_web_app, validate_interaction_contract, "
-            "publish_web_app, frontend_build, frontend_verify。参数通过 arguments 传入。"
+            "publish_web_app, frontend_build, frontend_verify。参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_desktop_workspace(
         action: str,
         arguments: dict[str, Any] | None = None,
+        path: str | None = None,
+        file_path: str | None = None,
+        pattern: str | None = None,
+        query: str | None = None,
+        content: str | None = None,
+        symbol: str | None = None,
+        cwd: str | None = None,
+        limit: int | None = None,
     ) -> Any:
-        return tools.lg_desktop_workspace(action=action, arguments=arguments)
+        return tools.lg_desktop_workspace(
+            action=action,
+            arguments=arguments,
+            path=path,
+            file_path=file_path,
+            pattern=pattern,
+            query=query,
+            content=content,
+            symbol=symbol,
+            cwd=cwd,
+            limit=limit,
+        )
 
     @mcp.tool(
         name="lg_desktop_exec",
         description=(
             "在 LearnGraph 授权的本机桌面工作区内执行受控终端命令与进程管理（严格走 LearnGraph desktop_shell 权限边界，实时推送命令输出）。"
             "action 可选：shell_action, shell_exec, run_command, get_command, stop_command, list_processes, wait_commands。"
-            "参数通过 arguments 传入。"
+            "参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_desktop_exec(
         action: str,
         arguments: dict[str, Any] | None = None,
+        command: str | None = None,
+        cmd: str | None = None,
+        cwd: str | None = None,
+        timeout: int | None = None,
+        command_id: str | None = None,
+        pid: int | None = None,
     ) -> Any:
-        return tools.lg_desktop_exec(action=action, arguments=arguments)
+        return tools.lg_desktop_exec(
+            action=action,
+            arguments=arguments,
+            command=command,
+            cmd=cmd,
+            cwd=cwd,
+            timeout=timeout,
+            command_id=command_id,
+            pid=pid,
+        )
 
     @mcp.tool(
         name="lg_sandbox",
@@ -3033,14 +3854,37 @@ def build_learngraph_fastmcp(
             "action 可传 sandbox_* 完整名或去掉前缀的简名（如 exec, read_file, write_file, edit_file, list_files, "
             "grep, apply_patch, publish_file, publish_image, validate_web_app, validate_interaction_contract, "
             "publish_web_app, env_info, get_job, cancel_job, read_result, notebook, git, subagent 等，以及 frontend_build / frontend_verify）。"
-            "参数通过 arguments 传入。"
+            "参数可通过 arguments 或平铺字段传入。"
         ),
     )
     def lg_sandbox(
         action: str,
         arguments: dict[str, Any] | None = None,
+        command: str | None = None,
+        cmd: str | None = None,
+        code: str | None = None,
+        path: str | None = None,
+        file_path: str | None = None,
+        content: str | None = None,
+        pattern: str | None = None,
+        query: str | None = None,
+        job_id: str | None = None,
+        result_ref: str | None = None,
     ) -> Any:
-        return tools.lg_sandbox(action=action, arguments=arguments)
+        return tools.lg_sandbox(
+            action=action,
+            arguments=arguments,
+            command=command,
+            cmd=cmd,
+            code=code,
+            path=path,
+            file_path=file_path,
+            content=content,
+            pattern=pattern,
+            query=query,
+            job_id=job_id,
+            result_ref=result_ref,
+        )
 
     # ---------------- Group 6: Discovery, External MCP, Skills & Universal Invoke ----------------
 
@@ -3084,14 +3928,43 @@ def build_learngraph_fastmcp(
             "Agent Skills 管理与执行工具。action 可选："
             "'list'（列出可用 Skills）、'read'（读取 SKILL.md 与引用文档）、'used'（声明触发了某个 Skill）、"
             "'run_script'（在授权沙箱/桌面运行官方 Skill 脚本）、'manage_read' / 'install' / 'create' / 'write_file' / "
-            "'set_enabled' / 'delete_request'（管理操作）。参数通过 arguments 传入。"
+            "'set_enabled' / 'delete_request'（管理操作）。参数可通过 arguments 或常用平铺字段（如 skill_key, path, script）传入。"
         ),
     )
     def lg_skill_manage(
         action: str = "list",
         arguments: dict[str, Any] | None = None,
+        skill_key: str | None = None,
+        key: str | None = None,
+        name: str | None = None,
+        path: str | None = None,
+        file_path: str | None = None,
+        script: str | None = None,
+        script_path: str | None = None,
+        content: str | None = None,
+        enabled: bool | None = None,
+        reason: str | None = None,
+        query: str | None = None,
+        source_url: str | None = None,
+        limit: int | None = None,
     ) -> Any:
-        return tools.lg_skill_manage(action=action, arguments=arguments)
+        return tools.lg_skill_manage(
+            action=action,
+            arguments=arguments,
+            skill_key=skill_key,
+            key=key,
+            name=name,
+            path=path,
+            file_path=file_path,
+            script=script,
+            script_path=script_path,
+            content=content,
+            enabled=enabled,
+            reason=reason,
+            query=query,
+            source_url=source_url,
+            limit=limit,
+        )
 
     return mcp, tools
 

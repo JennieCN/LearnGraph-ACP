@@ -318,7 +318,7 @@ def execute_document_harness_tool(
     if name == "file_read":
         data = harness.file_read(
             str(arguments.get("file_id") or "").strip(),
-            page_start=arguments.get("page_start"),
+            page_start=arguments.get("page_start") or arguments.get("page"),
             page_end=arguments.get("page_end"),
             section=arguments.get("section"),
             chunk_start=arguments.get("chunk_start"),
@@ -327,7 +327,9 @@ def execute_document_harness_tool(
             paragraph_end=arguments.get("paragraph_end"),
             cursor=arguments.get("cursor"),
             max_tokens=arguments.get("max_tokens"),
+            model_supports_image_input=model_supports_image_input,
         )
+        image_parts = data.pop("_model_image_parts", None)
         sources = [
             {
                 "title": f"{data['filename']} · {chunk['locator']}",
@@ -339,7 +341,11 @@ def execute_document_harness_tool(
             }
             for chunk in data.get("chunks", [])
         ]
-        return runtime._success(data, {"tool": name, "file_id": data["file_id"]}, sources)
+        meta: dict[str, Any] = {"tool": name, "file_id": data["file_id"]}
+        if image_parts:
+            meta["model_image_parts"] = image_parts
+            meta["image_attached"] = True
+        return runtime._success(data, meta, sources)
 
     if name == "file_read_table":
         data = harness.file_read_table(
@@ -371,7 +377,12 @@ def execute_document_harness_tool(
             max_tokens=arguments.get("max_tokens"),
             model_supports_image_input=model_supports_image_input,
         )
-        return runtime._success(data, {"tool": name, "file_id": data["file_id"]}, [])
+        image_parts = data.pop("_model_image_parts", None)
+        meta: dict[str, Any] = {"tool": name, "file_id": data["file_id"]}
+        if image_parts:
+            meta["model_image_parts"] = image_parts
+            meta["image_attached"] = True
+        return runtime._success(data, meta, [])
 
     if name == "file_scan":
         data = harness.file_scan(

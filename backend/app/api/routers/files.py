@@ -46,8 +46,6 @@ from app.api.routers.file_library import router as file_library_router
 router = APIRouter(prefix="/files", tags=["files"])
 router.include_router(file_library_router)
 
-router.include_router(file_library_router)
-
 
 def _content_disposition(original_name: str) -> str:
     """Build an HTTP-safe attachment name without losing the Unicode filename."""

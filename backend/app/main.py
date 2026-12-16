@@ -12,7 +12,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.router import API_PREFIX, api_groups, api_router
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.database import init_database
 from app.core.errors import install_error_handlers
 from app.frontend_static import install_frontend_static
@@ -434,7 +434,7 @@ class SafeGZipMiddleware:
 
 
 class SecurityHeadersMiddleware:
-    """Add clickjacking headers without buffering SSE or streaming responses."""
+    """Add security & clickjacking headers without buffering SSE or streaming responses."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -444,6 +444,11 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        req_headers = Headers(scope=scope)
+        forwarded_proto = req_headers.get("x-forwarded-proto", "")
+        first_proto = forwarded_proto.split(",")[0].strip().lower() if forwarded_proto else ""
+        is_https = scope.get("scheme") == "https" or first_proto == "https"
+
         async def send_with_security_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
@@ -452,77 +457,99 @@ class SecurityHeadersMiddleware:
                     "Content-Security-Policy",
                     "frame-ancestors 'none'",
                 )
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault(
+                    "Referrer-Policy",
+                    "strict-origin-when-cross-origin",
+                )
+                if is_https:
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        "max-age=31536000; includeSubDomains",
+                    )
             await send(message)
 
         await self.app(scope, receive, send_with_security_headers)
 
 
+def create_app(app_settings: Settings | None = None) -> FastAPI:
+    resolved = app_settings or get_settings()
+    docs_kwargs = (
+        {}
+        if resolved.api_docs_enabled
+        else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    )
+    instance = FastAPI(
+        title="LearnGraph API",
+        version=resolved.app_version,
+        description=(
+            "# LearnGraph 后端 API\n\n"
+            "LearnGraph 是一个按工作区隔离的目标驱动学习图谱服务。API 负责目标澄清、" 
+            "图谱审核、学习会话、来源与证据、掌握度以及下一步行动的持久化编排。\n\n"
+            "## 请求约定\n"
+            "- 除 `/health` 和开发环境的登录接口外，必须携带 `Authorization: Bearer <token>`。\n"
+            "- 工作区资源必须携带 `X-Workspace-ID: <workspace_id>`；该 Header 只用于选择作用域，" 
+            "服务端仍会重新校验用户是否有权访问资源。\n"
+            "- JSON 请求使用 `application/json`；文件上传使用 `multipart/form-data`；流式对话使用 SSE。\n"
+            "- 成功响应的具体字段由每个接口的 `response_model` 展开显示；失败响应统一为 "
+            "`{\"error\": {\"code\": \"...\", \"message\": \"...\", \"details\": {}}}`。\n\n"
+            "## 外部能力\n"
+            "模型、搜索、网页抓取、研究、Memory 和 MCP 只通过显式配置的 Provider 调用。" 
+            "Provider 未配置或不可用时，接口会返回明确错误，不会伪造结果或静默切换。"
+        ),
+        openapi_tags=[
+            {"name": "health", "description": "健康检查：验证服务进程与 SQLite 是否可用，并报告远程能力开关。"},
+            {"name": "authentication-rbac", "description": "认证、会话、用户、组织、工作区和权限管理。"},
+            {"name": "dashboard", "description": "工作区首页聚合数据、指标和下一步行动。"},
+            {"name": "goals", "description": "目标澄清、Goal 确认、候选图谱生成与发布。"},
+            {"name": "graphs", "description": "目标图谱查询、节点编辑、合并审核、修订和学习关联。"},
+            {"name": "chat", "description": "学习会话、消息、消息分支和 SSE 流式对话。"},
+            {"name": "files", "description": "文件上传、解析、文本块、引用和删除影响预检。"},
+            {"name": "search", "description": "搜索和可追溯网页来源。"},
+            {"name": "evidence-mastery", "description": "证据审核、掌握度计算和复习调度。"},
+            {"name": "mcp-skills", "description": "MCP Server 与 Skill 的能力发现、授权、调用和撤销。"},
+            {"name": "providers", "description": "Provider 配置、能力探测、模型发现和启用状态。"},
+            {"name": "usage", "description": "Token、美元/人民币原币费用、预算和价格记录。"},
+            {"name": "sandbox", "description": "按工作区和会话隔离的固定文件任务、执行事实与清理。"},
+        ],
+        lifespan=lifespan,
+        **docs_kwargs,
+    )
+    instance.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved.cors_origins,
+        # Direct API access from a LAN-hosted frontend is supported as well as
+        # the normal same-origin Vite proxy. Keep credentials enabled while
+        # limiting the regex to private/local network addresses.
+        allow_origin_regex=(
+            r"^https?://(?:localhost|127\.0\.0\.1|10\.(?:\d{1,3}\.){2}\d{1,3}|"
+            r"192\.168\.(?:\d{1,3}\.)?\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2})"
+            r"(?::\d+)?$"
+        ),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    # Loopback traffic does not benefit from recompressing the UI at every cold launch.
+    bundled_desktop = (
+        resolved.deployment_profile == 'personal_desktop'
+        and os.environ.get('LEARNGRAPH_DESKTOP_PACKAGE') in ('portable', 'setup')
+    )
+    if not bundled_desktop:
+        instance.add_middleware(SafeGZipMiddleware, minimum_size=1024, compresslevel=5)
+    instance.add_middleware(SecurityHeadersMiddleware)
+    install_error_handlers(instance)
+    if bundled_desktop:
+        # A non-empty prefix avoids building all effective route contexts twice
+        # in FastAPI 0.139. Keep group ordering and each router's dependencies.
+        for group in api_groups:
+            instance.include_router(group, prefix=API_PREFIX)
+    else:
+        instance.include_router(api_router)
+    install_embedded_runtime(instance)
+    install_frontend_static(instance, resolved.resolved_frontend_dist)
+    return instance
+
+
 settings = get_settings()
-app = FastAPI(
-    title="LearnGraph API",
-    version=settings.app_version,
-    description=(
-        "# LearnGraph 后端 API\n\n"
-        "LearnGraph 是一个按工作区隔离的目标驱动学习图谱服务。API 负责目标澄清、" 
-        "图谱审核、学习会话、来源与证据、掌握度以及下一步行动的持久化编排。\n\n"
-        "## 请求约定\n"
-        "- 除 `/health` 和开发环境的登录接口外，必须携带 `Authorization: Bearer <token>`。\n"
-        "- 工作区资源必须携带 `X-Workspace-ID: <workspace_id>`；该 Header 只用于选择作用域，" 
-        "服务端仍会重新校验用户是否有权访问资源。\n"
-        "- JSON 请求使用 `application/json`；文件上传使用 `multipart/form-data`；流式对话使用 SSE。\n"
-        "- 成功响应的具体字段由每个接口的 `response_model` 展开显示；失败响应统一为 "
-        "`{\"error\": {\"code\": \"...\", \"message\": \"...\", \"details\": {}}}`。\n\n"
-        "## 外部能力\n"
-        "模型、搜索、网页抓取、研究、Memory 和 MCP 只通过显式配置的 Provider 调用。" 
-        "Provider 未配置或不可用时，接口会返回明确错误，不会伪造结果或静默切换。"
-    ),
-    openapi_tags=[
-        {"name": "health", "description": "健康检查：验证服务进程与 SQLite 是否可用，并报告远程能力开关。"},
-        {"name": "authentication-rbac", "description": "认证、会话、用户、组织、工作区和权限管理。"},
-        {"name": "dashboard", "description": "工作区首页聚合数据、指标和下一步行动。"},
-        {"name": "goals", "description": "目标澄清、Goal 确认、候选图谱生成与发布。"},
-        {"name": "graphs", "description": "目标图谱查询、节点编辑、合并审核、修订和学习关联。"},
-        {"name": "chat", "description": "学习会话、消息、消息分支和 SSE 流式对话。"},
-        {"name": "files", "description": "文件上传、解析、文本块、引用和删除影响预检。"},
-        {"name": "search", "description": "搜索和可追溯网页来源。"},
-        {"name": "evidence-mastery", "description": "证据审核、掌握度计算和复习调度。"},
-        {"name": "mcp-skills", "description": "MCP Server 与 Skill 的能力发现、授权、调用和撤销。"},
-        {"name": "providers", "description": "Provider 配置、能力探测、模型发现和启用状态。"},
-        {"name": "usage", "description": "Token、美元/人民币原币费用、预算和价格记录。"},
-        {"name": "sandbox", "description": "按工作区和会话隔离的固定文件任务、执行事实与清理。"},
-    ],
-    lifespan=lifespan,
-)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,
-    # Direct API access from a LAN-hosted frontend is supported as well as
-    # the normal same-origin Vite proxy. Keep credentials enabled while
-    # limiting the regex to private/local network addresses.
-    allow_origin_regex=(
-        r"^https?://(?:localhost|127\.0\.0\.1|10\.(?:\d{1,3}\.){2}\d{1,3}|"
-        r"192\.168\.(?:\d{1,3}\.)?\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2})"
-        r"(?::\d+)?$"
-    ),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-# Loopback traffic does not benefit from recompressing the UI at every cold launch.
-bundled_desktop = (
-    settings.deployment_profile == 'personal_desktop'
-    and os.environ.get('LEARNGRAPH_DESKTOP_PACKAGE') in ('portable', 'setup')
-)
-if not bundled_desktop:
-    app.add_middleware(SafeGZipMiddleware, minimum_size=1024, compresslevel=5)
-app.add_middleware(SecurityHeadersMiddleware)
-install_error_handlers(app)
-if bundled_desktop:
-    # A non-empty prefix avoids building all effective route contexts twice
-    # in FastAPI 0.139. Keep group ordering and each router's dependencies.
-    for group in api_groups:
-        app.include_router(group, prefix=API_PREFIX)
-else:
-    app.include_router(api_router)
-install_embedded_runtime(app)
-install_frontend_static(app, settings.resolved_frontend_dist)
+app = create_app(settings)

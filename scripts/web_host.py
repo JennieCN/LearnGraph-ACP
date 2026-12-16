@@ -41,6 +41,7 @@ _PASSTHROUGH_EXACT = frozenset({
     "LEARNGRAPH_SANDBOX_EXECUTION_SCHEDULER_ENABLED",
     "LEARNGRAPH_SANDBOX_NET_ENABLED",
     "LEARNGRAPH_RUNTIME_LIBS_ROOT",
+    "LEARNGRAPH_API_DOCS_ENABLED",
     "LEARNGRAPH_ENV",
 })
 _PASSTHROUGH_PREFIXES = (
@@ -98,6 +99,7 @@ def build_web_environment(
         "LEARNGRAPH_REGISTRATION_ENABLED": "false",
         "LEARNGRAPH_ENABLE_DEMO_LOGIN": "false",
         "LEARNGRAPH_ENABLE_DEMO_SEED": "false",
+        "LEARNGRAPH_API_DOCS_ENABLED": preserved.get("LEARNGRAPH_API_DOCS_ENABLED") or "false",
         "LEARNGRAPH_FRONTEND_DIST": str(dist),
         "LEARNGRAPH_DATABASE_URL": preserved.get("LEARNGRAPH_DATABASE_URL") or "sqlite:///./learngraph.db",
         "LEARNGRAPH_STORAGE_ROOT": preserved.get("LEARNGRAPH_STORAGE_ROOT") or str(data_dir / "storage"),

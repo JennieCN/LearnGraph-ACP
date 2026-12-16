@@ -577,11 +577,13 @@ function SourcesPageContent() {
     const update = () => {
       frame = 0;
       if (Math.abs(viewport.scale - 1) > 0.01) { clear(); return; }
-      const bottom = viewport.height + viewport.offsetTop;
-      const height = bottom - Math.max(0, main.getBoundingClientRect().top);
+      // Do NOT add viewport.offsetTop: iOS Safari pans offsetTop > 0 while the
+      // keyboard is open, which would cancel out the keyboard height.
+      const height = viewport.height - Math.max(0, main.getBoundingClientRect().top);
       if (height <= 0) { clear(); return; }
       main.style.setProperty("--library-visible-height", `${Math.floor(height)}px`);
-      if (document.documentElement.clientHeight - bottom > 80) {
+      const layoutHeight = Math.max(window.innerHeight, document.documentElement.clientHeight);
+      if (layoutHeight - viewport.height > 80) {
         main.style.setProperty("--library-bottom-safe-area", "0px");
       } else {
         main.style.removeProperty("--library-bottom-safe-area");

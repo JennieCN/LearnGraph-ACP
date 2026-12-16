@@ -20,6 +20,13 @@ describe("file preview routing", () => {
     expect(resolveFilePreviewKind(filename, "application/octet-stream")).toBe("audio");
     expect(resolveFilePreviewKind(filename)).toBe("audio");
   });
+  it("routes ZIP archives to the archive browser without hijacking OOXML or EPUB", () => {
+    expect(resolveFilePreviewKind("bundle.zip", "application/zip")).toBe("archive");
+    expect(resolveFilePreviewKind("bundle.zip", "application/octet-stream")).toBe("archive");
+    expect(resolveFilePreviewKind("download", "application/x-zip-compressed")).toBe("archive");
+    expect(resolveFilePreviewKind("paper.docx", "application/zip")).toBe("word");
+    expect(resolveFilePreviewKind("book.epub", "application/epub+zip")).toBe("epub");
+  });
 });
 
 

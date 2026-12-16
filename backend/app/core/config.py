@@ -314,6 +314,9 @@ class Settings(BaseSettings):
     # compatibility. Set to False on personal remote Web deployments to close
     # /api/v1/auth/register and hide registration UI on the login page.
     registration_enabled: bool = True
+    # Interactive Swagger/ReDoc/OpenAPI schema endpoints (env: LEARNGRAPH_API_DOCS_ENABLED).
+    # Defaults to True for local dev/tests; scripts/web_host.py defaults it to False in Web mode.
+    api_docs_enabled: bool = True
     auth_session_hours: int = 12
     auth_max_failed_logins: int = 5
     auth_lockout_minutes: int = 15

@@ -151,10 +151,25 @@ function BlobPreview({
   );
 }
 
-function ArchivePreview({ workspaceId, sessionId, file }: { workspaceId: string; sessionId: string; file: SessionFile }) {
+export function ArchivePreview({
+  workspaceId,
+  sessionId = "",
+  file,
+}: {
+  workspaceId: string;
+  sessionId?: string;
+  file: {
+    file_id?: string | null;
+    path?: string | null;
+    filename: string;
+    mime_type?: string | null;
+  };
+}) {
   useUiLocale();
   const location: SessionArchiveLocation = file.file_id ? { file_id: file.file_id } : { path: file.path! };
-  const key = ["workspaces", workspaceId, "sessions", sessionId, "archive", sessionFileKey(file)];
+  const key = sessionId
+    ? ["workspaces", workspaceId, "sessions", sessionId, "archive", sessionFileKey(file as SessionFile)]
+    : ["workspaces", workspaceId, "files", file.file_id ?? file.path ?? file.filename, "archive"];
   const dir = useQuery({ queryKey: key, queryFn: ({ signal }) => listSessionArchive(sessionId, location, { signal }), retry: false, gcTime: 0 });
   const [query, setQuery] = useState("");
   const [folders, setFolders] = useState<Set<string>>(() => new Set());

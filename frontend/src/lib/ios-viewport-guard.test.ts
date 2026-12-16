@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearMobileVisualViewportVars,
   installIosViewportGuard,
   resetRootWindowScroll,
   shouldPreventRootOverscrollTouchMove,
+  syncMobileVisualViewportVars,
 } from "./ios-viewport-guard";
 
 function setScrollMetrics(
@@ -216,6 +218,46 @@ describe("installIosViewportGuard & resetRootWindowScroll", () => {
       expect(moveUp.defaultPrevented).toBe(false);
     } finally {
       cleanup();
+    }
+  });
+
+  it("syncs --visual-viewport-height and --visual-viewport-bottom-inset on mobile without adding offsetTop", () => {
+    const originalVisualViewport = window.visualViewport;
+    const originalInnerHeight = window.innerHeight;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(max-width: 1023px)" || query === "(max-width: 767px)",
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+    }));
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 });
+    Object.defineProperty(window, "visualViewport", {
+      configurable: true,
+      value: {
+        height: 500,
+        offsetTop: 120,
+        scale: 1,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+    try {
+      syncMobileVisualViewportVars();
+      expect(document.documentElement.style.getPropertyValue("--visual-viewport-height")).toBe("500px");
+      expect(document.documentElement.style.getPropertyValue("--visual-viewport-bottom-inset")).toBe("344px");
+      expect(document.documentElement.dataset.keyboardOpen).toBe("true");
+    } finally {
+      clearMobileVisualViewportVars();
+      Object.defineProperty(window, "visualViewport", {
+        configurable: true,
+        value: originalVisualViewport,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: originalInnerHeight,
+      });
     }
   });
 });

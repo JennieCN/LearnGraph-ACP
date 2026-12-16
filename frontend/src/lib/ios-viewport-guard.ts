@@ -10,6 +10,63 @@ const EXEMPT_INTERACTIVE_SELECTOR =
 
 const PHONE_MEDIA_QUERY = "(max-width: 767px)";
 const STANDALONE_TABLET_MEDIA_QUERY = "(max-width: 1023px)";
+const KEYBOARD_INSET_THRESHOLD_PX = 80;
+
+function isMobileViewportVarsActive(): boolean {
+  if (typeof window === "undefined") return false;
+  if (document.documentElement.classList.contains("is-native-app")) return true;
+  if (typeof window.matchMedia !== "function") return false;
+  return window.matchMedia(STANDALONE_TABLET_MEDIA_QUERY).matches;
+}
+
+export function clearMobileVisualViewportVars(): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.style.removeProperty("--visual-viewport-height");
+  root.style.removeProperty("--visual-viewport-bottom-inset");
+  delete root.dataset.keyboardOpen;
+}
+
+/**
+ * Sync `--visual-viewport-height` and `--visual-viewport-bottom-inset` on mobile
+ * viewports (< 1024px or native app) without adding `viewport.offsetTop` (which
+ * would cancel out the iOS soft keyboard height).
+ */
+export function syncMobileVisualViewportVars(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  if (!isMobileViewportVarsActive()) {
+    clearMobileVisualViewportVars();
+    return;
+  }
+  const viewport = window.visualViewport;
+  if (!viewport) {
+    clearMobileVisualViewportVars();
+    return;
+  }
+  if (Math.abs(viewport.scale - 1) > 0.01) {
+    clearMobileVisualViewportVars();
+    return;
+  }
+  const root = document.documentElement;
+  const visibleHeight = Math.max(0, Math.floor(viewport.height));
+  if (visibleHeight <= 0) {
+    clearMobileVisualViewportVars();
+    return;
+  }
+  const layoutHeight = Math.max(window.innerHeight, root.clientHeight);
+  const rawInset = Math.max(0, Math.round(layoutHeight - viewport.height));
+  const keyboardOpen = rawInset > KEYBOARD_INSET_THRESHOLD_PX;
+  root.style.setProperty("--visual-viewport-height", `${visibleHeight}px`);
+  root.style.setProperty(
+    "--visual-viewport-bottom-inset",
+    `${keyboardOpen ? rawInset : 0}px`,
+  );
+  if (keyboardOpen) {
+    root.dataset.keyboardOpen = "true";
+  } else {
+    delete root.dataset.keyboardOpen;
+  }
+}
 
 /**
  * Reset accidental root-document scroll drift (`window.scrollY` / `scrollX`)
@@ -152,9 +209,19 @@ export function installIosViewportGuard(): () => void {
 
   let active = isViewportGuardActive();
   let track: TouchTrack | null = null;
+  let viewportFrame = 0;
+
+  const scheduleViewportSync = () => {
+    if (viewportFrame) return;
+    viewportFrame = window.requestAnimationFrame(() => {
+      viewportFrame = 0;
+      syncMobileVisualViewportVars();
+    });
+  };
 
   const syncActive = () => {
     active = isViewportGuardActive();
+    syncMobileVisualViewportVars();
     if (!active) {
       track = null;
       return;
@@ -239,6 +306,9 @@ export function installIosViewportGuard(): () => void {
   document.addEventListener("touchend", onTouchFinish, { passive: true });
   document.addEventListener("touchcancel", onTouchFinish, { passive: true });
   window.addEventListener("scroll", onWindowScroll, { passive: true });
+  window.addEventListener("resize", scheduleViewportSync, { passive: true });
+  window.visualViewport?.addEventListener("resize", scheduleViewportSync);
+  window.visualViewport?.addEventListener("scroll", scheduleViewportSync);
 
   syncActive();
 
@@ -250,6 +320,11 @@ export function installIosViewportGuard(): () => void {
     document.removeEventListener("touchend", onTouchFinish);
     document.removeEventListener("touchcancel", onTouchFinish);
     window.removeEventListener("scroll", onWindowScroll);
+    window.removeEventListener("resize", scheduleViewportSync);
+    window.visualViewport?.removeEventListener("resize", scheduleViewportSync);
+    window.visualViewport?.removeEventListener("scroll", scheduleViewportSync);
+    if (viewportFrame) window.cancelAnimationFrame(viewportFrame);
+    clearMobileVisualViewportVars();
     track = null;
   };
 }

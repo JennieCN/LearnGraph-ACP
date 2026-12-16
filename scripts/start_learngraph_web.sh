@@ -113,6 +113,8 @@ PID_FILE="$DATA_DIR/web-host.pid"
 PORT_FILE="$DATA_DIR/web-host.port"
 LOG_FILE="$DATA_DIR/web-host.log"
 STDOUT_FILE="$DATA_DIR/web-host.stdout.json"
+LAUNCHD_LOG_FILE="${LEARNGRAPH_LAUNCHD_LOG:-$DATA_DIR/launchd-web.log}"
+CLOUDFLARED_LOG_FILE="${LEARNGRAPH_CLOUDFLARED_LOG:-$DATA_DIR/cloudflared-learngraph.log}"
 
 ensure_runtime_present() {
   if [[ ! -x "$PYTHON_BIN" ]]; then
@@ -221,15 +223,38 @@ build_clean_path() {
   echo "$out"
 }
 
-rotate_log_if_needed() {
-  local max_bytes=5242880
-  if [[ -f "$LOG_FILE" ]]; then
+rotate_file_if_needed() {
+  local target_file="$1"
+  local max_bytes="$2"
+  local copytruncate="${3:-0}"
+  if [[ -f "$target_file" ]]; then
     local size
-    size="$(stat -f%z "$LOG_FILE" 2>/dev/null || stat -c%s "$LOG_FILE" 2>/dev/null || wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+    size="$(stat -f%z "$target_file" 2>/dev/null || stat -c%s "$target_file" 2>/dev/null || wc -c < "$target_file" 2>/dev/null || echo 0)"
     size="${size//[[:space:]]/}"
     if [[ "$size" =~ ^[0-9]+$ ]] && (( size > max_bytes )); then
-      mv -f "$LOG_FILE" "${LOG_FILE}.1"
+      if [[ "$copytruncate" == "1" ]]; then
+        cp -f "$target_file" "${target_file}.1" 2>/dev/null || true
+        : > "$target_file" 2>/dev/null || true
+      else
+        mv -f "$target_file" "${target_file}.1"
+      fi
     fi
+  fi
+}
+
+rotate_log_if_needed() {
+  local web_max_bytes=5242880
+  local daemon_max_bytes=10485760
+  rotate_file_if_needed "$LOG_FILE" "$web_max_bytes" 0
+  # launchd / cloudflared may keep an append FD open on these logs; use copytruncate
+  # so a single .1 backup is retained and the active log is truncated safely in-place.
+  rotate_file_if_needed "$LAUNCHD_LOG_FILE" "$daemon_max_bytes" 1
+  rotate_file_if_needed "$CLOUDFLARED_LOG_FILE" "$daemon_max_bytes" 1
+  if [[ -f "$HOME/Library/Logs/LearnGraph/launchd-web.log" && "$LAUNCHD_LOG_FILE" != "$HOME/Library/Logs/LearnGraph/launchd-web.log" ]]; then
+    rotate_file_if_needed "$HOME/Library/Logs/LearnGraph/launchd-web.log" "$daemon_max_bytes" 1
+  fi
+  if [[ -f "/tmp/cloudflared-learngraph.log" && "$CLOUDFLARED_LOG_FILE" != "/tmp/cloudflared-learngraph.log" ]]; then
+    rotate_file_if_needed "/tmp/cloudflared-learngraph.log" "$daemon_max_bytes" 1
   fi
 }
 
@@ -366,7 +391,8 @@ build_clean_env_args() {
       LEARNGRAPH_AUTH_SESSION_HOURS|LEARNGRAPH_HOST_ACCESS_MODE|\
       LEARNGRAPH_SANDBOX_ENABLED|LEARNGRAPH_SANDBOX_AGENT_ENABLED|\
       LEARNGRAPH_SANDBOX_CLEANUP_SCHEDULER_ENABLED|LEARNGRAPH_SANDBOX_EXECUTION_SCHEDULER_ENABLED|\
-      LEARNGRAPH_DATABASE_URL|LEARNGRAPH_STORAGE_ROOT|LEARNGRAPH_MEMORY_ROOT|LEARNGRAPH_ENV)
+      LEARNGRAPH_DATABASE_URL|LEARNGRAPH_STORAGE_ROOT|LEARNGRAPH_MEMORY_ROOT|\
+      LEARNGRAPH_API_DOCS_ENABLED|LEARNGRAPH_ENV)
         ENV_ARGS+=("${var_name}=${!var_name}")
         ;;
     esac
@@ -417,6 +443,7 @@ passthrough_exact = {
     "LEARNGRAPH_DATABASE_URL",
     "LEARNGRAPH_STORAGE_ROOT",
     "LEARNGRAPH_MEMORY_ROOT",
+    "LEARNGRAPH_API_DOCS_ENABLED",
     "LEARNGRAPH_ENV",
 }
 passthrough_prefixes = (
@@ -515,43 +542,26 @@ start_foreground() {
   build_clean_env_args "$clean_path"
   rm -f "$PID_FILE" "$PORT_FILE" "$STDOUT_FILE"
 
-  local child_pid=""
-  local cleaned="0"
-
-  cleanup_fg() {
-    if [[ "$cleaned" == "1" ]]; then
-      return
-    fi
-    cleaned="1"
-    if [[ -n "$child_pid" ]] && kill -0 "$child_pid" 2>/dev/null; then
-      kill -TERM "$child_pid" 2>/dev/null || true
-      local i
-      for i in $(seq 1 40); do
-        kill -0 "$child_pid" 2>/dev/null || break
-        sleep 0.2
-      done
-      if kill -0 "$child_pid" 2>/dev/null; then
-        kill -KILL "$child_pid" 2>/dev/null || true
-      fi
-    fi
-    rm -f "$PID_FILE" "$PORT_FILE" "$STDOUT_FILE"
-  }
-  trap cleanup_fg EXIT INT TERM HUP
-
-  (
-    cd "$DATA_DIR"
-    exec env -i "${ENV_ARGS[@]}" "$PYTHON_BIN" "${HOST_ARGS[@]}"
-  ) &
-  child_pid="$!"
-  echo "$child_pid" > "$PID_FILE"
+  # Record our own PID before exec so PID_FILE matches the exec'd web_host.py process directly.
+  echo "$$" > "$PID_FILE"
   if [[ "$PORT" != "0" ]]; then
     echo "$PORT" > "$PORT_FILE"
   fi
 
-  local exit_code=0
-  wait "$child_pid" || exit_code=$?
-  cleanup_fg
-  exit "$exit_code"
+  cd "$DATA_DIR"
+  exec env -i "${ENV_ARGS[@]}" "$PYTHON_BIN" "${HOST_ARGS[@]}"
+}
+
+wait_for_exiting_pid() {
+  local pid="$1"
+  local i
+  for i in $(seq 1 30); do
+    if ! is_host_pid "$pid"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
 }
 
 ensure_runtime_present
@@ -577,8 +587,12 @@ case "$MODE" in
     ;;
   foreground)
     if existing_pid="$(find_running_pid)"; then
-      echo "❌ LearnGraph 安全 Web 模式已在运行 (PID: $existing_pid)，请先停止或使用 --restart。" >&2
-      exit 1
+      # During `launchctl kickstart -k`, the previous process may still be shutting down
+      # gracefully for a second or two; wait briefly before aborting.
+      if ! wait_for_exiting_pid "$existing_pid"; then
+        echo "❌ LearnGraph 安全 Web 模式已在运行 (PID: $existing_pid)，请先停止或使用 --restart。" >&2
+        exit 1
+      fi
     fi
     start_foreground
     ;;

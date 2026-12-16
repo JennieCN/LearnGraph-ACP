@@ -1697,15 +1697,6 @@ class ChatService:
                 'lg_file_search_and_read 按 file_id 读取；.zip 压缩包支持免沙箱直接查看目录、读取包内文档与解包导入）：\n'
             )
         notes.append(lead + '\n'.join(lines))
-        from app.services.zip_archive import format_zip_manifest_for_prompt, is_zip_filename
-
-        zip_seedable = [
-            file for file in seedable if is_zip_filename(file.original_name, file.mime_type)
-        ]
-        if zip_seedable:
-            storage = object_storage_provider(self.db, self.workspace_id, self.settings)
-            for zf_rec in zip_seedable[:6]:
-                notes.append(format_zip_manifest_for_prompt(storage, zf_rec))
         return notes
 
     def _vision_available(self) -> bool:

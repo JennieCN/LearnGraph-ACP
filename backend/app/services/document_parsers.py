@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import io
 import importlib.util
+import logging
+import posixpath
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentParseError(RuntimeError):
@@ -205,20 +212,32 @@ def parser_capabilities(
     ]
 
 
-def parse_document(original_name: str, payload: bytes) -> ParsedDocument:
+def parse_document(
+    original_name: str,
+    payload: bytes,
+    *,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    allow_empty: bool = False,
+) -> ParsedDocument:
     extension = Path(original_name).suffix.casefold()
     if extension in LOCAL_TEXT_EXTENSIONS:
         return _parse_text(payload)
     if extension == ".docx":
         return _parse_docx(payload)
     if extension == ".pptx":
-        return _parse_pptx(payload)
+        return _parse_pptx(payload, page_start=page_start, page_end=page_end, allow_empty=allow_empty)
     if extension == ".xlsx":
         return _parse_xlsx(payload)
     if extension == ".xls":
         return _parse_xls(payload)
     if extension == ".pdf":
-        return _parse_pdf(payload)
+        return _parse_pdf(
+            payload,
+            page_start=page_start,
+            page_end=page_end,
+            allow_empty=allow_empty,
+        )
     if extension in IMAGE_EXTENSIONS:
         return _parse_image_ocr(payload)
     if extension == ".doc":
@@ -356,28 +375,138 @@ def _parse_docx(payload: bytes) -> ParsedDocument:
         archive.close()
 
 
-def _parse_pptx(payload: bytes) -> ParsedDocument:
+def _pptx_notes_target(archive: zipfile.ZipFile, slide_number: int, available_names: set[str]) -> str | None:
+    rels_name = f"ppt/slides/_rels/slide{slide_number}.xml.rels"
+    if rels_name in available_names:
+        try:
+            rels_root = _read_xml(archive, rels_name)
+            for rel in rels_root.iter():
+                if not rel.tag.endswith("}Relationship") and rel.tag != "Relationship":
+                    continue
+                rel_type = str(rel.attrib.get("Type") or "")
+                if not rel_type.endswith("/notesSlide"):
+                    continue
+                target = str(rel.attrib.get("Target") or "").strip()
+                if not target:
+                    continue
+                resolved = (
+                    target.lstrip("/")
+                    if target.startswith("/")
+                    else posixpath.normpath(posixpath.join("ppt/slides", target))
+                )
+                if resolved in available_names:
+                    return resolved
+        except DocumentParseError:
+            pass
+    fallback = f"ppt/notesSlides/notesSlide{slide_number}.xml"
+    return fallback if fallback in available_names else None
+
+
+def _pptx_extract_notes_text(root: ElementTree.Element) -> str:
+    """Extract speaker notes text while skipping slide-number placeholders."""
+    parts: list[str] = []
+    shapes = [el for el in root.iter() if el.tag.endswith("}sp")]
+    if shapes:
+        for sp in shapes:
+            is_slide_num = any(
+                el.tag.endswith("}ph") and str(el.attrib.get("type") or "").casefold() == "sldnum"
+                for el in sp.iter()
+            )
+            if is_slide_num:
+                continue
+            for p in (el for el in sp.iter() if el.tag.endswith("}p")):
+                line = "".join(
+                    t.text or ""
+                    for t in p.iter()
+                    if t.tag.endswith("}t")
+                ).strip()
+                if line:
+                    parts.append(line)
+        return "\n".join(parts).strip()
+    return "\n".join(
+        item.text.strip()
+        for item in root.iter()
+        if item.tag.endswith("}t") and item.text and item.text.strip()
+    ).strip()
+
+
+def inspect_pptx_metadata(payload: bytes) -> dict[str, Any]:
     archive = _open_office_archive(payload)
     try:
+        slide_names = [
+            name
+            for name in archive.namelist()
+            if re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name)
+        ]
+        return {"page_count": len(slide_names), "slide_count": len(slide_names)}
+    finally:
+        archive.close()
+
+
+def _parse_pptx(
+    payload: bytes,
+    *,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    allow_empty: bool = False,
+) -> ParsedDocument:
+    archive = _open_office_archive(payload)
+    try:
+        available_names = set(archive.namelist())
         slide_names = sorted(
             (
                 (int(match.group(1)), name)
-                for name in archive.namelist()
+                for name in available_names
                 if (match := re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name))
             ),
             key=lambda item: item[0],
         )
+        total_slides = len(slide_names)
+        start_slide = max(1, int(page_start)) if page_start is not None else 1
+        end_slide = (
+            max(start_slide, int(page_end))
+            if page_end is not None
+            else (total_slides if total_slides > 0 else start_slide)
+        )
         chunks: list[ParsedChunk] = []
+        notes_count = 0
         for slide_number, name in slide_names:
+            if page_start is not None or page_end is not None:
+                if slide_number < start_slide or slide_number > end_slide:
+                    continue
             root = _read_xml(archive, name)
-            text = "\n".join(
+            slide_text = "\n".join(
                 item.text.strip()
                 for item in root.iter()
                 if item.tag.endswith("}t") and item.text and item.text.strip()
             )
-            if text:
-                chunks.append(ParsedChunk(f"slide:{slide_number}", text))
-        return _document("ooxml_pptx", chunks)
+            notes_text = ""
+            notes_target = _pptx_notes_target(archive, slide_number, available_names)
+            if notes_target:
+                try:
+                    notes_root = _read_xml(archive, notes_target)
+                    notes_text = _pptx_extract_notes_text(notes_root)
+                except DocumentParseError:
+                    notes_text = ""
+            combined_parts: list[str] = []
+            if slide_text:
+                combined_parts.append(slide_text)
+            if notes_text:
+                notes_count += 1
+                combined_parts.append(f"[演讲者备注]\n{notes_text}")
+            combined = "\n\n".join(combined_parts).strip()
+            if combined:
+                chunks.append(ParsedChunk(f"slide:{slide_number}", combined))
+        return _document(
+            "ooxml_pptx",
+            chunks,
+            metadata={
+                "page_count": total_slides,
+                "slide_count": total_slides,
+                "speaker_notes_count": notes_count,
+            },
+            allow_empty=allow_empty,
+        )
     finally:
         archive.close()
 
@@ -470,7 +599,69 @@ def isolated_text_document(
     )
 
 
-def _parse_pdf(payload: bytes, *, max_pages: int | None = None) -> ParsedDocument:
+def _extract_pdf_outline(reader: Any) -> list[dict[str, Any]]:
+    pdf_outline: list[dict[str, Any]] = []
+    try:
+        raw_outline = getattr(reader, "outline", None) or []
+
+        def _walk_outline(items: Any, level: int = 1) -> None:
+            if not isinstance(items, list):
+                return
+            for entry in items:
+                if isinstance(entry, list):
+                    _walk_outline(entry, level=min(6, level + 1))
+                    continue
+                title = getattr(entry, "title", None)
+                if not isinstance(title, str) or not title.strip():
+                    continue
+                page_num: int | None = None
+                try:
+                    page_num = int(reader.get_destination_page_number(entry)) + 1
+                except Exception:
+                    page_num = None
+                pdf_outline.append(
+                    {
+                        "title": title.strip()[:160],
+                        "level": level,
+                        "page": page_num,
+                    }
+                )
+                if len(pdf_outline) >= 500:
+                    return
+
+        _walk_outline(raw_outline)
+    except Exception:
+        return []
+    return pdf_outline
+
+
+def inspect_pdf_metadata(payload: bytes) -> dict[str, Any]:
+    """Lightweight PDF page count & outline probe without running page.extract_text()."""
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise ProcessorUnavailable("PDF parsing requires the optional pypdf processor") from exc
+    try:
+        reader = PdfReader(io.BytesIO(payload), strict=False)
+        page_count = len(reader.pages)
+        pdf_outline = _extract_pdf_outline(reader)
+    except Exception as exc:
+        raise DocumentParseError("PDF parser could not inspect metadata") from exc
+    return {
+        "page_count": page_count,
+        "total_pages": page_count,
+        "pdf_outline": pdf_outline,
+    }
+
+
+def _parse_pdf(
+    payload: bytes,
+    *,
+    max_pages: int | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    allow_empty: bool = False,
+) -> ParsedDocument:
     try:
         import pypdf
         from pypdf import PdfReader
@@ -481,51 +672,233 @@ def _parse_pdf(payload: bytes, *, max_pages: int | None = None) -> ParsedDocumen
         page_count = len(reader.pages)
         if max_pages is not None and page_count > max_pages:
             raise DocumentParseError("PDF exceeds this reader's page limit")
-        pdf_outline: list[dict[str, Any]] = []
-        try:
-            raw_outline = getattr(reader, "outline", None) or []
-
-            def _walk_outline(items: Any, level: int = 1) -> None:
-                if not isinstance(items, list):
-                    return
-                for entry in items:
-                    if isinstance(entry, list):
-                        _walk_outline(entry, level=min(6, level + 1))
-                        continue
-                    title = getattr(entry, "title", None)
-                    if not isinstance(title, str) or not title.strip():
-                        continue
-                    page_num: int | None = None
-                    try:
-                        page_num = int(reader.get_destination_page_number(entry)) + 1
-                    except Exception:
-                        page_num = None
-                    pdf_outline.append(
-                        {
-                            "title": title.strip()[:160],
-                            "level": level,
-                            "page": page_num,
-                        }
-                    )
-                    if len(pdf_outline) >= 500:
-                        return
-
-            _walk_outline(raw_outline)
-        except Exception:
-            pdf_outline = []
-        chunks = [
-            ParsedChunk(f"page:{index}", text)
-            for index, page in enumerate(reader.pages, start=1)
-            if (text := (page.extract_text() or "").strip())
-        ]
+        pdf_outline = _extract_pdf_outline(reader)
+        start_idx = max(1, int(page_start)) if page_start is not None else 1
+        end_idx = min(page_count, int(page_end)) if page_end is not None else page_count
+        chunks: list[ParsedChunk] = []
+        if page_count > 0 and start_idx <= end_idx:
+            for index in range(start_idx, end_idx + 1):
+                page = reader.pages[index - 1]
+                text = (page.extract_text() or "").strip()
+                if text:
+                    chunks.append(ParsedChunk(f"page:{index}", text))
+    except DocumentParseError:
+        raise
     except Exception as exc:
         raise DocumentParseError("PDF parser could not extract text") from exc
     return _document(
         "pypdf",
         chunks,
         parser_version=str(pypdf.__version__),
-        metadata={"page_count": page_count, "pdf_outline": pdf_outline},
+        metadata={
+            "page_count": page_count,
+            "total_pages": page_count,
+            "pdf_outline": pdf_outline,
+            "extracted_page_range": [start_idx, end_idx] if (page_count > 0 and start_idx <= end_idx) else [],
+        },
+        allow_empty=allow_empty,
     )
+
+
+def _compress_rendered_png(
+    raw_png: bytes,
+    *,
+    max_dimension: int = 1568,
+    max_bytes: int = 1_500_000,
+) -> tuple[bytes, str]:
+    """Resize/compress rendered PDF page bytes while never upscaling small images."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return raw_png, "image/png"
+    try:
+        with Image.open(io.BytesIO(raw_png)) as im:
+            im.load()
+            width, height = im.size
+            if max(width, height) > max_dimension:
+                ratio = max_dimension / float(max(width, height))
+                im = im.resize(
+                    (max(1, int(width * ratio)), max(1, int(height * ratio))),
+                    Image.Resampling.LANCZOS,
+                )
+            out = io.BytesIO()
+            im.save(out, format="PNG", optimize=True)
+            data = out.getvalue()
+            if len(data) <= max_bytes:
+                return data, "image/png"
+            rgb = im.convert("RGB")
+            for quality in (85, 72, 58):
+                jbuf = io.BytesIO()
+                rgb.save(jbuf, format="JPEG", quality=quality, optimize=True)
+                jdata = jbuf.getvalue()
+                if len(jdata) <= max_bytes:
+                    return jdata, "image/jpeg"
+            return jdata, "image/jpeg"
+    except Exception:
+        return raw_png, "image/png"
+
+
+def available_pdf_page_renderer() -> str | None:
+    """Return the name of the first available lightweight local PDF page renderer, or None."""
+    if importlib.util.find_spec("pypdfium2") is not None:
+        return "pypdfium2"
+    if importlib.util.find_spec("fitz") is not None:
+        return "pymupdf"
+    if shutil.which("pdftoppm"):
+        return "pdftoppm"
+    if sys.platform == "darwin" and shutil.which("sips") and importlib.util.find_spec("pypdf") is not None:
+        return "macos_sips"
+    return None
+
+
+def render_pdf_pages_to_png(
+    payload: bytes,
+    *,
+    page_start: int = 1,
+    page_end: int | None = None,
+    max_pages: int = 3,
+    max_dimension: int = 1568,
+    max_bytes_per_page: int = 1_500_000,
+) -> tuple[list[tuple[int, bytes, str]], str | None]:
+    """Render 1..3 PDF pages to PNG/JPEG bytes using local lightweight renderers (no Docker).
+
+    Returns ``(rendered_pages, renderer_name)`` where each item is
+    ``(1_based_page_number, image_bytes, mime_type)``.
+    """
+    renderer = available_pdf_page_renderer()
+    if renderer is None:
+        return [], None
+
+    capped_max = max(1, min(3, int(max_pages or 3)))
+    start_p = max(1, int(page_start or 1))
+    end_p = max(start_p, int(page_end)) if page_end is not None else start_p
+    end_p = min(end_p, start_p + capped_max - 1)
+
+    rendered: list[tuple[int, bytes, str]] = []
+    try:
+        if renderer == "pypdfium2":
+            import pypdfium2 as pdfium  # type: ignore[import-not-found]
+
+            doc = pdfium.PdfDocument(payload)
+            try:
+                total = len(doc)
+                actual_end = min(end_p, total)
+                for p in range(start_p, actual_end + 1):
+                    page = doc[p - 1]
+                    bitmap = page.render(scale=1.5)
+                    pil_img = bitmap.to_pil()
+                    buf = io.BytesIO()
+                    pil_img.save(buf, format="PNG")
+                    data, mime = _compress_rendered_png(
+                        buf.getvalue(),
+                        max_dimension=max_dimension,
+                        max_bytes=max_bytes_per_page,
+                    )
+                    rendered.append((p, data, mime))
+            finally:
+                doc.close()
+            return rendered, renderer
+
+        if renderer == "pymupdf":
+            import fitz  # type: ignore[import-not-found]
+
+            doc = fitz.open(stream=payload, filetype="pdf")
+            try:
+                total = len(doc)
+                actual_end = min(end_p, total)
+                for p in range(start_p, actual_end + 1):
+                    pix = doc[p - 1].get_pixmap(dpi=150)
+                    data, mime = _compress_rendered_png(
+                        pix.tobytes("png"),
+                        max_dimension=max_dimension,
+                        max_bytes=max_bytes_per_page,
+                    )
+                    rendered.append((p, data, mime))
+            finally:
+                doc.close()
+            return rendered, renderer
+
+        if renderer == "pdftoppm":
+            pdftoppm_bin = shutil.which("pdftoppm")
+            if not pdftoppm_bin:
+                return [], None
+            with tempfile.TemporaryDirectory(prefix="lg_pdf_render_") as td:
+                td_path = Path(td)
+                src = td_path / "src.pdf"
+                src.write_bytes(payload)
+                out_prefix = td_path / "page"
+                proc = subprocess.run(
+                    [
+                        pdftoppm_bin,
+                        "-png",
+                        "-r",
+                        "144",
+                        "-f",
+                        str(start_p),
+                        "-l",
+                        str(end_p),
+                        str(src),
+                        str(out_prefix),
+                    ],
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return [], None
+                png_files = sorted(td_path.glob("page-*.png"))
+                for idx, png_file in enumerate(png_files[:capped_max]):
+                    page_num = start_p + idx
+                    m = re.search(r"-(\d+)\.png$", png_file.name)
+                    if m:
+                        page_num = int(m.group(1))
+                    data, mime = _compress_rendered_png(
+                        png_file.read_bytes(),
+                        max_dimension=max_dimension,
+                        max_bytes=max_bytes_per_page,
+                    )
+                    rendered.append((page_num, data, mime))
+            return rendered, renderer
+
+        if renderer == "macos_sips":
+            from pypdf import PdfReader, PdfWriter
+
+            sips_bin = shutil.which("sips")
+            if not sips_bin:
+                return [], None
+            reader = PdfReader(io.BytesIO(payload), strict=False)
+            total = len(reader.pages)
+            actual_end = min(end_p, total)
+            if total <= 0 or start_p > actual_end:
+                return [], renderer
+            with tempfile.TemporaryDirectory(prefix="lg_pdf_sips_") as td:
+                td_path = Path(td)
+                for p in range(start_p, actual_end + 1):
+                    writer = PdfWriter()
+                    writer.add_page(reader.pages[p - 1])
+                    single_pdf = td_path / f"p{p}.pdf"
+                    out_png = td_path / f"p{p}.png"
+                    with single_pdf.open("wb") as fh:
+                        writer.write(fh)
+                    proc = subprocess.run(
+                        [sips_bin, "-s", "format", "png", str(single_pdf), "--out", str(out_png)],
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if proc.returncode != 0 or not out_png.is_file():
+                        continue
+                    data, mime = _compress_rendered_png(
+                        out_png.read_bytes(),
+                        max_dimension=max_dimension,
+                        max_bytes=max_bytes_per_page,
+                    )
+                    rendered.append((p, data, mime))
+            return rendered, renderer
+    except Exception:
+        logger.debug("Local PDF page rendering failed via %s", renderer, exc_info=True)
+        return [], None
+    return [], None
 
 
 def _parse_image_ocr(payload: bytes) -> ParsedDocument:
@@ -572,13 +945,14 @@ def _document(
     *,
     parser_version: str = "1.0.0",
     metadata: dict[str, Any] | None = None,
+    allow_empty: bool = False,
 ) -> ParsedDocument:
     normalized = [
         ParsedChunk(chunk.locator, chunk.content.strip())
         for chunk in chunks
         if chunk.content and chunk.content.strip()
     ]
-    if not normalized:
+    if not normalized and not allow_empty:
         raise DocumentParseError("The document contains no extractable text")
     return ParsedDocument(
         parser_name=parser_name,

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useState, type FocusEvent, type FormEvent } from "react";
 import {
   ArrowRight,
   KeyRound,
@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/features/auth/auth-context-value";
+import { RouteLoading } from "@/features/auth/workspace-route-guard";
 import { useI18n } from "@/lib/i18n";
 import { authErrorMessage } from "./auth-messages";
 import {
@@ -33,6 +34,9 @@ export function ChangePasswordPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  if (!auth.authenticated && auth.restoring) {
+    return <RouteLoading />;
+  }
   if (!auth.authenticated) {
     return <Navigate replace to="/auth/login" />;
   }
@@ -73,8 +77,25 @@ export function ChangePasswordPage() {
     }
   }
 
+  function handleAuthFocusCapture(event: FocusEvent<HTMLElement>) {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function" ||
+      !window.matchMedia("(max-width: 1023px)").matches
+    ) {
+      return;
+    }
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !target.matches("input, textarea, select, button")) {
+      return;
+    }
+    window.setTimeout(() => {
+      target.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    }, 120);
+  }
+
   return (
-    <main className="auth-page">
+    <main className="auth-page" onFocusCapture={handleAuthFocusCapture}>
       <div className="auth-backdrop" aria-hidden="true">
         <KnowledgeGraph compact interactive={false} />
       </div>

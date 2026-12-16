@@ -8,7 +8,7 @@ from fastapi import APIRouter, Query, Request, Response, UploadFile, status
 from app.api.deps import AppSettings, CurrentPrincipal, CurrentWorkspace, DB
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.core.rate_limit import SlidingWindowRateLimiter, enforce_auth_rate_limit
+from app.core.rate_limit import SlidingWindowRateLimiter, client_ip, enforce_auth_rate_limit
 from app.domain.models import User
 from app.domain.schemas.auth import (
     ACLGrantRequest,
@@ -101,7 +101,7 @@ def _enforce_auth_rate_limit(request: Request) -> None:
 
 
 def _request_metadata(request: Request) -> tuple[str, str, str]:
-    ip_address = request.client.host if request.client is not None else ""
+    ip_address = client_ip(request) if request.client is not None else ""
     device_id = request.headers.get("x-device-id", "")
     return request.headers.get("user-agent", ""), ip_address, device_id
 

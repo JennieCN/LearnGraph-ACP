@@ -83,7 +83,7 @@ function LightweightAuth({ workspaceId, children }: { workspaceId: string; child
       throw new Error('请在应用的账户页面执行此操作')
     }
     return {
-      authenticated: !!session, workspaceId: workspaceId || session?.workspaceId || '', userId: session?.userId || '',
+      authenticated: !!session, restoring: false, workspaceId: workspaceId || session?.workspaceId || '', userId: session?.userId || '',
       username: session?.username || '', avatarUrl: session?.avatarUrl || null, workspaceName: '',
       isSystemAdmin: false, effectivePermissions: [], mustChangePassword: session?.mustChangePassword ?? null,
       updateProfile: profile => authStore.setProfile(profile),

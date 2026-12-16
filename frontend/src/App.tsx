@@ -95,6 +95,9 @@ offlineOutbox.bindQueryClient(queryClient)
 
 function RootRedirect() {
   const auth = useAuth()
+  if (!auth.authenticated && auth.restoring) {
+    return <RouteLoading />
+  }
   if (auth.mustChangePassword) {
     return <Navigate replace to="/auth/change-password" />
   }
@@ -124,7 +127,7 @@ function NotFound() {
   const auth = useAuth()
   const location = useLocation()
   return (
-    <main className="grid min-h-svh place-items-center p-6"><div className="max-w-lg text-center"><ProductMark className="mx-auto size-12" /><h1 className="mt-5 text-2xl font-semibold">{tx('页面不存在', 'Page not found')}</h1><p className="mt-2 text-sm leading-6 text-muted-foreground">{tx('没有找到', 'Could not find')} <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{location.pathname}</code>{tx('。它可能属于尚未启用的扩展。', '. It may belong to an extension that is not enabled yet.')}</p><Button asChild className="mt-5"><a href={auth.authenticated ? `/w/${auth.workspaceId}/chat/new` : '/auth/login'}>{tx('返回 LearnGraph', 'Back to LearnGraph')}</a></Button></div></main>
+    <main className="not-found grid min-h-svh place-items-center p-6"><div className="max-w-lg text-center"><ProductMark className="mx-auto size-12" /><h1 className="mt-5 text-2xl font-semibold">{tx('页面不存在', 'Page not found')}</h1><p className="mt-2 text-sm leading-6 text-muted-foreground">{tx('没有找到', 'Could not find')} <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{location.pathname}</code>{tx('。它可能属于尚未启用的扩展。', '. It may belong to an extension that is not enabled yet.')}</p><Button asChild className="mt-5"><a href={auth.authenticated ? `/w/${auth.workspaceId}/chat/new` : '/auth/login'}>{tx('返回 LearnGraph', 'Back to LearnGraph')}</a></Button></div></main>
   )
 }
 

@@ -307,6 +307,46 @@ def execute_resource_tool(
                 .order_by(FileTextChunk.ordinal.asc())
                 .limit(30)
             ).all()
+            if not chunks:
+                from app.services.document_harness import (
+                    DocumentHarnessService,
+                    is_lazy_parseable_file,
+                )
+
+                if is_lazy_parseable_file(file_rec):
+                    resolved_settings = settings or get_settings()
+                    harness = DocumentHarnessService(
+                        db, workspace_id, user_id or "", resolved_settings
+                    )
+                    inspected = harness.file_inspect(file_rec.id)
+                    outline_res = harness.file_outline(file_rec.id)
+                    return {
+                        "ok": True,
+                        "resource_kind": "file",
+                        "resource_id": file_rec.id,
+                        "title": file_rec.original_name,
+                        "mime_type": file_rec.mime_type,
+                        "size_bytes": file_rec.size_bytes,
+                        "pages": inspected.get("pages"),
+                        "total_pages": inspected.get("total_pages"),
+                        "parse_status": file_rec.parse_status,
+                        "on_demand_readable": True,
+                        "outline": [
+                            {
+                                "locator": s.get("locator_start") or "",
+                                "page": s.get("chunk_start"),
+                                "section_path": s.get("path") or [s.get("title") or ""],
+                            }
+                            for s in (outline_res.get("sections") or [])[:30]
+                        ],
+                        "usage_hint": (
+                            "该文档支持按需即时解析读取（无需预先建立索引）："
+                            "调用 resource_read / lg_file_search_and_read(action='read', file_id=..., page=1, page_end=5) "
+                            "或 lg_document_read(action='read', file_id=..., page_start=1, page_end=5) 即可读取真实正文。"
+                        ),
+                        "reading_state": summary.state.model_dump(mode="json"),
+                        "linked_nodes": [n.model_dump(mode="json") for n in summary.linked_nodes],
+                    }
             return {
                 "ok": True,
                 "resource_kind": "file",
@@ -442,6 +482,70 @@ def execute_resource_tool(
             .order_by(FileTextChunk.ordinal.asc())
         )
         chunks = db.scalars(stmt).all()
+        if not chunks:
+            from app.services.document_harness import (
+                DocumentHarnessService,
+                is_lazy_parseable_file,
+            )
+
+            if is_lazy_parseable_file(file_rec):
+                resolved_settings = settings or get_settings()
+                harness = DocumentHarnessService(
+                    db, workspace_id, user_id or "", resolved_settings
+                )
+                p_start = int(page) if isinstance(page, int) else None
+                p_end = int(page_end) if isinstance(page_end, int) else (p_start if p_start is not None else None)
+                lazy_res = harness.file_read(
+                    file_rec.id,
+                    page_start=p_start,
+                    page_end=p_end,
+                    max_tokens=max(400, max_chars // 2),
+                    model_supports_image_input=bool(arguments.get("_model_supports_image_input", False)),
+                )
+                lazy_chunks = lazy_res.get("chunks") or []
+                if locator:
+                    exact = [c for c in lazy_chunks if c.get("locator") == locator]
+                    if exact:
+                        lazy_chunks = exact
+                assembled_lazy: list[dict[str, Any]] = []
+                used_lazy = 0
+                for c in lazy_chunks:
+                    if used_lazy >= max_chars:
+                        break
+                    body = str(c.get("content") or "")
+                    piece = body[: max_chars - used_lazy]
+                    used_lazy += len(piece)
+                    assembled_lazy.append(
+                        {
+                            "locator": c.get("locator") or "",
+                            "page": (c.get("locator_json") or {}).get("page"),
+                            "section_path": c.get("section_path") or [],
+                            "content": piece,
+                        }
+                    )
+                response_payload: dict[str, Any] = {
+                    "ok": True,
+                    "resource_kind": "file",
+                    "resource_id": file_rec.id,
+                    "title": file_rec.original_name,
+                    "chunks": assembled_lazy,
+                    "on_demand_parsed": True,
+                    "has_more": bool(lazy_res.get("has_more")),
+                    "next_cursor": lazy_res.get("next_cursor"),
+                }
+                if lazy_res.get("total_pages") is not None:
+                    response_payload["total_pages"] = lazy_res["total_pages"]
+                    response_payload["page_count"] = lazy_res["total_pages"]
+                if lazy_res.get("pages"):
+                    response_payload["pages"] = lazy_res["pages"]
+                if lazy_res.get("scanned_pdf"):
+                    response_payload["scanned_pdf"] = True
+                    response_payload["image_attached"] = bool(lazy_res.get("image_attached"))
+                if lazy_res.get("note"):
+                    response_payload["note"] = lazy_res["note"]
+                if lazy_res.get("_model_image_parts"):
+                    response_payload["_model_image_parts"] = lazy_res["_model_image_parts"]
+                return response_payload
         selected: list[FileTextChunk] = []
         for c in chunks:
             if locator and c.locator == locator:

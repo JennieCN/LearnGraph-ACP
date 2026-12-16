@@ -4,8 +4,9 @@
  * resources are cache-first; local caches stay enough to reopen the UI during a
  * short outage, while API data continues to use the app's own persistence.
  */
-const SHELL_CACHE = 'learngraph-shell-v6'
-const ASSET_CACHE = 'learngraph-assets-v1'
+const SHELL_CACHE = 'learngraph-shell-v7'
+const ASSET_CACHE = 'learngraph-assets-v7'
+const MAX_CACHED_ASSETS = 240
 const ROUTES = ['/', '/auth/login', '/auth/change-password']
 const CACHEABLE_STATUS = 200
 
@@ -13,10 +14,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(SHELL_CACHE)
     const assetCache = await caches.open(ASSET_CACHE)
-    const assets = new Set([
-      '/learnings-offline-probe',
-    ])
-    assets.delete('/learnings-offline-probe')
+    const assets = new Set()
     await Promise.allSettled(ROUTES.map(async (route) => {
       try {
         const response = await fetch(route, { cache: 'no-cache', credentials: 'include' })
@@ -51,12 +49,21 @@ self.addEventListener('install', (event) => {
   })())
 })
 
+async function pruneAssetCache() {
+  const assetCache = await caches.open(ASSET_CACHE)
+  const keys = await assetCache.keys()
+  if (keys.length <= MAX_CACHED_ASSETS) return
+  const overflow = keys.length - MAX_CACHED_ASSETS
+  await Promise.all(keys.slice(0, overflow).map((key) => assetCache.delete(key)))
+}
+
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keep = new Set([SHELL_CACHE, ASSET_CACHE])
     const names = await caches.keys()
     await Promise.all(names.filter((name) => name.startsWith('learngraph-') && !keep.has(name))
       .map((name) => caches.delete(name)))
+    await pruneAssetCache().catch(() => undefined)
     await self.clients.claim()
   })())
 })
@@ -92,8 +99,12 @@ async function networkFirst(request) {
     }
     throw new Error(`HTTP ${response.status}`)
   } catch {
-    return (await cache.match(request)) || (await cache.match(new URL(request.url).pathname)) ||
+    return (
+      (await cache.match(request)) ||
+      (await cache.match(new URL(request.url).pathname)) ||
+      (await cache.match('/')) ||
       Response.error()
+    )
   }
 }
 
@@ -106,6 +117,7 @@ async function cacheFirst(request) {
   // not by the original Request, so a precached basic response can be reused.
   if (response.status === CACHEABLE_STATUS && ['basic', 'cors'].includes(response.type)) {
     await cache.put(new URL(request.url).pathname, response.clone())
+    void pruneAssetCache().catch(() => undefined)
   }
   return response
 }
@@ -124,4 +136,3 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(cacheFirst(request))
   }
 })
-

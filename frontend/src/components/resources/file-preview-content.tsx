@@ -83,7 +83,7 @@ function useFilePreview({ fileId, blob, url, fileSize, filename, mimeType = "", 
         return { filename: kind === "legacy-office" ? `${filename}.pdf` : filename, mimeType: kind === "legacy-office" ? "application/pdf" : base.mimeType, source: await remoteFileSource(fileId, controller.signal, kind === "legacy-office") };
       }
       if (MEDIA_KINDS.has(kind)) return { ...base, mediaUrl: await fileStreamUrl(fileId, { signal: controller.signal, playable: kind === "audio" }) };
-      if (kind === "unsupported") return base;
+      if (kind === "unsupported" || kind === "archive") return base;
       const size = fileSize ?? (await getFile(fileId, { signal: controller.signal })).size_bytes;
       if (size > PREVIEW_BUFFER_LIMIT) {
         if (office) return { filename: `${filename}.pdf`, mimeType: "application/pdf", source: await remoteFileSource(fileId, controller.signal, true) };

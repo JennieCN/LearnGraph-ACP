@@ -1,5 +1,5 @@
 import { tx as translateUi } from '@/lib/i18n'
-import { useState, type FormEvent, useEffect } from "react";
+import { useState, type FocusEvent, type FormEvent, useEffect } from "react";
 import {
   ArrowRight,
   Globe,
@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/features/auth/auth-context-value";
+import { RouteLoading } from "@/features/auth/workspace-route-guard";
 import { useI18n } from "@/lib/i18n";
 import { postLoginPath } from "./post-login-redirect";
 import { authErrorMessage, getSessionExpiredMessage } from "./auth-messages";
@@ -35,6 +36,7 @@ export function LoginPage() {
   const [searchParams] = useSearchParams();
   const {
     authenticated,
+    restoring,
     workspaceId,
     mustChangePassword,
     demoLogin,
@@ -65,7 +67,7 @@ export function LoginPage() {
   }
 
   useEffect(() => {
-    if (authenticated && workspaceId) return;
+    if (restoring || (authenticated && workspaceId)) return;
     let cancelled = false;
     fetchDeploymentProfile()
       .then((profile) => {
@@ -87,7 +89,7 @@ export function LoginPage() {
     return () => {
       cancelled = true;
     };
-  }, [authenticated, workspaceId]);
+  }, [authenticated, restoring, workspaceId]);
 
   async function submitLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -158,6 +160,27 @@ export function LoginPage() {
     }
   }
 
+  function handleAuthFocusCapture(event: FocusEvent<HTMLElement>) {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function" ||
+      !window.matchMedia("(max-width: 1023px)").matches
+    ) {
+      return;
+    }
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !target.matches("input, textarea, select, button")) {
+      return;
+    }
+    window.setTimeout(() => {
+      target.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    }, 120);
+  }
+
+  if (!busy && !authenticated && restoring) {
+    return <RouteLoading />;
+  }
+
   if (!busy && authenticated && workspaceId) {
     return (
       <Navigate
@@ -172,7 +195,7 @@ export function LoginPage() {
   }
 
   return (
-    <main className="auth-page">
+    <main className="auth-page" onFocusCapture={handleAuthFocusCapture}>
       <div className="auth-backdrop" aria-hidden="true">
         <KnowledgeGraph compact interactive={false} />
       </div>
