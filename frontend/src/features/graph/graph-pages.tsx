@@ -1,6 +1,8 @@
 import { getLocale as uiLocale } from '@/lib/i18n'
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -96,11 +98,16 @@ import {
   getKnowledgeGraphTreeDepth,
   getKnowledgeGraphTreeDepths,
 } from "@/components/graph/knowledge-graph-layout";
-import {
-  KnowledgeGraph,
-  type KnowledgeGraphCanvasApi,
-  type KnowledgeNode,
+import type {
+  KnowledgeGraphCanvasApi,
+  KnowledgeNode,
 } from "@/components/graph/knowledge-graph";
+
+const LazyKnowledgeGraph = lazy(() =>
+  import("@/components/graph/knowledge-graph").then((module) => ({
+    default: module.KnowledgeGraph,
+  })),
+);
 import {
   NodeExploreChain,
   NodeExploreEmpty,
@@ -199,6 +206,52 @@ import {
 import "./graph-bookshelf.css";
 
 const MOBILE_GRAPH_VIEW_STORAGE_KEY = "learngraph:mobile-graph-view-mode";
+export const GRAPH_SELECTED_NODE_STORAGE_KEY = "learngraph:graph-selected-nodes";
+const GRAPH_SELECTED_NODE_MAX_ENTRIES = 50;
+
+function readSavedGraphSelectedNodesMap(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(GRAPH_SELECTED_NODE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, string> = {};
+    for (const [id, nodeId] of Object.entries(parsed as Record<string, unknown>)) {
+      if (id && typeof nodeId === "string" && nodeId) {
+        result[id] = nodeId;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function readSavedGraphSelectedNode(graphId: string): string | undefined {
+  if (!graphId) return undefined;
+  return readSavedGraphSelectedNodesMap()[graphId];
+}
+
+function writeSavedGraphSelectedNode(graphId: string, nodeId: string): void {
+  if (typeof window === "undefined" || !graphId || !nodeId) return;
+  try {
+    const map = readSavedGraphSelectedNodesMap();
+    delete map[graphId];
+    map[graphId] = nodeId;
+    const keys = Object.keys(map);
+    if (keys.length > GRAPH_SELECTED_NODE_MAX_ENTRIES) {
+      const overflow = keys.length - GRAPH_SELECTED_NODE_MAX_ENTRIES;
+      for (let index = 0; index < overflow; index += 1) {
+        const oldestKey = keys[index];
+        if (oldestKey) delete map[oldestKey];
+      }
+    }
+    window.localStorage.setItem(GRAPH_SELECTED_NODE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage failures in private browsing
+  }
+}
 
 function downloadJsonFile(name: string, value: unknown) {
   const blob = new Blob([JSON.stringify(value, null, 2)], {
@@ -1016,7 +1069,7 @@ export function GraphWorkspacePage() {
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [mobileViewMode, setMobileViewMode] = useState<MobileGraphViewMode>(() => {
     try {
-      const saved = window.sessionStorage.getItem(MOBILE_GRAPH_VIEW_STORAGE_KEY);
+      const saved = window.localStorage.getItem(MOBILE_GRAPH_VIEW_STORAGE_KEY);
       return saved === "canvas" ? "canvas" : "outline";
     } catch {
       return "outline";
@@ -1025,7 +1078,7 @@ export function GraphWorkspacePage() {
   const handleMobileViewModeChange = useCallback((mode: MobileGraphViewMode) => {
     setMobileViewMode(mode);
     try {
-      window.sessionStorage.setItem(MOBILE_GRAPH_VIEW_STORAGE_KEY, mode);
+      window.localStorage.setItem(MOBILE_GRAPH_VIEW_STORAGE_KEY, mode);
     } catch {
       // ignore storage failures in private browsing
     }
@@ -1056,7 +1109,9 @@ export function GraphWorkspacePage() {
     status: goal.status === "approved" ? translateUi("正在学习", "Learning") : translateUi("待确认", "Awaiting confirmation"),
     progress: "学习意向",
   }));
-  const [selectedNodeId, setSelectedNodeId] = useState<string>();
+  const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>(() =>
+    graphId ? readSavedGraphSelectedNode(graphId) : undefined,
+  );
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [multiSelect, setMultiSelect] = useState(false);
   const [nodeSearch, setNodeSearch] = useState("");
@@ -1177,12 +1232,24 @@ export function GraphWorkspacePage() {
   const currentLearningNode = effectiveGraph ? findCurrentLearningNode(effectiveGraph) : undefined;
   const currentLearningId = currentLearningNode?.id;
   const requestedNode = effectiveGraph?.nodes.find((node) => node.id === requestedNodeId);
-  const openingNodeId = requestedNode?.id ?? currentLearningId;
+  const savedNodeId = activeGraphId ? readSavedGraphSelectedNode(activeGraphId) : undefined;
+  const savedNode = savedNodeId
+    ? effectiveGraph?.nodes.find((node) => node.id === savedNodeId)
+    : undefined;
+  const openingNodeId = requestedNode?.id ?? savedNode?.id ?? currentLearningId;
   const selectedNode =
     effectiveGraph?.nodes.find((node) => node.id === selectedNodeId) ??
     requestedNode ??
+    savedNode ??
     currentLearningNode ??
     effectiveGraph?.nodes.find((node) => node.id === graphRootId);
+  const selectAndPersistNode = useCallback(
+    (nodeId: string) => {
+      setSelectedNodeId(nodeId);
+      if (activeGraphId) writeSavedGraphSelectedNode(activeGraphId, nodeId);
+    },
+    [activeGraphId],
+  );
 
   /**
    * Learning plan for the opened graph. The plan is a projection of the
@@ -1415,18 +1482,45 @@ export function GraphWorkspacePage() {
   const effectiveDepthLimit = Math.min(depthLimit, maximumDepth);
   const requestedNodeDepth = requestedNodeId ? nodeDepthById.get(requestedNodeId) ?? 0 : 0;
 
+  const prevSelectedGraphIdRef = useRef(activeGraphId);
   useEffect(() => {
-    setSelectedNodeId((current) =>
+    const graphChanged = prevSelectedGraphIdRef.current !== activeGraphId;
+    prevSelectedGraphIdRef.current = activeGraphId;
+    const restoredNodeId = activeGraphId
+      ? readSavedGraphSelectedNode(activeGraphId)
+      : undefined;
+    if (
+      activeGraphId &&
       requestedNodeId &&
       effectiveGraph?.nodes.some((node) => node.id === requestedNodeId)
-        ? requestedNodeId
-        : effectiveGraph?.nodes.some((node) => node.id === current)
-          ? current
-          : // Default anchor: the node the learner is working on (「我正在学什么」),
-            // falling back to the goal root only when nothing is known yet.
-            (currentLearningId ?? graphRootId),
-    );
-  }, [currentLearningId, effectiveGraph?.nodes, graphRootId, requestedNodeId]);
+    ) {
+      writeSavedGraphSelectedNode(activeGraphId, requestedNodeId);
+    }
+    setSelectedNodeId((current) => {
+      if (
+        requestedNodeId &&
+        effectiveGraph?.nodes.some((node) => node.id === requestedNodeId)
+      ) {
+        return requestedNodeId;
+      }
+      if (
+        !graphChanged &&
+        current &&
+        effectiveGraph?.nodes.some((node) => node.id === current)
+      ) {
+        return current;
+      }
+      if (
+        restoredNodeId &&
+        effectiveGraph?.nodes.some((node) => node.id === restoredNodeId)
+      ) {
+        return restoredNodeId;
+      }
+      // Default anchor: the node the learner is working on (「我正在学什么」),
+      // falling back to the goal root only when nothing is known yet.
+      return currentLearningId ?? graphRootId;
+    });
+  }, [activeGraphId, currentLearningId, effectiveGraph?.nodes, graphRootId, requestedNodeId]);
 
   useEffect(() => {
     if (requestedNodeId) setInspectorOpen(true);
@@ -1497,7 +1591,7 @@ export function GraphWorkspacePage() {
         !effectiveGraph?.nodes.some((node) => node.id === detail.nodeId)
       )
         return;
-      setSelectedNodeId(detail.nodeId);
+      selectAndPersistNode(detail.nodeId);
     };
     window.addEventListener("learngraph:learning-node-selected", handleRailSelection);
     return () =>
@@ -1505,7 +1599,7 @@ export function GraphWorkspacePage() {
         "learngraph:learning-node-selected",
         handleRailSelection,
       );
-  }, [activeGraphId, effectiveGraph?.nodes]);
+  }, [activeGraphId, effectiveGraph?.nodes, selectAndPersistNode]);
 
   useEffect(() => {
     if (!selectedNode) return;
@@ -2049,7 +2143,7 @@ export function GraphWorkspacePage() {
   }
 
   function selectOutlineNode(node: GraphNode) {
-    setSelectedNodeId(node.id);
+    selectAndPersistNode(node.id);
     setInspectorOpen(true);
     setInspectorMode("node");
     const next = new URLSearchParams(searchParams);
@@ -2059,7 +2153,7 @@ export function GraphWorkspacePage() {
   }
 
   function locateNodeOnMobileCanvas(nodeId: string) {
-    setSelectedNodeId(nodeId);
+    selectAndPersistNode(nodeId);
     setDepthLimit((current) => Math.max(current, nodeDepthById.get(nodeId) ?? 0));
     if (mobileViewMode !== "canvas") {
       pendingCanvasLocateRef.current = nodeId;
@@ -2113,7 +2207,7 @@ export function GraphWorkspacePage() {
   }
 
   function selectWorkbenchNode(node: KnowledgeNode["data"] & { id: string }) {
-    setSelectedNodeId(node.id);
+    selectAndPersistNode(node.id);
     setInspectorOpen(true);
     // Clicking a node asks for node detail; the plan stays reachable from the
     // header button (only one right-hand panel is open at a time).
@@ -2126,7 +2220,7 @@ export function GraphWorkspacePage() {
 
   /** Locate a plan item's node without stealing focus from the plan panel. */
   function locatePlanNode(nodeId: string) {
-    setSelectedNodeId(nodeId);
+    selectAndPersistNode(nodeId);
     locateNode(nodeId, true);
     const next = new URLSearchParams(searchParams);
     next.set("node", nodeId);
@@ -2168,7 +2262,7 @@ export function GraphWorkspacePage() {
 
   /** Search / relation jumps: select the node, then frame it with relations. */
   function jumpToNode(nodeId: string) {
-    setSelectedNodeId(nodeId);
+    selectAndPersistNode(nodeId);
     setInspectorOpen(true);
     const next = new URLSearchParams(searchParams);
     next.set("node", nodeId);
@@ -2837,33 +2931,35 @@ export function GraphWorkspacePage() {
                     </div>
                   </div>
                 ) : filteredWorkbenchGraph?.nodes.length ? (
-                  <KnowledgeGraph
-                    key={activeGraphId}
-                    allowLayoutSwitch={false}
-                    currentId={currentLearningId}
-                    edges={filteredWorkbenchGraph.edges}
-                    initialFit={openingNodeId && filteredWorkbenchGraph.nodes.some((node) => node.id === openingNodeId) ? "focus" : "view"}
-                    initialFocusId={openingNodeId}
-                    layout="tree"
-                    matchIds={searchMatchIds}
-                    minimumZoom={0.1}
-                    mobileMinimal={isMobileGraphViewport}
-                    multiple={multiSelect}
-                    nodes={filteredWorkbenchGraph.nodes}
-                    maxDepth={effectiveDepthLimit}
-                    planEdges={planPathEdges}
-                    onCanvasApi={handleCanvasApi}
-                    onSelect={selectWorkbenchNode}
-                    onOpenExplore={(node) => { selectWorkbenchNode(node); setExplorePanelOpen(true); }}
-                    onSelectionChange={updateWorkbenchSelection}
-                    onStudy={studyFromNode}
-                    selectedId={selectedNode?.id}
-                    selectedIds={selectedNodeIds}
-                    showHeading={false}
-                    showZoomControls
-                    title={activeGraph.title}
-                    legend={<GraphTypeFilter counts={nodeTypeCounts} value={nodeTypeFilter} onChange={setNodeTypeFilter} />}
-                  />
+                  <Suspense fallback={<LoadingState label={translateUi("正在加载图谱画布…", "Loading graph canvas…")} />}>
+                    <LazyKnowledgeGraph
+                      key={activeGraphId}
+                      allowLayoutSwitch={false}
+                      currentId={currentLearningId}
+                      edges={filteredWorkbenchGraph.edges}
+                      initialFit={openingNodeId && filteredWorkbenchGraph.nodes.some((node) => node.id === openingNodeId) ? "focus" : "view"}
+                      initialFocusId={openingNodeId}
+                      layout="tree"
+                      matchIds={searchMatchIds}
+                      minimumZoom={0.1}
+                      mobileMinimal={isMobileGraphViewport}
+                      multiple={multiSelect}
+                      nodes={filteredWorkbenchGraph.nodes}
+                      maxDepth={effectiveDepthLimit}
+                      planEdges={planPathEdges}
+                      onCanvasApi={handleCanvasApi}
+                      onSelect={selectWorkbenchNode}
+                      onOpenExplore={(node) => { selectWorkbenchNode(node); setExplorePanelOpen(true); }}
+                      onSelectionChange={updateWorkbenchSelection}
+                      onStudy={studyFromNode}
+                      selectedId={selectedNode?.id}
+                      selectedIds={selectedNodeIds}
+                      showHeading={false}
+                      showZoomControls
+                      title={activeGraph.title}
+                      legend={<GraphTypeFilter counts={nodeTypeCounts} value={nodeTypeFilter} onChange={setNodeTypeFilter} />}
+                    />
+                  </Suspense>
                 ) : (
                   <div className="graph-workbench-filter-empty" role="status">
                     <Search className="size-5" />
@@ -2972,7 +3068,7 @@ export function GraphWorkspacePage() {
               }}
               onPractice={practiceFromNode}
               onSelectRelationNode={(nodeId) => {
-                setSelectedNodeId(nodeId);
+                selectAndPersistNode(nodeId);
                 setInspectorOpen(true);
                 const next = new URLSearchParams(searchParams);
                 next.set("node", nodeId);
@@ -4209,19 +4305,21 @@ export function CapabilityGraphPage() {
         </div>
       </div>
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
-        <KnowledgeGraph
-          edges={capabilityEdges}
-          layout="tree"
-          maxDepth={depthLimit}
-          maximumZoom={3}
-          minimumZoom={0.1}
-          nodes={capabilityNodes}
-          onSelect={(node) => setSelectedId(node.id)}
-          rootEmphasis
-          selectedId={selectedId}
-          showZoomControls
-          title={translateUi("能力成长图谱", "Learning growth graph")}
-        />
+        <Suspense fallback={<LoadingState label={translateUi("正在加载图谱画布…", "Loading graph canvas…")} />}>
+          <LazyKnowledgeGraph
+            edges={capabilityEdges}
+            layout="tree"
+            maxDepth={depthLimit}
+            maximumZoom={3}
+            minimumZoom={0.1}
+            nodes={capabilityNodes}
+            onSelect={(node) => setSelectedId(node.id)}
+            rootEmphasis
+            selectedId={selectedId}
+            showZoomControls
+            title={translateUi("能力成长图谱", "Learning growth graph")}
+          />
+        </Suspense>
         <Surface className="p-5">
           <SectionHeading
             title={selected ? `能力节点 · ${selected.label}` : "能力节点"}

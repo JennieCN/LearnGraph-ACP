@@ -413,7 +413,9 @@ function ChatImagePart({ part }: { part: MessagePart }) {
             <img
               alt={alt}
               className="chat-generated-image__preview"
+              decoding="async"
               key={imageKey}
+              loading="lazy"
               onLoad={handleImageLoad}
               src={source}
             />
@@ -422,7 +424,9 @@ function ChatImagePart({ part }: { part: MessagePart }) {
           <img
             alt={alt}
             className="chat-generated-image__preview"
+            decoding="async"
             key={imageKey}
+            loading="lazy"
             onLoad={handleImageLoad}
             src={source}
           />

@@ -6,6 +6,8 @@ import {
   hydratePersistedQueryCache,
   startPersistedQueryCache,
 } from "@/lib/query-persistence";
+import { ConditionalSessionTimeline } from "@/lib/session-timeline-sync";
+import type { Message, MessageListPage } from "@/types/sessions";
 
 import {
   installMobileBackgroundRetention,
@@ -97,7 +99,8 @@ describe("mobile-background-retention", () => {
     expect(isRetainedCoreMetadataQueryKey(["workspace", "ws-1", "artifacts"])).toBe(false);
   });
 
-  it("flushes persisted cache immediately on hidden, waits 2500ms, then trims unobserved heavy caches while keeping active observers and core metadata", () => {
+  it("flushes persisted cache immediately on hidden, waits 150ms, then trims unobserved heavy caches while keeping active observers and core metadata", () => {
+    expect(MOBILE_BACKGROUND_TRIM_DELAY_MS).toBe(150);
     const queryClient = new QueryClient();
     const stopPersist = startPersistedQueryCache(queryClient);
     const onFlushState = vi.fn();
@@ -147,12 +150,12 @@ describe("mobile-background-retention", () => {
     expect(hydratedBeforeTrim.getQueryData(activeMsgKey)).toEqual([{ id: "m-active" }]);
     expect(hydratedBeforeTrim.getQueryData(inactiveMsgKey)).toEqual([{ id: "m-old" }]);
 
-    // Before 2500ms grace period elapses, nothing has been trimmed from RAM yet.
-    vi.advanceTimersByTime(MOBILE_BACKGROUND_TRIM_DELAY_MS - 100);
+    // Before 150ms grace period elapses, nothing has been trimmed from RAM yet.
+    vi.advanceTimersByTime(MOBILE_BACKGROUND_TRIM_DELAY_MS - 50);
     expect(queryClient.getQueryData(inactiveMsgKey)).toEqual([{ id: "m-old" }]);
 
-    // After 2500ms still hidden, unobserved heavy caches are evicted.
-    vi.advanceTimersByTime(200);
+    // After 150ms still hidden, unobserved heavy caches are evicted.
+    vi.advanceTimersByTime(60);
     expect(queryClient.getQueryData(inactiveMsgKey)).toBeUndefined();
     expect(queryClient.getQueryData(docPreviewKey)).toBeUndefined();
     expect(queryClient.getQueryData(graphKey)).toBeUndefined();
@@ -202,7 +205,7 @@ describe("mobile-background-retention", () => {
 
     setVisibility("hidden");
     document.dispatchEvent(new Event("visibilitychange"));
-    vi.advanceTimersByTime(1_000);
+    vi.advanceTimersByTime(MOBILE_BACKGROUND_TRIM_DELAY_MS - 50);
 
     setVisibility("visible");
     document.dispatchEvent(new Event("visibilitychange"));
@@ -210,6 +213,67 @@ describe("mobile-background-retention", () => {
 
     expect(queryClient.getQueryData(inactiveMsgKey)).toEqual([{ id: "m1" }]);
     uninstall();
+  });
+
+  it("releases in-memory serialized query cache and trims session timeline pages on background trim", async () => {
+    const queryClient = new QueryClient();
+    const stopPersist = startPersistedQueryCache(queryClient);
+    const uninstall = installMobileBackgroundRetention({ queryClient });
+
+    const activeMsgKey = ["workspace", "ws-retention", "messages", "s-heap"];
+    const observer = new QueryObserver(queryClient, {
+      queryKey: activeMsgKey,
+      enabled: false,
+    });
+    const unsubscribeObserver = observer.subscribe(() => undefined);
+    queryClient.setQueryData(activeMsgKey, [{ id: "m1", content: "payload" }]);
+
+    const makeMessage = (id: string) => ({ id, session_id: "s-heap", role: "assistant", content: id, status: "completed", parts: [], version: 1 } as unknown as Message);
+    const makePage = (items: Message[], more: boolean): MessageListPage => ({
+      items,
+      has_more_before: more,
+      total_count: 8,
+      oldest_id: items[0]?.id ?? null,
+      newest_id: items.at(-1)?.id ?? null,
+    });
+
+    const getConditional = vi.fn()
+      .mockResolvedValueOnce({ data: makePage([makeMessage("m7"), makeMessage("m8")], true), etag: "e4" })
+      .mockResolvedValueOnce({ data: makePage([makeMessage("m5"), makeMessage("m6")], true), etag: "e3" })
+      .mockResolvedValueOnce({ data: makePage([makeMessage("m3"), makeMessage("m4")], true), etag: "e2" })
+      .mockResolvedValueOnce({ data: makePage([makeMessage("m1"), makeMessage("m2")], false), etag: "e1" });
+
+    const timeline = new ConditionalSessionTimeline({ getConditional }, () => "u:ws-retention");
+    await timeline.read("s-heap", 2, undefined, [
+      makeMessage("m1"), makeMessage("m2"), makeMessage("m3"), makeMessage("m4"),
+      makeMessage("m5"), makeMessage("m6"), makeMessage("m7"), makeMessage("m8"),
+    ]);
+    expect(timeline.cachedPageCount).toBe(4);
+
+    // Hide for >= 150ms: flushes localStorage, releases serialized JSON strings, and trims timeline to 2 pages.
+    setVisibility("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    vi.advanceTimersByTime(MOBILE_BACKGROUND_TRIM_DELAY_MS);
+
+    expect(timeline.cachedPageCount).toBe(2);
+
+    // Returning visible and persisting another query must re-serialize activeMsgKey because its in-memory JSON mirror was released.
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    setVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    queryClient.setQueryData(["workspace", "ws-retention", "sessions"], [{ id: "s-heap" }]);
+    stringifySpy.mockClear();
+    vi.advanceTimersByTime(1_300);
+
+    const activeHash = JSON.stringify(activeMsgKey);
+    const reserializedActive = stringifySpy.mock.calls.filter(
+      ([arg]) => typeof arg === "object" && arg !== null && "queryHash" in arg && (arg as { queryHash: string }).queryHash === activeHash,
+    );
+    expect(reserializedActive.length).toBeGreaterThanOrEqual(1);
+
+    unsubscribeObserver();
+    uninstall();
+    stopPersist();
   });
 
   it("flushes and trims immediately on pagehide without waiting for debounce", () => {

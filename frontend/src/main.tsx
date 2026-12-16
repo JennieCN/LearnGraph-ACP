@@ -5,7 +5,6 @@ import App from '@/App'
 import { isNativeApp } from '@/lib/native-bridge'
 import { initializeAppearance } from '@/lib/appearance'
 import { initializeLocale } from '@/lib/i18n'
-import '@xyflow/react/dist/style.css'
 import 'katex/dist/katex.min.css'
 import 'streamdown/styles.css'
 import '@/index.css'
@@ -54,13 +53,22 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 )
 
+const WEB_SHELL_UPDATE_MIN_INTERVAL_MS = 10 * 60_000
+let lastWebShellUpdateCheckAt = Date.now()
+
 if (document.readyState === 'complete') {
   void registerWebShellCache()
 } else {
-  window.addEventListener('load', () => { void registerWebShellCache() }, { once: true })
+  window.addEventListener('load', () => {
+    lastWebShellUpdateCheckAt = Date.now()
+    void registerWebShellCache()
+  }, { once: true })
 }
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return
+  const now = Date.now()
+  if (now - lastWebShellUpdateCheckAt < WEB_SHELL_UPDATE_MIN_INTERVAL_MS) return
+  lastWebShellUpdateCheckAt = now
   void updateWebShellCache()
 })

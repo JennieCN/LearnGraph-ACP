@@ -2,13 +2,15 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 
 import {
   flushPersistedQueryCacheNow,
+  releaseInMemorySerializedQueryCache,
   setPersistedQueryCachePaused,
 } from "@/lib/query-persistence";
+import { trimSessionTimelineCache } from "@/lib/session-timeline-sync";
 
 const MOBILE_VIEWPORT_MEDIA_QUERY = "(max-width: 1023px)";
 const STANDALONE_DISPLAY_MEDIA_QUERY = "(display-mode: standalone)";
 
-export const MOBILE_BACKGROUND_TRIM_DELAY_MS = 2_500;
+export const MOBILE_BACKGROUND_TRIM_DELAY_MS = 150;
 
 const RETAINED_TOP_LEVEL_KEYS = new Set([
   "auth",
@@ -127,9 +129,10 @@ export interface MobileBackgroundRetentionOptions {
  * Installs mobile/PWA background retention hooks:
  * 1. Immediately flushes route/scroll state and persisted React Query cache on
  *    `visibilitychange === 'hidden'` and `pagehide`.
- * 2. After a brief hidden grace period (`2500ms` by default, or immediately on
- *    `pagehide`), trims unobserved heavy query caches while keeping active
- *    observers and core metadata intact.
+ * 2. After a brief hidden grace period (`150ms` by default so trimming runs
+ *    before iOS PWA suspends JS in `<1s`, or immediately on `pagehide`),
+ *    trims unobserved heavy query caches and releases redundant heap mirrors
+ *    while keeping active observers and core metadata intact.
  *
  * Completely inert on desktop (`>= 1024px`, non-PWA).
  */
@@ -170,6 +173,8 @@ export function installMobileBackgroundRetention(
     trimmedWhileHidden = true;
     setPersistedQueryCachePaused(queryClient, true);
     trimInactiveQueriesForBackground(queryClient);
+    releaseInMemorySerializedQueryCache(queryClient);
+    trimSessionTimelineCache(2);
   };
 
   const onVisibilityChange = () => {

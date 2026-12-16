@@ -5,6 +5,7 @@ import { getDesktopAttachments, getNativeDirectory, openNativeDirectory, type Na
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { tx, useI18n } from '@/lib/i18n'
+import { adaptivePollInterval } from '@/lib/network-quality'
 import { toast } from '@/lib/notifications'
 import type { SessionFile } from '@/types/files'
 import { SessionFilePreview } from './session-file-preview'
@@ -16,7 +17,8 @@ function useDirectory(workspaceId:string,sessionId:string,path:string,hidden:boo
     queryFn:({pageParam,signal}) => getNativeDirectory(sessionId,path,hidden,pageParam,{signal}),
     initialPageParam:0,getNextPageParam:page => page.next_offset??undefined,
     enabled:enabled&&Boolean(sessionId),staleTime:5000,retry:false,
-    refetchInterval:query=>enabled&&query.state.status!=='error'?10000:false,
+    refetchInterval:query=>adaptivePollInterval(enabled&&query.state.status!=='error'?10000:false),
+    refetchIntervalInBackground:false,
     refetchOnWindowFocus:query=>query.state.status!=='error',
     refetchOnReconnect:query=>query.state.status!=='error',
   })
@@ -88,7 +90,8 @@ export function DesktopFileExplorer({workspaceId,sessionId,onOpenFile}:{workspac
   const reveal=useMutation({mutationFn:(sessionId:string)=>openNativeDirectory(sessionId),
     onError:(error:Error)=>toast.error(error.message)})
   const attachments=useQuery({queryKey:['workspaces',workspaceId,'sessions',id,'files','attachments'],
-    queryFn:({signal})=>getDesktopAttachments(id,{signal}),enabled:Boolean(id),staleTime:10000,refetchInterval:10000})
+    queryFn:({signal})=>getDesktopAttachments(id,{signal}),enabled:Boolean(id),staleTime:10000,
+    refetchInterval:()=>adaptivePollInterval(Boolean(id)?10000:false),refetchIntervalInBackground:false})
   const scope=root.data?.pages[0]?.scope_key??id
   const storageKey=`lg-native-tree:${workspaceId}:${scope}`
   const [saved,setSaved]=useState<{scope:string;paths:string[]}>({scope:'',paths:[]})

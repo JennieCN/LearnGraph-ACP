@@ -17,9 +17,31 @@ export function ManagedChildSessionControls({ sessionId, parentId }: { sessionId
     const abort = new AbortController();
     const refresh = () => apiClient.get<{ tasks: ChildTask[] }>(`/sandbox/agent-tasks?chat_session_id=${encodeURIComponent(parentId)}&limit=100`, { signal: abort.signal })
       .then(result => setTask(result.tasks.find(item => item.spec_json.agent_session_id === sessionId) ?? null)).catch(() => {});
-    void refresh();
-    const timer = window.setInterval(refresh, 2000);
-    return () => { abort.abort(); window.clearInterval(timer); };
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const start = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refresh();
+      if (timer === undefined) {
+        timer = window.setInterval(refresh, 2000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      abort.abort();
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [sessionId, parentId]);
   const control = async (operation: "pause" | "resume" | "takeover") => {
     if (!task) return;
@@ -52,9 +74,32 @@ export function ManagedAgentControls({ taskId, active }: { taskId: string; activ
     const abort = new AbortController();
     const refresh = () => apiClient.get<Snapshot>(`/sandbox/agent-tasks/${encodeURIComponent(taskId)}`, { signal: abort.signal })
       .then(setSnapshot).catch(() => {});
-    void refresh();
-    const timer = active || takingOver ? window.setInterval(refresh, 2000) : undefined;
-    return () => { abort.abort(); if (timer) window.clearInterval(timer); };
+    const shouldPoll = active || takingOver;
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const start = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refresh();
+      if (shouldPoll && timer === undefined) {
+        timer = window.setInterval(refresh, 2000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      abort.abort();
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [taskId, active, takingOver]);
   const child = snapshot?.spec_json.agent_session_id;
   const workspace = authStore.getWorkspaceId();

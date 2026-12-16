@@ -75,6 +75,33 @@ export default defineConfig(({ mode }) => {
           codeSplitting: {
             groups: [
               {
+                // React and its runtime share module-init-time state
+                // (dispatcher, ReactSharedInternals, jsx-runtime, scheduler).
+                // Keep React at the highest priority so heavier feature chunks
+                // (such as composer-editor / Tiptap) can never recursively pull
+                // react or jsx-runtime into their own chunk and force the entry
+                // page to preload them.
+                name: 'react',
+                test: /node_modules[\\/](react|react-dom|react-is|react-router|react-router-dom|scheduler)[\\/]/,
+                priority: 60,
+                entriesAware: false,
+                minSize: 0,
+                maxSize: Number.POSITIVE_INFINITY,
+              },
+              {
+                // Lightweight shared runtime helpers used by both the app entry
+                // and heavy lazy chunks. Capturing them above heavy groups
+                // prevents Rolldown's recursive dependency inclusion from
+                // absorbing __vitePreload into monaco, tslib into pptx-preview,
+                // or clsx/tailwind-merge into markdown-render.
+                name: 'core-helpers',
+                test: /(?:vite[\\/]preload-helper|node_modules[\\/](tslib|clsx|tailwind-merge|class-variance-authority)[\\/])/,
+                priority: 55,
+                entriesAware: false,
+                minSize: 0,
+                maxSize: Number.POSITIVE_INFINITY,
+              },
+              {
                 name: 'monaco',
                 test: /node_modules[\\/]monaco-editor[\\/]/,
                 priority: 40,
@@ -122,21 +149,6 @@ export default defineConfig(({ mode }) => {
                 entriesAware: true,
                 minSize: 20_000,
                 maxSize: 320_000,
-              },
-              {
-                // React and its runtime share module-init-time state
-                // (dispatcher, ReactSharedInternals, jsx-runtime, scheduler).
-                // Entry-aware splitting scatters those modules across chunks
-                // (react even ended up inside the recharts chunk), which can
-                // leave shared constants undefined at init time in the browser
-                // and white-screen whole routes. Keep the React family in
-                // exactly ONE chunk.
-                name: 'react',
-                test: /node_modules[\\/](react|react-dom|react-is|react-router|react-router-dom|scheduler)[\\/]/,
-                priority: 30,
-                entriesAware: false,
-                minSize: 0,
-                maxSize: Number.POSITIVE_INFINITY,
               },
               {
                 // motion (framer-motion v12) has the same cyclic module graph
@@ -195,7 +207,7 @@ export default defineConfig(({ mode }) => {
                 // pinned here (it is not part of the cycle); pinning it drags
                 // ~10 MB of shiki grammar data into the chunk.
                 name: 'markdown-render',
-                test: /node_modules[\\/](streamdown|micromark(-[a-z0-9-]+)?|mdast-util-[a-z0-9-]+|hast-util-[a-z0-9-]+|unist-util-[a-z0-9-]+|remark(-[a-z0-9-]+)?|rehype(-[a-z0-9-]+)?|unified|vfile(-[a-z0-9-]+)?|markdown-table|lowlight|refractor|character-entities(-legacy)?|decode-named-character-reference|property-information|space-separated-tokens|comma-separated-tokens|html-void-elements|web-namespaces|zwitch|trim-lines|ccount|longest-streak|escape-string-regexp|bail|extend|trough|is-plain-obj|inline-style-parser|style-to-object|style-to-js|html-url-attributes|estree-util-[a-z0-9-]+|@ungap|remend|rehype-harden)[\\/]/,
+                test: (id) => !/\.css(?:$|\?)/.test(id) && /node_modules[\\/](streamdown|micromark(-[a-z0-9-]+)?|mdast-util-[a-z0-9-]+|hast-util-[a-z0-9-]+|unist-util-[a-z0-9-]+|remark(-[a-z0-9-]+)?|rehype(-[a-z0-9-]+)?|unified|vfile(-[a-z0-9-]+)?|markdown-table|lowlight|refractor|character-entities(-legacy)?|decode-named-character-reference|property-information|space-separated-tokens|comma-separated-tokens|html-void-elements|web-namespaces|zwitch|trim-lines|ccount|longest-streak|escape-string-regexp|bail|extend|trough|is-plain-obj|inline-style-parser|style-to-object|style-to-js|html-url-attributes|estree-util-[a-z0-9-]+|@ungap|remend|rehype-harden)[\\/]/.test(id),
                 priority: 30,
                 entriesAware: false,
                 minSize: 0,

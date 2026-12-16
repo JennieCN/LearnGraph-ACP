@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BlobImage, ExcelWorkbookViewer, HtmlDocumentViewer, RtfDocumentViewer, TextDocumentViewer } from "./document-previewers";
 
@@ -23,6 +23,17 @@ const rangeCapture = vi.hoisted(() => ({
     requestDataRange: (begin: number, end: number) => void;
     received: Array<{ begin: number; length: number }>;
   },
+}));
+const pdfRenderMock = vi.hoisted(() => ({
+  enabled: false,
+  numPages: 3,
+  renderCalls: [] as Array<{
+    pageNumber: number;
+    canvas: HTMLCanvasElement;
+    transform?: number[];
+    viewport: { width: number; height: number; scale: number };
+  }>,
+  cleanups: [] as number[],
 }));
 
 vi.mock("pdfjs-dist", () => {
@@ -50,9 +61,36 @@ vi.mock("pdfjs-dist", () => {
     getDocument: (params?: { range?: { requestDataRange: (begin: number, end: number) => void; received: Array<{ begin: number; length: number }> } }) => {
       rangeCapture.transport = params?.range ?? null;
       const document = {
-        numPages: 3,
-        getPage: async () => {
-          throw new Error("page rendering is out of scope for this test");
+        numPages: pdfRenderMock.enabled ? pdfRenderMock.numPages : 3,
+        getPage: async (pageNumber: number) => {
+          if (!pdfRenderMock.enabled) {
+            throw new Error("page rendering is out of scope for this test");
+          }
+          return {
+            getViewport: ({ scale }: { scale: number }) => ({
+              width: 400 * scale,
+              height: 600 * scale,
+              scale,
+            }),
+            render: (params: {
+              canvas: HTMLCanvasElement;
+              transform?: number[];
+              viewport: { width: number; height: number; scale: number };
+            }) => {
+              pdfRenderMock.renderCalls.push({ pageNumber, ...params });
+              return { promise: Promise.resolve(), cancel: vi.fn() };
+            },
+            streamTextContent: () =>
+              new ReadableStream({
+                start(controller) {
+                  controller.close();
+                },
+              }),
+            getAnnotations: async () => [],
+            cleanup: () => {
+              pdfRenderMock.cleanups.push(pageNumber);
+            },
+          };
         },
         destroy: async () => undefined,
       };
@@ -97,6 +135,10 @@ describe("PdfDocumentViewer worker bootstrap", () => {
     passwordChallenge.enabled = false;
     passwordChallenge.attempts = [];
     rangeCapture.transport = null;
+    pdfRenderMock.enabled = false;
+    pdfRenderMock.numPages = 3;
+    pdfRenderMock.renderCalls = [];
+    pdfRenderMock.cleanups = [];
   });
   it("assigns the ?url default export as the worker source", async () => {
     workerSrcAssignments.length = 0;
@@ -304,8 +346,192 @@ describe("BlobImage · 资料库图片预览的缩放入口", () => {
   it("默认不开缩放：没有放大入口，其它预览调用点行为不变", async () => {
     render(<BlobImage alt="结构图.png" blob={pngBlob()} />);
 
-    expect(await screen.findByAltText("结构图.png")).toBeInTheDocument();
+    const img = await screen.findByAltText("结构图.png");
+    expect(img).toBeInTheDocument();
+    expect(img).toHaveAttribute("loading", "lazy");
+    expect(img).toHaveAttribute("decoding", "async");
     expect(screen.queryByRole("button", { name: /放大预览/u })).toBeNull();
     expect(screen.queryByRole("button", { name: "放大图片" })).toBeNull();
+  });
+});
+
+describe("PdfPage GPU memory cap, cleanup & background release", () => {
+  const originalMatchMedia = window.matchMedia;
+  const originalDprDescriptor = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+  const originalHiddenDescriptor = Object.getOwnPropertyDescriptor(document, "hidden");
+  const originalVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+
+  function setPhoneViewport(isPhone: boolean) {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (query: string): MediaQueryList => ({
+        matches: query.includes("max-width: 767px") ? isPhone : false,
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => false,
+      }),
+    });
+  }
+
+  function setDocumentHidden(hidden: boolean) {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: hidden ? "hidden" : "visible",
+    });
+  }
+
+  beforeEach(() => {
+    pdfRenderMock.enabled = true;
+    pdfRenderMock.numPages = 6;
+    pdfRenderMock.renderCalls = [];
+    pdfRenderMock.cleanups = [];
+    setDocumentHidden(false);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+      () => ({ drawImage: vi.fn() }) as unknown as CanvasRenderingContext2D,
+    );
+  });
+
+  afterEach(() => {
+    pdfRenderMock.enabled = false;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: originalMatchMedia,
+    });
+    if (originalDprDescriptor) {
+      Object.defineProperty(window, "devicePixelRatio", originalDprDescriptor);
+    }
+    if (originalHiddenDescriptor) {
+      Object.defineProperty(document, "hidden", originalHiddenDescriptor);
+    } else {
+      Reflect.deleteProperty(document, "hidden");
+    }
+    if (originalVisibilityDescriptor) {
+      Object.defineProperty(document, "visibilityState", originalVisibilityDescriptor);
+    } else {
+      Reflect.deleteProperty(document, "visibilityState");
+    }
+  });
+
+  it("caps outputScale at 1.75 on phone and 2 on desktop when DPR is 3", async () => {
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 3 });
+
+    setPhoneViewport(true);
+    const phoneView = render(
+      <PdfDocumentViewer blob={pdfBlob()} pageNumber={1} scale={1} theme="paper" />,
+    );
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(1));
+    expect(pdfRenderMock.renderCalls[0]?.transform).toEqual([1.75, 0, 0, 1.75, 0, 0]);
+    const phoneCanvas = phoneView.container.querySelector("canvas")!;
+    expect(phoneCanvas.width).toBe(700);
+    expect(phoneCanvas.height).toBe(1050);
+    phoneView.unmount();
+
+    // Unmount cleanup must zero the visible canvas backing store and call page.cleanup().
+    expect(phoneCanvas.width).toBe(0);
+    expect(phoneCanvas.height).toBe(0);
+    expect(pdfRenderMock.cleanups).toContain(1);
+
+    pdfRenderMock.renderCalls = [];
+    setPhoneViewport(false);
+    const desktopView = render(
+      <PdfDocumentViewer blob={pdfBlob()} pageNumber={1} scale={1} theme="paper" />,
+    );
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(1));
+    expect(pdfRenderMock.renderCalls[0]?.transform).toEqual([2, 0, 0, 2, 0, 0]);
+    const desktopCanvas = desktopView.container.querySelector("canvas")!;
+    expect(desktopCanvas.width).toBe(800);
+    expect(desktopCanvas.height).toBe(1200);
+    desktopView.unmount();
+  });
+
+  it("zeros the offscreen canvas immediately after samePageRescale drawImage", async () => {
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
+    setPhoneViewport(false);
+    const blob = pdfBlob();
+    const view = render(
+      <PdfDocumentViewer blob={blob} pageNumber={1} scale={1} theme="paper" />,
+    );
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(1));
+    const visibleCanvas = view.container.querySelector("canvas")!;
+    expect(visibleCanvas.width).toBe(400);
+
+    view.rerender(
+      <PdfDocumentViewer blob={blob} pageNumber={1} scale={1.5} theme="paper" />,
+    );
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(2));
+    const offscreenCanvas = pdfRenderMock.renderCalls[1]!.canvas;
+    expect(offscreenCanvas).not.toBe(visibleCanvas);
+    await waitFor(() => {
+      expect(visibleCanvas.width).toBe(600);
+      expect(offscreenCanvas.width).toBe(0);
+      expect(offscreenCanvas.height).toBe(0);
+    });
+    view.unmount();
+  });
+
+  it("releases canvas GPU pixels on visibilitychange hidden while preserving page height, and redraws on visible", async () => {
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
+    setPhoneViewport(true);
+    const view = render(
+      <PdfDocumentViewer blob={pdfBlob()} pageNumber={1} scale={1} theme="paper" />,
+    );
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(1));
+    const pageBox = screen.getByLabelText("PDF 第 1 页");
+    const canvas = pageBox.querySelector("canvas")!;
+    expect(canvas.width).toBe(400);
+    expect(canvas.height).toBe(600);
+    expect(pageBox.style.height).toBe("600px");
+
+    act(() => {
+      setDocumentHidden(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(canvas.width).toBe(0);
+    expect(canvas.height).toBe(0);
+    // Page box retains its height so continuous scrolling does not jump.
+    expect(pageBox.style.height).toBe("600px");
+
+    act(() => {
+      setDocumentHidden(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(2));
+    expect(canvas.width).toBe(400);
+    expect(canvas.height).toBe(600);
+    view.unmount();
+  });
+
+  it("tightens phone continuous-scroll preload window to visible pages plus at most 1 adjacent page", async () => {
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
+    setPhoneViewport(true);
+    const phoneView = render(
+      <PdfDocumentViewer blob={pdfBlob()} continuous pageNumber={3} scale={1} theme="paper" />,
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("PDF 第 3 页")).toBeInTheDocument();
+    });
+    // Scrolling down (default) on phone: page 3 visible + at most 1 page below (page 4); page 2 is NOT pre-mounted.
+    expect(screen.queryByLabelText("PDF 第 2 页")).toBeNull();
+    expect(screen.getByLabelText("PDF 第 4 页")).toBeInTheDocument();
+    phoneView.unmount();
+
+    setPhoneViewport(false);
+    const desktopView = render(
+      <PdfDocumentViewer blob={pdfBlob()} continuous pageNumber={3} scale={1} theme="paper" />,
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("PDF 第 3 页")).toBeInTheDocument();
+    });
+    // Desktop still keeps 1 page buffer on both sides.
+    expect(screen.getByLabelText("PDF 第 2 页")).toBeInTheDocument();
+    expect(screen.getByLabelText("PDF 第 4 页")).toBeInTheDocument();
+    desktopView.unmount();
   });
 });

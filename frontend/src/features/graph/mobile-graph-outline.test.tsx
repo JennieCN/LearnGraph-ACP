@@ -7,7 +7,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { workspaceQueryKey } from "@/lib/query-keys";
 import { createTestQueryClient } from "@/test/render";
 import type { Graph } from "@/types/graphs";
-import { GraphWorkspacePage } from "./graph-pages";
+import { GRAPH_SELECTED_NODE_STORAGE_KEY, GraphWorkspacePage } from "./graph-pages";
 import {
   MobileGraphNodeSheet,
   MobileGraphOutline,
@@ -85,6 +85,8 @@ afterEach(() => {
     writable: true,
     value: originalMatchMedia,
   });
+  window.localStorage.removeItem("learngraph:mobile-graph-view-mode");
+  window.localStorage.removeItem(GRAPH_SELECTED_NODE_STORAGE_KEY);
   capturedGraphProps.current = null;
 });
 
@@ -422,12 +424,15 @@ describe("GraphWorkspacePage 手机端 (< 768px) 集成行为", () => {
       expect(events[0]).toMatchObject({ nodeId: "n-1-1" });
       expect(events[0]?.prompt).toContain("进程状态转换");
 
-      // 一键切换到「画布」模式，并记住会话选择
+      // 一键切换到「画布」模式，并持久化到 localStorage（防 Jetsam 杀进程丢失）
       fireEvent.click(canvasTab);
       expect(screen.queryByTestId("mobile-graph-outline")).not.toBeInTheDocument();
       const mockCanvas = await screen.findByTestId("mock-knowledge-graph");
       expect(mockCanvas).toHaveAttribute("data-mobile-minimal", "true");
-      expect(window.sessionStorage.getItem("learngraph:mobile-graph-view-mode")).toBe("canvas");
+      expect(window.localStorage.getItem("learngraph:mobile-graph-view-mode")).toBe("canvas");
+      expect(
+        JSON.parse(window.localStorage.getItem(GRAPH_SELECTED_NODE_STORAGE_KEY) ?? "{}")[sampleGraph.id],
+      ).toBe("n-1-1");
 
       // 画布模式点击节点依然通过 MobileBottomSheet 展示详情，点击「去练习」正确跳转
       fireEvent.click(screen.getByRole("button", { name: "画布节点:多级页表" }));
@@ -482,5 +487,39 @@ describe("GraphWorkspacePage 手机端 (< 768px) 集成行为", () => {
         `/w/test-workspace/graphs/${sampleGraph.id}`,
       ),
     );
+  });
+
+  it("冷启动时从 localStorage 恢复 mobileViewMode 与按 graphId 保存的 selectedNodeId", async () => {
+    setPhoneViewport(true);
+    window.localStorage.setItem("learngraph:mobile-graph-view-mode", "canvas");
+    window.localStorage.setItem(
+      GRAPH_SELECTED_NODE_STORAGE_KEY,
+      JSON.stringify({ [sampleGraph.id]: "n-2-1" }),
+    );
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(workspaceQueryKey("test-workspace", "graph", sampleGraph.id), sampleGraph);
+    queryClient.setQueryData(workspaceQueryKey("test-workspace", "graphs"), [sampleGraph]);
+    queryClient.setQueryData(workspaceQueryKey("test-workspace", "goals"), []);
+
+    const ui = render(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[`/w/test-workspace/graphs/${sampleGraph.id}`]}>
+            <Routes>
+              <Route element={<GraphWorkspacePage />} path="/w/:workspaceId/graphs/:graphId" />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    const mockCanvas = await screen.findByTestId("mock-knowledge-graph");
+    expect(mockCanvas).toBeInTheDocument();
+    expect(screen.queryByTestId("mobile-graph-outline")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(capturedGraphProps.current?.selectedId).toBe("n-2-1");
+      expect(capturedGraphProps.current?.initialFocusId).toBe("n-2-1");
+    });
+    ui.unmount();
   });
 });

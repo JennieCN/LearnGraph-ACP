@@ -139,8 +139,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!session?.accessToken) return;
 
+    const AUTH_RESUME_CHECK_COOLDOWN_MS = 5_000;
     let checking = false;
     let cancelled = false;
+    let lastResumeCheckAt = 0;
     const checkSession = () => {
       if (checking) return;
       checking = true;
@@ -179,23 +181,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // route guard never lets a pending-change session enter the workspace.
     checkSession();
     const interval = window.setInterval(() => {
-      // U1-2: skip the heartbeat while the tab is hidden; the focus and
-      // visibilitychange listeners re-check immediately on return.
+      // U1-2: skip the heartbeat while the tab is hidden; the merged foreground
+      // resume listener re-checks on return once past the cooldown window.
       if (document.visibilityState === 'hidden') return;
       checkSession();
     }, 30_000);
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
+    const handleForegroundResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastResumeCheckAt < AUTH_RESUME_CHECK_COOLDOWN_MS) return;
+      lastResumeCheckAt = now;
       checkSession();
     };
-    window.addEventListener('focus', checkSession);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleForegroundResume);
+    document.addEventListener('visibilitychange', handleForegroundResume);
 
     return () => {
       cancelled = true;
       window.clearInterval(interval);
-      window.removeEventListener('focus', checkSession);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleForegroundResume);
+      document.removeEventListener('visibilitychange', handleForegroundResume);
     };
   }, [session?.accessToken, session?.workspaceId]);
 

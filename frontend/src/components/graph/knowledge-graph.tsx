@@ -29,6 +29,7 @@ import {
   type NodeProps,
   type ReactFlowInstance,
 } from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
 import {
   Box,
   Check,
@@ -796,14 +797,21 @@ export function KnowledgeGraph({
       setVisibleCount(nodes.length);
       return;
     }
+    if (nodes.length <= 1) {
+      setVisibleCount(nodes.length);
+      return;
+    }
     setVisibleCount(1);
-    const timer = window.setInterval(
-      () =>
-        setVisibleCount((count) =>
-          count >= nodes.length ? count : count + 1,
-        ),
-      520,
-    );
+    const timer = window.setInterval(() => {
+      setVisibleCount((count) => {
+        const next = count + 1;
+        if (next >= nodes.length) {
+          window.clearInterval(timer);
+          return nodes.length;
+        }
+        return next;
+      });
+    }, 520);
     return () => window.clearInterval(timer);
   }, [grow, nodes.length]);
 

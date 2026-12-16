@@ -102,3 +102,27 @@ it('defaults to backup and allows skipping it for one manual update', async () =
   fireEvent.click(screen.getByRole('button', { name: '确认更新' }))
   await waitFor(() => expect(startUpdate).toHaveBeenCalledWith({ version: status.latest!.version, backup_before_update: false }, expect.anything()))
 })
+
+it('pauses background polling when the document is hidden', async () => {
+  const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+  vi.mocked(getUpdateStatus).mockResolvedValue({
+    ...status,
+    jobs: [{ id: 'job', status: 'applying', kind: 'update', message: '正在替换容器', created_at: '', target_version: 'v0.6' }],
+  })
+  mount()
+  await waitFor(() => expect(getUpdateStatus).toHaveBeenCalledTimes(1))
+
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+  vi.useFakeTimers()
+  try {
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(getUpdateStatus).toHaveBeenCalledTimes(1)
+  } finally {
+    vi.useRealTimers()
+    if (originalVisibility) {
+      Object.defineProperty(document, 'visibilityState', originalVisibility)
+    } else {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    }
+  }
+})

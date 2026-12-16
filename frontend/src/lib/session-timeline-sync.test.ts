@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ApiClient } from '@/api/client'
 import type { Message, MessageListPage } from '@/types/sessions'
-import { ConditionalSessionTimeline, readVisibleSessionTimeline, timelinePollInterval } from './session-timeline-sync'
+import { ConditionalSessionTimeline, readVisibleSessionTimeline, timelinePollInterval, trimSessionTimelineCache } from './session-timeline-sync'
 
 const message = (id: string, content = id) => ({ id, session_id: 's', role: 'assistant', content, status: 'completed', parts: [], version: 1 } as unknown as Message)
 const page = (items: Message[], more = false): MessageListPage => ({ items, has_more_before: more, total_count: items.length, oldest_id: items[0]?.id ?? null, newest_id: items.at(-1)?.id ?? null })
@@ -98,5 +98,29 @@ describe('visible conversation conditional synchronization', () => {
     resolve({ data: page([message('a', 'stale GET output')]), etag: 'stale' })
     expect(await pending).toBe(current)
     expect(onPage).not.toHaveBeenCalled()
+  })
+
+  it('trims cached timeline pages per session to at most maxPagesPerSession while retaining the latest page', async () => {
+    const getConditional = vi.fn()
+      .mockResolvedValueOnce({ data: page([message('m7'), message('m8')], true), etag: 'etag-latest' })
+      .mockResolvedValueOnce({ data: page([message('m5'), message('m6')], true), etag: 'etag-p2' })
+      .mockResolvedValueOnce({ data: page([message('m3'), message('m4')], true), etag: 'etag-p3' })
+      .mockResolvedValueOnce({ data: page([message('m1'), message('m2')], false), etag: 'etag-p4' })
+      .mockResolvedValueOnce({ notModified: true })
+    const timeline = new ConditionalSessionTimeline({ getConditional }, () => 'a:w')
+    await timeline.read('s-trim', 2, undefined, [
+      message('m1'), message('m2'), message('m3'), message('m4'),
+      message('m5'), message('m6'), message('m7'), message('m8'),
+    ])
+    expect(timeline.cachedPageCount).toBe(4)
+
+    const removed = trimSessionTimelineCache(2)
+    expect(removed).toBeGreaterThanOrEqual(2)
+    expect(timeline.cachedPageCount).toBe(2)
+
+    // Latest page ETag must still be retained and reused on 304.
+    const latest = await timeline.read('s-trim', 2)
+    expect(getConditional.mock.calls[4]?.[1]).toBe('etag-latest')
+    expect(latest.items.map((item) => item.id)).toEqual(['m7', 'm8'])
   })
 })

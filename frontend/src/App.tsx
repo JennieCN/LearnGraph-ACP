@@ -25,7 +25,7 @@ import {
   MobileRetentionBridge,
   resolveRootRedirectTarget,
 } from '@/lib/pwa-route-restore'
-import { VoiceSessionProvider } from '@/features/voice/voice-session-controller'
+import type { VoiceTaskEvent, VoiceTranscript } from '@/features/voice/voice-session-controller'
 import { useExperimentalFeatures } from '@/features/settings/use-experimental-features'
 import { useI18n } from '@/lib/i18n'
 
@@ -259,15 +259,46 @@ function AppRoutes() {
 
 const router = createBrowserRouter([{ path: '*', element: <AppRoutes /> }])
 
+/**
+ * Lightweight bridge that forwards global voice CustomEvents to the voice
+ * session controller on demand without statically pulling the full WebRTC/
+ * RNNoise/TTS voice runtime into the initial app entry bundle.
+ * `VoiceSessionContext` already defaults to `voiceSessionController`.
+ */
+function VoiceSessionEventBridge() {
+  useEffect(() => {
+    const onTranscript = (event: Event) => {
+      const item = (event as CustomEvent<VoiceTranscript>).detail
+      if (!item?.id || !item.text) return
+      void import('@/features/voice/voice-session-controller').then(({ voiceSessionController }) => {
+        voiceSessionController.appendTranscript(item)
+      })
+    }
+    const onTask = (event: Event) => {
+      const item = (event as CustomEvent<VoiceTaskEvent>).detail
+      if (!item?.taskId || !item.status) return
+      void import('@/features/voice/voice-session-controller').then(({ voiceSessionController }) => {
+        voiceSessionController.upsertTask(item)
+      })
+    }
+    window.addEventListener('learngraph:voice-transcript', onTranscript)
+    window.addEventListener('learngraph:voice-task', onTask)
+    return () => {
+      window.removeEventListener('learngraph:voice-transcript', onTranscript)
+      window.removeEventListener('learngraph:voice-task', onTask)
+    }
+  }, [])
+  return null
+}
+
 export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={220}>
         <AuthProvider>
-          <VoiceSessionProvider>
-            <IosViewportGuard />
-            <RouterProvider router={router} />
-          </VoiceSessionProvider>
+          <VoiceSessionEventBridge />
+          <IosViewportGuard />
+          <RouterProvider router={router} />
           <AppToaster />
           <WebShellUpdateBanner />
         </AuthProvider>

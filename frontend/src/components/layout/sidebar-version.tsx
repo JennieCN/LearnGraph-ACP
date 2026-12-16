@@ -26,8 +26,7 @@ export function SidebarVersion({ isSystemAdmin, compact = false }: { isSystemAdm
     refetchInterval: query => query.state.error instanceof ApiError && query.state.error.status === 404
       ? false : adaptivePollInterval(query.state.data?.jobs?.some(isUpdateRunning) ? 3000
         : desktop && query.state.data?.auto_check === false ? false
-        : desktop || query.state.data?.check_only ? 20 * 60_000 : 30_000, { pauseWhenHidden: false }),
-    refetchIntervalInBackground: true,
+        : desktop || query.state.data?.check_only ? 20 * 60_000 : 30_000, { pauseWhenHidden: true }),
   })
   const data = isSystemAdmin && (docker || desktop) ? status.data : undefined
   const active = data?.jobs?.find(isUpdateRunning)

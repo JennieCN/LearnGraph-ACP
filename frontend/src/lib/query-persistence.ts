@@ -184,6 +184,25 @@ export function isPersistedQueryCachePaused(queryClient: QueryClient): boolean {
   return pausedPersistenceClients.has(queryClient);
 }
 
+/**
+ * Releases the in-memory JSON string mirror (`serializedQueriesByClient`) for
+ * `queryClient` to reclaim up to ~2M chars of JS heap while backgrounded.
+ * Persisted data already written to `localStorage` is untouched; subsequent
+ * writes re-serialize on demand.
+ */
+export function releaseInMemorySerializedQueryCache(
+  queryClient?: QueryClient,
+): number {
+  const target = queryClient ?? lastStartedQueryClient;
+  if (!target) return 0;
+  const cached = serializedQueriesByClient.get(target);
+  if (!cached) return 0;
+  const released = cached.size;
+  cached.clear();
+  serializedQueriesByClient.delete(target);
+  return released;
+}
+
 function persistQueryCache(queryClient: QueryClient): void {
   if (pausedPersistenceClients.has(queryClient)) return;
   const scope = activeScope();
@@ -491,6 +510,7 @@ export function startPersistedQueryCache(queryClient: QueryClient): () => void {
   return () => {
     stopped = true;
     pausedPersistenceClients.delete(queryClient);
+    serializedQueriesByClient.delete(queryClient);
     if (activeFlushers.get(queryClient) === flush) {
       activeFlushers.delete(queryClient);
     }

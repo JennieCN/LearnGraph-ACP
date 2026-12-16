@@ -146,4 +146,40 @@ describe('pending Android shares', () => {
     await acknowledge()
     expect([...inbox.keys()]).toEqual(['broken'])
   })
+
+  it('registers zero intervals or listeners outside native app shells (Web / iOS PWA)', () => {
+    Reflect.deleteProperty(window, 'LearnGraphNative')
+    Reflect.deleteProperty(window, '__lgShareConsumerReady')
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+    const addWindowListenerSpy = vi.spyOn(window, 'addEventListener')
+    const addDocListenerSpy = vi.spyOn(document, 'addEventListener')
+
+    mount()
+
+    expect(setIntervalSpy).not.toHaveBeenCalled()
+    expect(addWindowListenerSpy.mock.calls.some(([type]) => type === SHARE_INBOX_EVENT)).toBe(false)
+    expect(addDocListenerSpy.mock.calls.some(([type]) => type === 'visibilitychange')).toBe(false)
+    expect((window as Window & { __lgShareConsumerReady?: boolean }).__lgShareConsumerReady).toBeUndefined()
+  })
+
+  it('does not keep an idle 250ms interval running when native inbox is empty, and clears retry timer after ack', async () => {
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
+
+    const view = mount()
+    await act(async () => { await Promise.resolve() })
+    expect(setIntervalSpy.mock.calls.filter(([, delay]) => delay === 250)).toHaveLength(0)
+
+    // Receiving a share starts a short 250ms retry timer, which is cleared immediately upon acknowledgement.
+    inbox.set('burst', text('burst'))
+    act(() => window.dispatchEvent(new Event(SHARE_INBOX_EVENT)))
+    await waitFor(() => expect(deliveries.length).toBeGreaterThan(0))
+    const retryCalls = setIntervalSpy.mock.calls.filter(([, delay]) => delay === 250)
+    expect(retryCalls).toHaveLength(1)
+    const retryTimerId = setIntervalSpy.mock.results[setIntervalSpy.mock.calls.indexOf(retryCalls[0]!)]?.value
+
+    await acknowledge()
+    expect(clearIntervalSpy).toHaveBeenCalledWith(retryTimerId)
+    view.unmount()
+  })
 })

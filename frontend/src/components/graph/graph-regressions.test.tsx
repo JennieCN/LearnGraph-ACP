@@ -396,4 +396,31 @@ describe('graph rendering regression', () => {
       })
     }
   })
+
+  it('automatically clears the grow animation interval once all nodes are visible', () => {
+    vi.useFakeTimers()
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
+    let ui: ReturnType<typeof render> | undefined
+    try {
+      const g = graph(3)
+      ui = render(<KnowledgeGraph {...g} grow layout="tree" />)
+      expect(capture.props.nodes).toHaveLength(1)
+
+      act(() => vi.advanceTimersByTime(520))
+      expect(capture.props.nodes).toHaveLength(2)
+
+      act(() => vi.advanceTimersByTime(520))
+      expect(capture.props.nodes).toHaveLength(3)
+      expect(clearIntervalSpy).toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Single-node graph should not schedule any grow interval at all.
+      clearIntervalSpy.mockClear()
+      ui.rerender(<KnowledgeGraph {...graph(1)} grow layout="tree" />)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      ui?.unmount()
+      vi.useRealTimers()
+    }
+  })
 })

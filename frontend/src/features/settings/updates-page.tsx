@@ -43,11 +43,9 @@ function ServerUpdatesPage() {
   const appVersion = useQuery({ queryKey: ['application-version'], queryFn: getAppVersion, retry: false })
   const status = useQuery({
     queryKey: ['deployment-updates'], queryFn: getUpdateStatus, enabled: admin,
-    // Keep polling through the short connection gap, including when a mutation
-    // response was lost or this page was reloaded during deployment.
+    // Keep polling through the short connection gap while visible; pause in background.
     refetchInterval: query => query.state.error instanceof ApiError && query.state.error.status === 404
-      ? false : adaptivePollInterval(query.state.data?.jobs?.some(isUpdateRunning) || query.state.error ? 3000 : 30000, { pauseWhenHidden: false }),
-    refetchIntervalInBackground: true,
+      ? false : adaptivePollInterval(query.state.data?.jobs?.some(isUpdateRunning) || query.state.error ? 3000 : 30000, { pauseWhenHidden: true }),
     retry: false,
   })
   const [backup, setBackup] = useState(true)

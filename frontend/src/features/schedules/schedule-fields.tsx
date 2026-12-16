@@ -21,7 +21,34 @@ export function formatCountdown(seconds:number) {
 export function TriggerCountdown({task}:{task:ScheduledTask}) {
   useUiLocale();
   const [now,setNow]=useState(Date.now());
-  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[]);
+  const needsCountdown = task.remaining_executions !== 0 && task.enabled && (!task.trigger_type || task.trigger_type === "time") && Boolean(task.next_run_at);
+  useEffect(()=>{
+    if (!needsCountdown) return;
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const start = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setNow(Date.now());
+      if (timer === undefined) {
+        timer = window.setInterval(() => setNow(Date.now()), 1000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  },[needsCountdown]);
   if (task.remaining_executions===0)return <span>次数已用完</span>;
   if (!task.enabled)return <span>{translateUi("已暂停", "Paused")}</span>;
   if (task.trigger_type && task.trigger_type!=="time")return <span>{task.trigger_type==="webhook" ? "等待 Webhook" : "等待事件满足条件"}</span>;

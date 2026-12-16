@@ -343,6 +343,8 @@ export function UnifiedArtifactCard({
               <img
                 alt={meta.title}
                 className="unified-artifact-card__svg-img"
+                decoding="async"
+                loading="lazy"
                 onLoad={(event) => {
                   const { naturalWidth, naturalHeight } = event.currentTarget;
                   if (naturalWidth > 0 && naturalHeight > 0) {

@@ -1,14 +1,35 @@
 /* LearnGraph Web shell cache.
  *
- * The HTML shell is network-first with conditional revalidation. Hashed Vite
- * resources are cache-first; local caches stay enough to reopen the UI during a
- * short outage, while API data continues to use the app's own persistence.
+ * The HTML shell uses fast network-first with a 600ms timeout so weak networks
+ * immediately render the cached shell without a blank screen while refreshing
+ * in the background. Hashed Vite resources are cache-first; local caches stay
+ * enough to reopen the UI during a short outage, while API data continues to
+ * use the app's own persistence.
  */
-const SHELL_CACHE = 'learngraph-shell-v13'
-const ASSET_CACHE = 'learngraph-assets-v13'
+const SHELL_CACHE = 'learngraph-shell-v14'
+const ASSET_CACHE = 'learngraph-assets-v14'
 const MAX_CACHED_ASSETS = 240
+const NAVIGATE_NETWORK_TIMEOUT_MS = 600
 const ROUTES = ['/', '/auth/login', '/auth/change-password']
 const CACHEABLE_STATUS = 200
+const DEFERRED_HEAVY_ASSET_PATTERN =
+  /^\/assets\/(?:monaco|pptx-preview|markdown-render|composer-editor|mermaid|recharts|epub-zip|vendor~(?:pdf|wasm|exceljs|emacs-lisp|twig))[-.]/i
+
+function isCoreShellAsset(assetPath) {
+  if (!assetPath || !assetPath.startsWith('/assets/')) return false
+  if (DEFERRED_HEAVY_ASSET_PATTERN.test(assetPath)) return false
+  if (/\.worker-[A-Za-z0-9_-]+\.js$/i.test(assetPath)) return false
+  return true
+}
+
+function extractCoreShellAssets(html) {
+  const assets = new Set()
+  for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) {
+    const asset = match[1]
+    if (isCoreShellAsset(asset)) assets.add(asset)
+  }
+  return assets
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -21,7 +42,7 @@ self.addEventListener('install', (event) => {
         if (response.ok) {
           const html = await response.clone().text()
           if (route === '/') {
-            for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) assets.add(match[1])
+            for (const asset of extractCoreShellAssets(html)) assets.add(asset)
           }
           await cache.put(route, response)
         }
@@ -89,23 +110,63 @@ async function cacheResponse(cache, key, response) {
   return response
 }
 
-async function networkFirst(request) {
+async function networkFirstWithTimeout(request, timeoutMs = NAVIGATE_NETWORK_TIMEOUT_MS, waitUntil) {
   const cache = await caches.open(SHELL_CACHE)
-  try {
+  const pathname = new URL(request.url).pathname
+  const fetchAndCache = (async () => {
     const response = await fetch(request, { cache: 'no-cache', credentials: 'include' })
-    if (response.ok) {
-      await cacheResponse(cache, request, response)
-      return response
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`)
     }
-    throw new Error(`HTTP ${response.status}`)
-  } catch {
-    return (
-      (await cache.match(request)) ||
-      (await cache.match(new URL(request.url).pathname)) ||
-      (await cache.match('/')) ||
-      Response.error()
-    )
+    await cacheResponse(cache, request, response)
+    const contentType = response.headers.get('content-type') || ''
+    if (pathname !== '/' && contentType.includes('text/html') && !pathname.startsWith('/auth/')) {
+      await cacheResponse(cache, '/', response)
+    }
+    return response
+  })()
+
+  const cached =
+    (await cache.match(request)) ||
+    (await cache.match(pathname)) ||
+    (await cache.match('/'))
+
+  if (!cached) {
+    try {
+      return await fetchAndCache
+    } catch {
+      return Response.error()
+    }
   }
+
+  const backgroundRefresh = fetchAndCache.catch(() => null)
+  let timerId = null
+  const timeoutPromise = new Promise((resolve) => {
+    timerId = setTimeout(() => {
+      timerId = null
+      resolve(null)
+    }, timeoutMs)
+  })
+
+  const networkWinner = await Promise.race([
+    backgroundRefresh.then((response) => {
+      if (timerId !== null) {
+        clearTimeout(timerId)
+        timerId = null
+      }
+      return response
+    }),
+    timeoutPromise,
+  ])
+
+  if (networkWinner) {
+    return networkWinner
+  }
+
+  if (typeof waitUntil === 'function') {
+    waitUntil(backgroundRefresh)
+  }
+  return cached
 }
 
 async function cacheFirst(request) {
@@ -131,7 +192,9 @@ self.addEventListener('fetch', (event) => {
   // fails), and a cached ticket could never log in again.
   if (url.pathname.startsWith('/__desktop/start/')) return
   if (request.mode === 'navigate') {
-    event.respondWith(networkFirst(request))
+    event.respondWith(
+      networkFirstWithTimeout(request, NAVIGATE_NETWORK_TIMEOUT_MS, (promise) => event.waitUntil(promise)),
+    )
   } else if (isHashedAsset(url.pathname)) {
     event.respondWith(cacheFirst(request))
   }

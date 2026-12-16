@@ -208,8 +208,28 @@ function SandboxStatusPart({
   useEffect(() => {
     if (!jobId || terminalPhases.has(initialPhase)) return;
     let disposed = false;
+    let settled = false;
+    let inFlight = false;
     let timer: number | undefined;
+    const clearPending = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const schedule = (delayMs: number) => {
+      if (disposed || settled) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      clearPending();
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void tick();
+      }, delayMs);
+    };
     const tick = async () => {
+      if (disposed || settled || inFlight) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      inFlight = true;
       try {
         const job = await apiClient.get<{
           status: string;
@@ -218,18 +238,32 @@ function SandboxStatusPart({
         if (disposed) return;
         const normalized = job.status?.toLowerCase() ?? "";
         setLive({ status: normalized, reason: job.reason ?? undefined });
-        if (!terminalPhases.has(normalized)) {
-          timer = window.setTimeout(tick, 3000);
+        if (terminalPhases.has(normalized)) {
+          settled = true;
+        } else {
+          schedule(3000);
         }
       } catch {
         // Transient network/auth failure: keep polling at a slower interval.
-        if (!disposed) timer = window.setTimeout(tick, 5000);
+        schedule(5000);
+      } finally {
+        inFlight = false;
       }
     };
-    timer = window.setTimeout(tick, 1200);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearPending();
+      } else if (!disposed && !settled) {
+        clearPending();
+        void tick();
+      }
+    };
+    schedule(1200);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       disposed = true;
-      if (timer !== undefined) window.clearTimeout(timer);
+      clearPending();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [jobId, initialPhase]);
 
@@ -249,11 +283,33 @@ function SandboxStatusPart({
   useEffect(() => {
     if (!activeJob) return;
     startedAtRef.current = Date.now();
-    setElapsedSeconds(0);
-    const timer = window.setInterval(() => {
+    const syncElapsed = () => {
       setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startedAtRef.current) / 1000)));
-    }, 1000);
-    return () => window.clearInterval(timer);
+    };
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const start = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      syncElapsed();
+      if (timer === undefined) {
+        timer = window.setInterval(syncElapsed, 1000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [activeJob, jobId]);
 
   const phaseLabelMap: Record<string, string> = {
@@ -1057,6 +1113,7 @@ function SourceListPart({ data }: { data: PartData }) {
               <img
                 alt=""
                 className="size-8 flex-none rounded object-cover"
+                decoding="async"
                 loading="lazy"
                 referrerPolicy="no-referrer"
                 src={item.imageUrl}
@@ -1284,7 +1341,7 @@ export function TextWithCitations({
           );
         }
         const imgClassName = typeof props.className === "string" ? props.className : undefined;
-        return <img alt={alt} src={src} {...props} className={cn("max-w-full h-auto", imgClassName)} />;
+        return <img alt={alt} decoding="async" loading="lazy" src={src} {...props} className={cn("max-w-full h-auto", imgClassName)} />;
       },
       pre: (props: MarkdownPreProps) => safeDocument ? <pre className={props.className}>{props.children}</pre> : <PreviewableMarkdownPre {...props} />,
     }),
@@ -1442,7 +1499,7 @@ function ImagePart({ data, status }: { data: PartData; status: string }) {
             onClick={() => setLightboxOpen(true)}
             type="button"
           >
-            <img alt={alt} src={src} />
+            <img alt={alt} decoding="async" loading="lazy" src={src} />
             <span className="message-image-thumb__zoom">
               <Maximize2 className="size-3.5" />
             </span>
@@ -1563,7 +1620,7 @@ function AttachmentPart({ data, status }: { data: PartData; status: string }) {
           type="button"
         >
           {imageHref ? (
-            <img alt={filename} src={imageHref} />
+            <img alt={filename} decoding="async" loading="lazy" src={imageHref} />
           ) : (
             <span className="message-attachment__thumb-placeholder">
               <ImageIcon className="size-5" />

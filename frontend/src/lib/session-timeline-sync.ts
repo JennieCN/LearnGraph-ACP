@@ -4,15 +4,83 @@ import type { Message, MessageListPage } from '@/types/sessions'
 
 export const VISIBLE_TIMELINE_POLL_MS = 10_000
 
+type CachedTimelinePage = {
+  etag: string | null
+  page: MessageListPage
+  path: string
+  beforeId: string | undefined
+}
+
+const activeTimelines = new Set<WeakRef<ConditionalSessionTimeline>>()
+
+function registerTimelineInstance(instance: ConditionalSessionTimeline): void {
+  if (typeof WeakRef === 'undefined') return
+  for (const ref of activeTimelines) {
+    if (ref.deref() === undefined) activeTimelines.delete(ref)
+  }
+  activeTimelines.add(new WeakRef(instance))
+}
+
 /** One currently mounted timeline, bounded to the same latest page as normal history. */
 export class ConditionalSessionTimeline {
-  private cached = new Map<string, { etag: string | null; page: MessageListPage }>()
+  private cached = new Map<string, CachedTimelinePage>()
   private scope = ''
   private readonly client: Pick<ApiClient, 'getConditional'>
   private readonly identity: () => string
   constructor(client: Pick<ApiClient, 'getConditional'> = apiClient,
     identity: () => string = () => JSON.stringify([apiClient.baseUrl, authStore.getAccessToken(), authStore.getWorkspaceId()])) {
     this.client = client; this.identity = identity
+    registerTimelineInstance(this)
+  }
+
+  get cachedPageCount(): number {
+    return this.cached.size
+  }
+
+  /**
+   * Trims cached message pages per session down to at most `maxPagesPerSession`
+   * (retaining the latest page and most recently accessed pages first) so
+   * backgrounding frees large message arrays from JS heap.
+   */
+  trimCache(maxPagesPerSession = 2): number {
+    const limit = Math.max(0, Math.floor(maxPagesPerSession))
+    if (this.cached.size === 0) return 0
+    if (limit === 0) {
+      const removed = this.cached.size
+      this.cached.clear()
+      return removed
+    }
+
+    const keysByPath = new Map<string, string[]>()
+    for (const [key, entry] of this.cached.entries()) {
+      const list = keysByPath.get(entry.path)
+      if (list) list.push(key)
+      else keysByPath.set(entry.path, [key])
+    }
+
+    let removed = 0
+    for (const keys of keysByPath.values()) {
+      if (keys.length <= limit) continue
+      // Prefer keeping the latest page (beforeId === undefined) plus the most
+      // recently touched pages (at the tail of the Map insertion order).
+      const keep = new Set<string>()
+      for (let i = keys.length - 1; i >= 0 && keep.size < limit; i -= 1) {
+        const key = keys[i]!
+        if (this.cached.get(key)?.beforeId === undefined) {
+          keep.add(key)
+        }
+      }
+      for (let i = keys.length - 1; i >= 0 && keep.size < limit; i -= 1) {
+        keep.add(keys[i]!)
+      }
+      for (const key of keys) {
+        if (!keep.has(key)) {
+          this.cached.delete(key)
+          removed += 1
+        }
+      }
+    }
+    return removed
   }
 
   private async page(sessionId: string, limit: number, beforeId: string | undefined, signal?: AbortSignal): Promise<MessageListPage> {
@@ -21,9 +89,15 @@ export class ConditionalSessionTimeline {
     const key = JSON.stringify([path, limit, beforeId]), prior = this.cached.get(key)
     const response = await this.client.getConditional<MessageListPage>(path, prior?.etag, { signal, query: { limit, before_id: beforeId, compact: 'false' } })
     if (signal?.aborted || scope !== this.identity()) throw new DOMException('Conversation identity changed', 'AbortError')
-    if (response.notModified && prior) return prior.page
+    if (response.notModified && prior) {
+      // Refresh LRU position so recently validated pages survive trimming.
+      this.cached.delete(key)
+      this.cached.set(key, prior)
+      return prior.page
+    }
     if (!response.data) throw new Error('会话同步未返回可用内容，请刷新重试')
-    this.cached.set(key, { etag: response.etag, page: response.data })
+    this.cached.delete(key)
+    this.cached.set(key, { etag: response.etag, page: response.data, path, beforeId })
     if (this.cached.size > 64) this.cached.delete(this.cached.keys().next().value!)
     return response.data
   }
@@ -81,4 +155,22 @@ export async function readVisibleSessionTimeline(timeline: ConditionalSessionTim
   }
   options.onPage(page)
   return page.items
+}
+
+/**
+ * Trims all live `ConditionalSessionTimeline` instances down to at most
+ * `maxPagesPerSession` cached pages per session, reclaiming large message
+ * arrays when the mobile/PWA shell enters the background.
+ */
+export function trimSessionTimelineCache(maxPagesPerSession = 2): number {
+  let removed = 0
+  for (const ref of activeTimelines) {
+    const instance = ref.deref()
+    if (!instance) {
+      activeTimelines.delete(ref)
+      continue
+    }
+    removed += instance.trimCache(maxPagesPerSession)
+  }
+  return removed
 }

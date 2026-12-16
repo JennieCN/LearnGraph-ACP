@@ -151,6 +151,7 @@ export function ThinkingChain({
   }, [parsedStartedAt]);
 
   // The stopwatch keeps the same origin when a tool temporarily hides it.
+  // Pause the interval while the tab/app is hidden to avoid background wakeups.
   useEffect(() => {
     if (phase !== "thinking") return;
     const updateDuration = () => {
@@ -158,9 +159,30 @@ export function ThinkingChain({
         Math.max(0, Math.floor((Date.now() - startTimeRef.current) / 1_000)),
       );
     };
-    updateDuration();
-    const timer = window.setInterval(updateDuration, 1_000);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const start = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      updateDuration();
+      if (timer === undefined) {
+        timer = window.setInterval(updateDuration, 1_000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [phase, parsedStartedAt]);
 
   // Freeze at the final-answer boundary: the backend already measured

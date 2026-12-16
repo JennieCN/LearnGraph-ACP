@@ -43,6 +43,7 @@ export function useChatGoal(workspaceId: string, sessionId: string) {
     queryFn: ({ signal }) => readChatGoal(sessionId, signal),
     enabled: sessionId !== 'new',
     refetchInterval: (query) => adaptivePollInterval(chatGoalIsActive(query.state.data) ? 2000 : false),
+    refetchIntervalInBackground: false,
   })
 }
 
@@ -55,9 +56,30 @@ export function ChatGoalPanel({ workspaceId, sessionId, goal, readOnly }: {
   const active = chatGoalIsActive(goal)
   useEffect(() => {
     if (!active || !goal.created_at) return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    let timer: number | undefined
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer)
+        timer = undefined
+      }
+    }
+    const start = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      setNow(Date.now())
+      if (timer === undefined) {
+        timer = window.setInterval(() => setNow(Date.now()), 1000)
+      }
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) stop()
+      else start()
+    }
+    start()
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      stop()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [active, goal.id, goal.created_at])
   const queryClient = useQueryClient()
   const control = useMutation({

@@ -10,14 +10,36 @@ import { toast } from "@/lib/notifications";
 import type { SeekableFile } from "@/lib/seekable-file";
 import { readPdfOriginal } from "./pdf-original";
 
+const POPUP_POLL_INTERVAL_MS = 30_000;
+export const PDF_ORIGINAL_BLOB_TTL_MS = 5 * 60_000;
+
 function openBlobInBrowser(blob: Blob, popup: Window, page: number) {
   const url = URL.createObjectURL(blob);
   try { popup.location.replace(`${url}#page=${page}`); }
   catch (error) { URL.revokeObjectURL(url); throw error; }
-  // The native viewer can request further blob ranges while it remains open.
+  // The native viewer can request further blob ranges while it remains open,
+  // but cap retention with a max TTL and clean up timers on pagehide.
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    window.clearInterval(interval);
+    window.clearTimeout(ttlTimer);
+    window.removeEventListener("pagehide", onPageHide);
+    URL.revokeObjectURL(url);
+  };
+  const onPageHide = () => {
+    cleanup();
+  };
   const interval = window.setInterval(() => {
-    if (popup.closed) { window.clearInterval(interval); URL.revokeObjectURL(url); }
-  }, 30_000);
+    try {
+      if (popup.closed) cleanup();
+    } catch {
+      cleanup();
+    }
+  }, POPUP_POLL_INTERVAL_MS);
+  const ttlTimer = window.setTimeout(cleanup, PDF_ORIGINAL_BLOB_TTL_MS);
+  window.addEventListener("pagehide", onPageHide, { once: true });
 }
 
 export function PdfOriginalActions({ source, filename, page }: { source?: SeekableFile; filename: string; page: number }) {

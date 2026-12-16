@@ -41,6 +41,7 @@ import type { PdfInkController } from "./pdf-ink";
 import { LazyStreamdown } from "@/components/ai-elements/lazy-streamdown";
 import { readDocumentBytes, readDocumentText } from "@/lib/document-text";
 import { delimitedTextSeparator } from "@/lib/file-preview";
+import { isPhoneViewport, useIsPhoneViewport } from "@/lib/mobile-shell";
 import { PREVIEW_RANGE_BYTES, type SeekableFile } from "@/lib/seekable-file";
 
 type PdfJsModule = typeof import("pdfjs-dist");
@@ -453,35 +454,62 @@ const PdfThumbnail = memo(function PdfThumbnail({ pdf, page, current, onSelect }
     let active = true;
     let task: ReturnType<PDFPageProxy["render"]> | undefined;
     let hasPixels = false;
+    let inView = false;
+    const clearPixels = () => {
+      task?.cancel();
+      task = undefined;
+      hasPixels = false;
+      canvas.width = 0;
+      canvas.height = 0;
+    };
+    const renderThumbnail = () => {
+      if (!active || hasPixels || document.hidden || document.visibilityState === "hidden") return;
+      void pdf.getPage(page).then(async (sourcePage) => {
+        if (!active || document.hidden || document.visibilityState === "hidden") return;
+        const base = sourcePage.getViewport({ scale: 1 });
+        const viewport = sourcePage.getViewport({ scale: Math.min(128 / base.width, 180 / base.height) });
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        task = sourcePage.render({ canvas, viewport });
+        await task.promise;
+        if (active) hasPixels = true;
+      }).catch(() => undefined);
+    };
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry) return;
-      if (entry.isIntersecting) {
-        if (hasPixels) return;
-        void pdf.getPage(page).then(async (sourcePage) => {
-          if (!active) return;
-          const base = sourcePage.getViewport({ scale: 1 });
-          const viewport = sourcePage.getViewport({ scale: Math.min(128 / base.width, 180 / base.height) });
-          canvas.width = Math.ceil(viewport.width);
-          canvas.height = Math.ceil(viewport.height);
-          task = sourcePage.render({ canvas, viewport });
-          await task.promise;
-          if (active) hasPixels = true;
-        }).catch(() => undefined);
+      inView = entry.isIntersecting;
+      if (inView) {
+        renderThumbnail();
       } else if (hasPixels) {
-        task?.cancel();
-        task = undefined;
-        hasPixels = false;
-        canvas.width = 0;
-        canvas.height = 0;
+        clearPixels();
       }
     }, { rootMargin: "200px 0px" });
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === "hidden") {
+        clearPixels();
+      } else if (inView) {
+        renderThumbnail();
+      }
+    };
+    const onPageHide = () => {
+      clearPixels();
+    };
+    const onPageShow = () => {
+      if (!document.hidden && document.visibilityState !== "hidden" && inView) {
+        renderThumbnail();
+      }
+    };
     observer.observe(canvas);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
     return () => {
       active = false;
       observer.disconnect();
-      task?.cancel();
-      canvas.width = 0;
-      canvas.height = 0;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      clearPixels();
     };
   }, [pdf, page]);
   return <button type="button" aria-label={"转到第 " + page + " 页"} aria-current={current ? "page" : undefined}
@@ -493,6 +521,7 @@ const PdfThumbnail = memo(function PdfThumbnail({ pdf, page, current, onSelect }
 
 function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveScaleChange, theme, highlightsByPage, jumpTo, onVisiblePageChange, onTextSelection, ink }: Pick<PdfDocumentViewerProps, "pageNumber" | "scale" | "fitToWidth" | "onEffectiveScaleChange" | "theme" | "highlightsByPage" | "jumpTo" | "onVisiblePageChange" | "onTextSelection" | "ink"> & { pdf: PDFDocumentProxy }) {
   useUiLocale();
+  const isPhone = useIsPhoneViewport();
   const surface = useRef<HTMLDivElement>(null);
   const [heights, setHeights] = useState<Record<number, number>>({});
   const [naturalWidth, setNaturalWidth] = useState<number>(0);
@@ -503,6 +532,8 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
   const [internalJump, setInternalJump] = useState<{ page: number }>();
   const lastInternalJump = useRef<typeof internalJump>(undefined);
   const visiblePage = useRef(pageNumber);
+  const lastScrollTopRef = useRef(0);
+  const scrollDirectionRef = useRef<1 | -1>(1);
   const previous = useRef<{ offsets: number[]; page: number; jump: typeof jumpTo }>(undefined);
   useEffect(() => {
     if (!fitToWidth) {
@@ -584,8 +615,16 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
   }, []);
   const scrollFrameRef = useRef<number>(0);
   useEffect(() => () => cancelAnimationFrame(scrollFrameRef.current), []);
-  const first = Math.max(1, pageAt(scrollTop) - 1);
-  const last = Math.min(pdf.numPages, pageAt(scrollTop + height) + 1);
+  const visibleFirst = pageAt(scrollTop);
+  const visibleLast = pageAt(scrollTop + height);
+  // Phone viewports tighten continuous pre-rendering to visible pages + at most
+  // 1 adjacent page in the scroll direction to keep active GPU memory within 15–30 MB.
+  const first = isPhone
+    ? (scrollDirectionRef.current < 0 ? Math.max(1, visibleFirst - 1) : visibleFirst)
+    : Math.max(1, visibleFirst - 1);
+  const last = isPhone
+    ? (scrollDirectionRef.current >= 0 ? Math.min(pdf.numPages, visibleLast + 1) : visibleLast)
+    : Math.min(pdf.numPages, visibleLast + 1);
   return (
     <div ref={surface} className="document-pdf-surface document-pdf-surface--continuous" data-theme={theme} data-tool={ink?.tool}
       onPointerDownCapture={event => {
@@ -615,6 +654,10 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
       onPointerCancel={event => { pan.current = undefined; delete event.currentTarget.dataset.panning; }}
       tabIndex={0} aria-label={translateUi("PDF 阅读区", "PDF reader")} onScroll={(event) => {
         const top = event.currentTarget.scrollTop;
+        if (top !== lastScrollTopRef.current) {
+          scrollDirectionRef.current = top >= lastScrollTopRef.current ? 1 : -1;
+          lastScrollTopRef.current = top;
+        }
         const page = pageAt(top + Math.min(48, height / 4));
         if (page !== visiblePage.current) {
           visiblePage.current = page;
@@ -657,8 +700,60 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
   const renderedPageRef = useRef<{ pdf: PDFDocumentProxy; pageNumber: number } | null>(null);
   const [pageError, setPageError] = useState("");
   const [rendered, setRendered] = useState(false);
+  const [pageHidden, setPageHidden] = useState(
+    () => typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden"),
+  );
   const [links, setLinks] = useState<Array<{ id: string; rect: PdfPageRect; destination: PdfDestination }>>([]);
   const rendering = !rendered;
+
+  // Release GPU IOSurface backing store immediately when backgrounded/pagehide,
+  // preserving outer pageElement box dimensions to avoid scroll position jumps,
+  // and seamlessly redraw when returning to foreground.
+  useEffect(() => {
+    const releaseCanvas = () => {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      renderedPageRef.current = null;
+      setPageHidden(true);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === "hidden") {
+        releaseCanvas();
+      } else {
+        setPageHidden(false);
+      }
+    };
+    const onPageHide = () => {
+      releaseCanvas();
+    };
+    const onPageShow = () => {
+      if (!document.hidden && document.visibilityState !== "hidden") {
+        setPageHidden(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, []);
+
+  // Zero the canvas backing store synchronously when unmounting or switching page/document.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+  }, [pdf, pageNumber]);
 
   useEffect(() => {
     const layer = textLayerRef.current;
@@ -716,12 +811,20 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
     const canvas = canvasRef.current;
     const pageElement = pageRef.current;
     const textContainer = textLayerRef.current;
-    if (!pdf || !canvas || !pageElement || !textContainer) return;
+    if (!pdf || !canvas || !pageElement || !textContainer || pageHidden) return;
 
     let cancelled = false;
     let page: PDFPageProxy | null = null;
     let renderTask: ReturnType<PDFPageProxy["render"]> | null = null;
     let textLayer: TextLayer | null = null;
+    let offscreenCanvas: HTMLCanvasElement | null = null;
+    const releaseOffscreenCanvas = () => {
+      if (offscreenCanvas) {
+        offscreenCanvas.width = 0;
+        offscreenCanvas.height = 0;
+        offscreenCanvas = null;
+      }
+    };
     const effectivePage = pageNumber;
     const samePageRescale =
       renderedPageRef.current?.pdf === pdf &&
@@ -743,7 +846,7 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
         page = loadedPage;
         const viewport = loadedPage.getViewport({ scale });
         onPageSize?.(pageNumber, viewport.height / scale);
-        const outputScale = window.devicePixelRatio || 1;
+        const outputScale = Math.min(window.devicePixelRatio || 1, isPhoneViewport() ? 1.75 : 2);
         const context = canvas.getContext("2d", { alpha: false });
         if (!context) throw new Error("浏览器无法创建 PDF Canvas");
 
@@ -754,76 +857,78 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
         // When rescaling an already-rendered page, render into an offscreen canvas first so the
         // existing page stays visible without flashing a loading spinner.
         const targetCanvas = samePageRescale ? document.createElement("canvas") : canvas;
-        const targetContext = samePageRescale
-          ? targetCanvas.getContext("2d", { alpha: false })
-          : context;
-        if (!targetContext) throw new Error("浏览器无法创建 PDF Canvas");
-
-        const targetWidth = Math.max(1, Math.floor(viewport.width * outputScale));
-        const targetHeight = Math.max(1, Math.floor(viewport.height * outputScale));
-        targetCanvas.width = targetWidth;
-        targetCanvas.height = targetHeight;
-        if (!samePageRescale) {
-          canvas.style.width = `${viewport.width}px`;
-          canvas.style.height = `${viewport.height}px`;
-        } else {
-          canvas.style.width = `${viewport.width}px`;
-          canvas.style.height = `${viewport.height}px`;
-        }
-
-        const task = loadedPage.render({
-          canvas: targetCanvas,
-          canvasContext: targetContext,
-          transform:
-            outputScale === 1
-              ? undefined
-              : [outputScale, 0, 0, outputScale, 0, 0],
-          viewport,
-        });
-        renderTask = task;
-
-        // Extract link annotations on initial page load using the same loadedPage instance.
-        const annotationsPromise = !samePageRescale && hasFollowLink
-          ? loadedPage.getAnnotations({ intent: "display" }).then((annotations) => {
-              if (cancelled) return;
-              const baseViewport = loadedPage.getViewport({ scale: 1 });
-              setLinks(annotations.flatMap((annotation) => {
-                const destination: unknown = annotation.dest;
-                if (annotation.subtype !== "Link" || !Array.isArray(annotation.rect) ||
-                    (typeof destination !== "string" && !Array.isArray(destination))) return [];
-                const [left, top, right, bottom] = baseViewport.convertToViewportRectangle(annotation.rect);
-                if (![left, top, right, bottom].every(Number.isFinite)) return [];
-                return [{ id: String(annotation.id), destination, rect: {
-                  x: Math.min(left, right) / baseViewport.width, y: Math.min(top, bottom) / baseViewport.height,
-                  width: Math.abs(right - left) / baseViewport.width, height: Math.abs(bottom - top) / baseViewport.height,
-                } }];
-              }));
-            }).catch(() => undefined)
-          : Promise.resolve();
-
-        // PDF.js measures its text in a separate canvas. Give both layers the
-        // same language so the app locale cannot change their fallback fonts.
-        const textHost = samePageRescale ? document.createElement("div") : textContainer;
-        const textContentSource = loadedPage.streamTextContent({ includeMarkedContent: true })
-          .pipeThrough(new TransformStream<PdfTextContent, PdfTextContent>({
-            transform(content, stream) {
-              const lang = content.lang || "und";
-              textContainer.lang = lang;
-              stream.enqueue({ ...content, lang });
-            },
-          }));
-        textLayer = new pdfjs.TextLayer({
-          container: textHost,
-          textContentSource,
-          viewport,
-        });
-        await Promise.all([task.promise, textLayer.render(), annotationsPromise]);
-        if (cancelled) return;
         if (samePageRescale) {
-          canvas.width = targetWidth;
-          canvas.height = targetHeight;
-          context.drawImage(targetCanvas, 0, 0);
-          textContainer.replaceChildren(...Array.from(textHost.childNodes));
+          offscreenCanvas = targetCanvas;
+        }
+        try {
+          const targetContext = samePageRescale
+            ? targetCanvas.getContext("2d", { alpha: false })
+            : context;
+          if (!targetContext) throw new Error("浏览器无法创建 PDF Canvas");
+
+          const targetWidth = Math.max(1, Math.floor(viewport.width * outputScale));
+          const targetHeight = Math.max(1, Math.floor(viewport.height * outputScale));
+          targetCanvas.width = targetWidth;
+          targetCanvas.height = targetHeight;
+          canvas.style.width = `${viewport.width}px`;
+          canvas.style.height = `${viewport.height}px`;
+
+          const task = loadedPage.render({
+            canvas: targetCanvas,
+            canvasContext: targetContext,
+            transform:
+              outputScale === 1
+                ? undefined
+                : [outputScale, 0, 0, outputScale, 0, 0],
+            viewport,
+          });
+          renderTask = task;
+
+          // Extract link annotations on initial page load using the same loadedPage instance.
+          const annotationsPromise = !samePageRescale && hasFollowLink
+            ? loadedPage.getAnnotations({ intent: "display" }).then((annotations) => {
+                if (cancelled) return;
+                const baseViewport = loadedPage.getViewport({ scale: 1 });
+                setLinks(annotations.flatMap((annotation) => {
+                  const destination: unknown = annotation.dest;
+                  if (annotation.subtype !== "Link" || !Array.isArray(annotation.rect) ||
+                      (typeof destination !== "string" && !Array.isArray(destination))) return [];
+                  const [left, top, right, bottom] = baseViewport.convertToViewportRectangle(annotation.rect);
+                  if (![left, top, right, bottom].every(Number.isFinite)) return [];
+                  return [{ id: String(annotation.id), destination, rect: {
+                    x: Math.min(left, right) / baseViewport.width, y: Math.min(top, bottom) / baseViewport.height,
+                    width: Math.abs(right - left) / baseViewport.width, height: Math.abs(bottom - top) / baseViewport.height,
+                  } }];
+                }));
+              }).catch(() => undefined)
+            : Promise.resolve();
+
+          // PDF.js measures its text in a separate canvas. Give both layers the
+          // same language so the app locale cannot change their fallback fonts.
+          const textHost = samePageRescale ? document.createElement("div") : textContainer;
+          const textContentSource = loadedPage.streamTextContent({ includeMarkedContent: true })
+            .pipeThrough(new TransformStream<PdfTextContent, PdfTextContent>({
+              transform(content, stream) {
+                const lang = content.lang || "und";
+                textContainer.lang = lang;
+                stream.enqueue({ ...content, lang });
+              },
+            }));
+          textLayer = new pdfjs.TextLayer({
+            container: textHost,
+            textContentSource,
+            viewport,
+          });
+          await Promise.all([task.promise, textLayer.render(), annotationsPromise]);
+          if (cancelled) return;
+          if (samePageRescale) {
+            canvas.width = targetWidth;
+            canvas.height = targetHeight;
+            context.drawImage(targetCanvas, 0, 0);
+            textContainer.replaceChildren(...Array.from(textHost.childNodes));
+          }
+        } finally {
+          releaseOffscreenCanvas();
         }
       })
       .then(() => {
@@ -849,8 +954,9 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
       renderTask?.cancel();
       textLayer?.cancel();
       page?.cleanup();
+      releaseOffscreenCanvas();
     };
-  }, [hasFollowLink, onPageSize, pageNumber, pdf, scale]);
+  }, [hasFollowLink, onPageSize, pageHidden, pageNumber, pdf, scale]);
 
   useEffect(() => {
     if (!jumpTo || rendering || !pdf || pageError) return;
@@ -926,6 +1032,10 @@ function sanitizeWordOutput(...roots: HTMLElement[]) {
       style.textContent = (style.textContent ?? "")
         .replace(/@import\s+[^;]+;?/giu, "")
         .replace(/url\(\s*(['"]?)https?:[^)]+\)/giu, "none");
+    });
+    root.querySelectorAll<HTMLImageElement>("img").forEach((image) => {
+      image.setAttribute("loading", "lazy");
+      image.setAttribute("decoding", "async");
     });
   }
 }
@@ -1104,6 +1214,10 @@ export function PowerPointViewer({ blob, onEmbeddedImage, onTextSelection }: Pow
         const previewer = module.init(container, { width: PPT_RENDER_WIDTH, mode: "list" });
         destroy = () => previewer.destroy();
         await previewer.preview(data);
+        container.querySelectorAll<HTMLImageElement>("img").forEach((image) => {
+          image.setAttribute("loading", "lazy");
+          image.setAttribute("decoding", "async");
+        });
         if (!cancelled) setLoading(false);
       })
       .catch((reason: unknown) => {
@@ -1621,7 +1735,9 @@ export function BlobImage({
     <img
       alt={alt}
       className="document-blob-image"
+      decoding="async"
       draggable={false}
+      loading="lazy"
       onError={() => setDecodeError(true)}
       src={source}
     />

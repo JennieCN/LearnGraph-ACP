@@ -10,6 +10,7 @@ import { ArrowLeft, Bold, Check, Heading2, Italic, List, Maximize2, Minimize2, P
 import { apiClient } from '@/api/client'
 import { uploadFile, downloadFile } from '@/api/files'
 import { tx, getLocale } from '@/lib/i18n'
+import { adaptivePollInterval } from '@/lib/network-quality'
 import { toast } from '@/lib/notifications'
 import { Board } from './drawing'
 import { useAutosave } from './autosave'
@@ -59,7 +60,7 @@ export default function Editor({ initial, compact, onBack, onCopy }: Props) {
   const [reviewing, setReviewing] = useState(true)
   const urls = useRef(new Map<string, Promise<string>>())
   const path = `/study-notes/${initial.id}/suggestions`
-  const reviews = useQuery({ queryKey: ['note-suggestions', initial.id], queryFn: () => apiClient.get<Review[]>(path), refetchInterval: 5000 })
+  const reviews = useQuery({ queryKey: ['note-suggestions', initial.id], queryFn: () => apiClient.get<Review[]>(path), refetchInterval: () => adaptivePollInterval(5000), refetchIntervalInBackground: false })
   const editor = useCreateBlockNote({
     schema, dictionary: getLocale().startsWith('zh') ? zh : en,
     initialContent: draft.current.blocks.length ? draft.current.blocks : undefined,

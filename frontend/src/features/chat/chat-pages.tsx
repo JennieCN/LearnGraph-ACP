@@ -761,6 +761,7 @@ export function SandboxReadinessNotice({ workspaceId }: { workspaceId: string })
           ? 5_000
           : false,
       ),
+    refetchIntervalInBackground: false,
   });
   const bootstrap = useQuery({
     queryKey: workspaceQueryKey(workspaceId, "sandbox-bootstrap-status"),
@@ -772,6 +773,7 @@ export function SandboxReadinessNotice({ workspaceId }: { workspaceId: string })
       readiness.data?.available === true),
     refetchInterval: (query) =>
       adaptivePollInterval(sandboxQueryEnabled && query.state.data?.active_job ? 1_500 : false),
+    refetchIntervalInBackground: false,
   });
   const initialize = useMutation({
     mutationFn: startSandboxBootstrap,
@@ -964,9 +966,12 @@ function ImChannelSessionBanner({
       ),
     staleTime: 15_000,
     refetchInterval: (query) =>
-      query.state.data?.active_reply_in_progress || externalGenerating
-        ? 2_500
-        : 30_000,
+      adaptivePollInterval(
+        query.state.data?.active_reply_in_progress || externalGenerating
+          ? 2_500
+          : 30_000,
+      ),
+    refetchIntervalInBackground: false,
     retry: false,
   });
 
@@ -2222,19 +2227,272 @@ function UserMessage({
   );
 }
 
+export function shouldHoldStreamWakeLock(status: ChatStatus): boolean {
+  return status === "streaming" || status === "submitted";
+}
+
+export const FOREGROUND_RESUME_COOLDOWN_MS = 2_000;
+
+export function shouldThrottleForegroundResume(
+  last: { key: string; at: number },
+  nextKey: string,
+  now: number,
+  cooldownMs = FOREGROUND_RESUME_COOLDOWN_MS,
+): boolean {
+  return last.key === nextKey && now - last.at < cooldownMs;
+}
+
+export const DESKTOP_EAGER_MOUNT_WINDOW = 16;
+export const MOBILE_EAGER_MOUNT_WINDOW = 6;
+export const MOBILE_BACKGROUND_KEEP_TAIL = 2;
+export const DESKTOP_HISTORY_COLLAPSE_THRESHOLD = 120;
+export const MOBILE_HISTORY_COLLAPSE_THRESHOLD = 40;
+
+export function resolveHistoryCollapseThreshold(isPhoneViewport: boolean): number {
+  return isPhoneViewport
+    ? MOBILE_HISTORY_COLLAPSE_THRESHOLD
+    : DESKTOP_HISTORY_COLLAPSE_THRESHOLD;
+}
+
+export interface LazyMessageMountPolicyInput {
+  isPhoneViewport: boolean;
+  isDocumentHidden: boolean;
+  messageIndex: number;
+  totalVisibleRows: number;
+  role: Message["role"];
+  isMessageInFlight: boolean;
+  hasActiveVoiceTask: boolean;
+  isEditing: boolean;
+}
+
+export interface LazyMessageMountPolicy {
+  eagerMount: boolean;
+  backgroundTrimmed: boolean;
+}
+
+export function computeLazyMessageMountPolicy(
+  input: LazyMessageMountPolicyInput,
+): LazyMessageMountPolicy {
+  const {
+    isPhoneViewport,
+    isDocumentHidden,
+    messageIndex,
+    totalVisibleRows,
+    role,
+    isMessageInFlight,
+    hasActiveVoiceTask,
+    isEditing,
+  } = input;
+  const eagerWindow = isPhoneViewport
+    ? MOBILE_EAGER_MOUNT_WINDOW
+    : DESKTOP_EAGER_MOUNT_WINDOW;
+  const isPinned = isMessageInFlight || hasActiveVoiceTask || isEditing;
+  const inEagerTail = messageIndex >= totalVisibleRows - eagerWindow;
+  const eagerMount =
+    isPinned || inEagerTail || (!isPhoneViewport && role === "user");
+  const inBackgroundKeepTail =
+    messageIndex >= totalVisibleRows - MOBILE_BACKGROUND_KEEP_TAIL;
+  const backgroundTrimmed =
+    isPhoneViewport &&
+    isDocumentHidden &&
+    !isPinned &&
+    !inBackgroundKeepTail;
+  return { eagerMount, backgroundTrimmed };
+}
+
+export const IN_FLIGHT_STREAM_SNAPSHOT_PREFIX = "lg:in-flight-stream:v1:";
+export const IN_FLIGHT_STREAM_SNAPSHOT_MAX_BYTES = 32_768;
+export const IN_FLIGHT_STREAM_SNAPSHOT_TTL_MS = 15 * 60_000;
+export const IN_FLIGHT_STREAM_SNAPSHOT_THROTTLE_MS = 2_000;
+
+export interface InFlightStreamSnapshot {
+  sessionId: string;
+  runId: string;
+  updatedAt: number;
+  text: string;
+}
+
+function inFlightStreamSnapshotKey(sessionId: string): string {
+  return `${IN_FLIGHT_STREAM_SNAPSHOT_PREFIX}${sessionId}`;
+}
+
+export function clampInFlightSnapshotText(
+  text: string,
+  maxBytes = IN_FLIGHT_STREAM_SNAPSHOT_MAX_BYTES,
+): string {
+  if (!text) return "";
+  let clipped = text.slice(0, maxBytes);
+  if (typeof TextEncoder === "undefined") {
+    return clipped;
+  }
+  const encoder = new TextEncoder();
+  if (encoder.encode(clipped).length <= maxBytes) {
+    return clipped;
+  }
+  // Binary search UTF-8 byte boundary so multibyte text stays strictly <= maxBytes.
+  let low = 0;
+  let high = clipped.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (encoder.encode(clipped.slice(0, mid)).length <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  clipped = clipped.slice(0, low);
+  return clipped;
+}
+
+export function extractInFlightAssistantText(
+  message: Message | undefined,
+): string {
+  if (!message || message.role !== "assistant") return "";
+  const partsText = (message.parts ?? [])
+    .filter((part) => part.type === "text")
+    .map((part) => (typeof part.content === "string" ? part.content : ""))
+    .join("");
+  if (partsText.trim()) return partsText;
+  return typeof message.content === "string" ? message.content : "";
+}
+
+export function writeInFlightStreamSnapshot(input: {
+  sessionId: string;
+  runId: string;
+  text: string;
+  updatedAt?: number;
+}): InFlightStreamSnapshot | null {
+  if (!input.sessionId || input.sessionId === "new") return null;
+  if (!input.text.trim()) return null;
+  const payload: InFlightStreamSnapshot = {
+    sessionId: input.sessionId,
+    runId: input.runId,
+    updatedAt: input.updatedAt ?? Date.now(),
+    text: clampInFlightSnapshotText(input.text),
+  };
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(
+        inFlightStreamSnapshotKey(input.sessionId),
+        JSON.stringify(payload),
+      );
+    } catch {
+      // QuotaExceededError or private mode: degrade silently.
+    }
+  }
+  return payload;
+}
+
+export function clearInFlightStreamSnapshot(sessionId: string): void {
+  if (!sessionId || sessionId === "new" || typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(inFlightStreamSnapshotKey(sessionId));
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
+export function readInFlightStreamSnapshot(
+  sessionId: string,
+  now = Date.now(),
+): InFlightStreamSnapshot | null {
+  if (!sessionId || sessionId === "new" || typeof window === "undefined") {
+    return null;
+  }
+  const key = inFlightStreamSnapshotKey(sessionId);
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<InFlightStreamSnapshot> | null;
+    if (
+      !parsed ||
+      parsed.sessionId !== sessionId ||
+      typeof parsed.runId !== "string" ||
+      typeof parsed.updatedAt !== "number" ||
+      !Number.isFinite(parsed.updatedAt) ||
+      typeof parsed.text !== "string" ||
+      !parsed.text.trim()
+    ) {
+      window.localStorage.removeItem(key);
+      return null;
+    }
+    if (now - parsed.updatedAt > IN_FLIGHT_STREAM_SNAPSHOT_TTL_MS) {
+      window.localStorage.removeItem(key);
+      return null;
+    }
+    return {
+      sessionId: parsed.sessionId,
+      runId: parsed.runId,
+      updatedAt: parsed.updatedAt,
+      text: clampInFlightSnapshotText(parsed.text),
+    };
+  } catch {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // Ignore storage cleanup errors.
+    }
+    return null;
+  }
+}
+
+export function shouldShowInFlightStreamPreview(input: {
+  snapshot: InFlightStreamSnapshot | null;
+  sessionId: string;
+  messages: Message[];
+  historySyncedAfterMount: boolean;
+}): boolean {
+  const { snapshot, sessionId, messages, historySyncedAfterMount } = input;
+  if (!snapshot || snapshot.sessionId !== sessionId || !snapshot.text.trim()) {
+    return false;
+  }
+  const matched = snapshot.runId
+    ? messages.find((message) => message.id === snapshot.runId)
+    : undefined;
+  if (matched) {
+    if (
+      TERMINAL_MESSAGE_STATUSES.includes(
+        matched.status as (typeof TERMINAL_MESSAGE_STATUSES)[number],
+      )
+    ) {
+      return false;
+    }
+    if (extractInFlightAssistantText(matched).trim().length > 0) {
+      return false;
+    }
+    return true;
+  }
+  const latestInFlightAssistant = [...messages]
+    .reverse()
+    .find(
+      (message) =>
+        message.role === "assistant" &&
+        IN_FLIGHT_MESSAGE_STATUSES.includes(
+          message.status as (typeof IN_FLIGHT_MESSAGE_STATUSES)[number],
+        ),
+    );
+  if (latestInFlightAssistant) {
+    return extractInFlightAssistantText(latestInFlightAssistant).trim().length === 0;
+  }
+  return !historySyncedAfterMount;
+}
+
 /**
  * Defer heavy Streamdown/Shiki trees until the row nears the viewport, and
  * release them again once the user scrolls far away. Once-visible-always-mounted
  * was the previous behaviour and kept every revealed agent answer resident for
  * the rest of the session.
  */
-function LazyMessageMount({
+export function LazyMessageMount({
+  backgroundTrimmed = false,
   children,
   eager = false,
   messageId,
   minHeight = 96,
   settled = true,
 }: {
+  /** Mobile background trim: unmount non-tail heavy messages while hidden, preserving measured height. */
+  backgroundTrimmed?: boolean;
   children: ReactNode;
   eager?: boolean;
   /** 稳定行标识：懒挂载卸载子内容后，宿主仍留在 DOM 中，可继续充当阅读锚点。 */
@@ -2245,7 +2503,23 @@ function LazyMessageMount({
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(eager);
+  const [trimmed, setTrimmed] = useState(false);
   const measuredHeightRef = useRef(minHeight);
+
+  useLayoutEffect(() => {
+    if (backgroundTrimmed) {
+      const node = hostRef.current;
+      if (node) {
+        const measured = Math.round(node.getBoundingClientRect().height);
+        if (measured > 0) {
+          measuredHeightRef.current = Math.max(minHeight, measured);
+        }
+      }
+      setTrimmed(true);
+    } else {
+      setTrimmed(false);
+    }
+  }, [backgroundTrimmed, minHeight]);
 
   useEffect(() => {
     if (eager) {
@@ -2263,18 +2537,19 @@ function LazyMessageMount({
         const entry = entries[0];
         if (!entry) return;
         if (entry.isIntersecting) {
+          const measured = Math.round(node.getBoundingClientRect().height);
           measuredHeightRef.current = Math.max(
             minHeight,
-            Math.round(node.getBoundingClientRect().height) || minHeight,
+            measured > 0 ? measured : measuredHeightRef.current,
           );
           setVisible(true);
         } else {
           // Keep a stable placeholder height so stick-to-bottom / scroll
           // position does not jump when far-above rows unmount.
+          const measured = Math.round(node.getBoundingClientRect().height);
           measuredHeightRef.current = Math.max(
             minHeight,
-            Math.round(node.getBoundingClientRect().height) ||
-              measuredHeightRef.current,
+            measured > 0 ? measured : measuredHeightRef.current,
           );
           setVisible(false);
         }
@@ -2289,21 +2564,25 @@ function LazyMessageMount({
     return () => observer.disconnect();
   }, [eager, minHeight]);
 
+  const isBackgroundTrimmed = backgroundTrimmed && trimmed;
+  const shouldMountChildren = visible && !isBackgroundTrimmed;
+
   return (
     <div
       ref={hostRef}
       className="chat-message-mount"
+      data-background-trimmed={isBackgroundTrimmed ? "true" : undefined}
       data-message-mount-id={messageId}
       data-settled={settled ? "true" : undefined}
       style={
-        visible
+        shouldMountChildren
           ? undefined
           : {
               minHeight: measuredHeightRef.current,
             }
       }
     >
-      {visible ? children : null}
+      {shouldMountChildren ? children : null}
     </div>
   );
 }
@@ -3237,7 +3516,7 @@ export function ChatCanvasPage() {
   // Keep the mounted row when SSE hands its temporary id over to history.
   const optimisticRowKeys = useRef(new Map<string, string>());
   const [status, setStatus] = useState<ChatStatus>("ready");
-  useStreamWakeLock(status === "streaming");
+  useStreamWakeLock(shouldHoldStreamWakeLock(status));
   const [streamConnectionNotice, setStreamConnectionNotice] =
     useState<StreamConnectionNotice | null>(null);
   const [selectionMenu, setSelectionMenu] = useState<TextSelectionMenu | null>(null);
@@ -4151,12 +4430,32 @@ export function ChatCanvasPage() {
   const [historyTotalCount, setHistoryTotalCount] = useState(0);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const loadingOlderRef = useRef(false);
-  // F1-4: long sessions keep every message DOM shell mounted even though
+  // F1-4 / P1-5: long sessions keep every message DOM shell mounted even though
   // LazyMessageMount defers their content. Above the threshold, render only
   // the most recent tail and reveal older history in steps on demand.
   const [revealedHistoryCount, setRevealedHistoryCount] = useState(0);
-  const HISTORY_COLLAPSE_THRESHOLD = 120;
+  const historyCollapseThreshold = resolveHistoryCollapseThreshold(isPhoneViewport);
   const HISTORY_REVEAL_STEP = 100;
+  const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(
+    () =>
+      isPhoneViewport &&
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden",
+  );
+  useEffect(() => {
+    if (!isPhoneViewport) {
+      setIsDocumentHidden(false);
+      return;
+    }
+    const syncVisibility = () => {
+      setIsDocumentHidden(document.visibilityState === "hidden");
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+    };
+  }, [isPhoneViewport]);
 
   const longGoal = useChatGoal(workspaceId, sessionId);
   const longGoalActive = chatGoalIsActive(longGoal.data);
@@ -5100,6 +5399,179 @@ export function ChatCanvasPage() {
       ...appended,
     ]);
   }, [history.data, localMessages, sessionId]);
+
+  // P2-2: Cold-start first-frame preview after iOS background Jetsam kill.
+  const [coldStartStreamPreview, setColdStartStreamPreview] =
+    useState<InFlightStreamSnapshot | null>(() =>
+      readInFlightStreamSnapshot(sessionId),
+    );
+  const inFlightSnapshotCandidateRef = useRef<{
+    sessionId: string;
+    runId: string;
+    text: string;
+  } | null>(null);
+  const lastInFlightSnapshotWriteAtRef = useRef(0);
+  const inFlightSnapshotTimerRef = useRef<number | null>(null);
+  const sawActiveStreamForSessionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setColdStartStreamPreview(readInFlightStreamSnapshot(sessionId));
+    if (inFlightSnapshotTimerRef.current !== null) {
+      window.clearTimeout(inFlightSnapshotTimerRef.current);
+      inFlightSnapshotTimerRef.current = null;
+    }
+    inFlightSnapshotCandidateRef.current = null;
+    lastInFlightSnapshotWriteAtRef.current = 0;
+  }, [sessionId]);
+
+  const activeInFlightAssistant = useMemo(() => {
+    if (sessionId === "new") return undefined;
+    const activeId = activeMessageId.current;
+    if (activeId) {
+      const byId = messages.find(
+        (message) => message.id === activeId && message.role === "assistant",
+      );
+      if (byId) return byId;
+    }
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (
+        message.role === "assistant" &&
+        IN_FLIGHT_MESSAGE_STATUSES.includes(
+          message.status as (typeof IN_FLIGHT_MESSAGE_STATUSES)[number],
+        )
+      ) {
+        return message;
+      }
+    }
+    return undefined;
+  }, [messages, sessionId]);
+
+  const activeInFlightText = useMemo(
+    () => extractInFlightAssistantText(activeInFlightAssistant),
+    [activeInFlightAssistant],
+  );
+  const isActivelyGeneratingCurrentSession =
+    sessionId !== "new" &&
+    (status === "streaming" || status === "submitted" || isSessionStreaming(sessionId));
+
+  useEffect(() => {
+    if (
+      isActivelyGeneratingCurrentSession &&
+      activeInFlightText.trim().length > 0
+    ) {
+      const candidate = {
+        sessionId,
+        runId: activeInFlightAssistant?.id ?? activeMessageId.current ?? "",
+        text: activeInFlightText,
+      };
+      inFlightSnapshotCandidateRef.current = candidate;
+      sawActiveStreamForSessionRef.current = sessionId;
+
+      const flush = () => {
+        if (inFlightSnapshotTimerRef.current !== null) {
+          window.clearTimeout(inFlightSnapshotTimerRef.current);
+          inFlightSnapshotTimerRef.current = null;
+        }
+        const latest = inFlightSnapshotCandidateRef.current;
+        if (!latest || latest.sessionId !== sessionId) return;
+        writeInFlightStreamSnapshot(latest);
+        lastInFlightSnapshotWriteAtRef.current = Date.now();
+      };
+
+      const elapsed = Date.now() - lastInFlightSnapshotWriteAtRef.current;
+      if (elapsed >= IN_FLIGHT_STREAM_SNAPSHOT_THROTTLE_MS) {
+        flush();
+      } else if (
+        inFlightSnapshotTimerRef.current === null &&
+        (typeof document === "undefined" || !document.hidden)
+      ) {
+        inFlightSnapshotTimerRef.current = window.setTimeout(
+          flush,
+          IN_FLIGHT_STREAM_SNAPSHOT_THROTTLE_MS - elapsed,
+        );
+      }
+      return;
+    }
+
+    if (
+      sessionId !== "new" &&
+      !isActivelyGeneratingCurrentSession &&
+      sawActiveStreamForSessionRef.current === sessionId
+    ) {
+      sawActiveStreamForSessionRef.current = null;
+      inFlightSnapshotCandidateRef.current = null;
+      if (inFlightSnapshotTimerRef.current !== null) {
+        window.clearTimeout(inFlightSnapshotTimerRef.current);
+        inFlightSnapshotTimerRef.current = null;
+      }
+      clearInFlightStreamSnapshot(sessionId);
+      setColdStartStreamPreview((current) =>
+        current?.sessionId === sessionId ? null : current,
+      );
+    }
+  }, [
+    activeInFlightAssistant?.id,
+    activeInFlightText,
+    isActivelyGeneratingCurrentSession,
+    sessionId,
+  ]);
+
+  useEffect(() => {
+    const persistOnHide = () => {
+      if (inFlightSnapshotTimerRef.current !== null) {
+        window.clearTimeout(inFlightSnapshotTimerRef.current);
+        inFlightSnapshotTimerRef.current = null;
+      }
+      const candidate = inFlightSnapshotCandidateRef.current;
+      if (!candidate) return;
+      writeInFlightStreamSnapshot(candidate);
+      lastInFlightSnapshotWriteAtRef.current = Date.now();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") persistOnHide();
+    };
+    const onPageHide = () => {
+      persistOnHide();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      if (inFlightSnapshotTimerRef.current !== null) {
+        window.clearTimeout(inFlightSnapshotTimerRef.current);
+        inFlightSnapshotTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const historySyncedAfterMount =
+    history.isFetchedAfterMount && !history.isFetching;
+  const showColdStartPreview = shouldShowInFlightStreamPreview({
+    snapshot: coldStartStreamPreview,
+    sessionId,
+    messages,
+    historySyncedAfterMount,
+  });
+
+  useEffect(() => {
+    if (!coldStartStreamPreview || coldStartStreamPreview.sessionId !== sessionId) {
+      return;
+    }
+    if (!showColdStartPreview) {
+      setColdStartStreamPreview(null);
+      if (historySyncedAfterMount && !isActivelyGeneratingCurrentSession) {
+        clearInFlightStreamSnapshot(sessionId);
+      }
+    }
+  }, [
+    coldStartStreamPreview,
+    historySyncedAfterMount,
+    isActivelyGeneratingCurrentSession,
+    sessionId,
+    showColdStartPreview,
+  ]);
   const activeCommittedAnswerTurnId = useMemo(() => {
     // Only text replies use the new-answer indicator.
     if (voiceModeOpen) return null;
@@ -5726,6 +6198,12 @@ export function ChatCanvasPage() {
 
   // Mobile lock-screen / background return recovery: immediately reconcile
   // messages and probe/wake any stalled SSE connection instead of waiting 30s.
+  // Coalesce visibilitychange + pageshow within a 2s cooldown so returning to
+  // the foreground never fires duplicate invalidations.
+  const lastForegroundResumeRef = useRef<{ key: string; at: number }>({
+    key: "",
+    at: 0,
+  });
   useEffect(() => {
     const handleForegroundResume = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -5742,6 +6220,19 @@ export function ChatCanvasPage() {
         Boolean(resumeInFlightRef.current) ||
         recentlySent;
       if (!shouldRecover || !targetId) return;
+
+      const resumeKey = `${workspaceId}:${targetId}`;
+      const now = Date.now();
+      if (
+        shouldThrottleForegroundResume(
+          lastForegroundResumeRef.current,
+          resumeKey,
+          now,
+        )
+      ) {
+        return;
+      }
+      lastForegroundResumeRef.current = { key: resumeKey, at: now };
 
       resumeRetryCountsRef.current.clear();
       if (resumeInFlightRef.current && !isSessionStreaming(targetId)) {
@@ -9402,6 +9893,7 @@ export function ChatCanvasPage() {
       let cancelled = false;
       let loadingOlder = false;
       const timer = window.setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
         const target = document.querySelector<HTMLElement>(
           `[data-message-mount-id="${CSS.escape(targetMessageId)}"]`,
         );
@@ -11547,7 +12039,13 @@ ${detail.text!.trim()}` : detail.text!.trim(),
   };
 
   const goalSetupStarted = goalMode && Boolean(goalFlow.submittedPrompt || goalFlow.stage !== "capture");
-  const showNewChatWelcome = isEmptySession && !roundTasks.length && !longGoal.data && !voiceModeOpen && !goalSetupStarted;
+  const showNewChatWelcome =
+    isEmptySession &&
+    !roundTasks.length &&
+    !longGoal.data &&
+    !voiceModeOpen &&
+    !goalSetupStarted &&
+    !showColdStartPreview;
 
   return (
     <div ref={chatCanvasRef} className={cn("chat-canvas-page relative flex h-full min-h-0 flex-col bg-background", isPhoneLayout && "is-phone-chat", isPhoneViewport && "is-phone-viewport", showNewChatWelcome && "is-new-chat-welcome")} data-chat-pane-tier={chatPaneTier} data-phone-viewport={isPhoneViewport ? "true" : undefined} data-session-id={sessionId}>
@@ -11656,13 +12154,13 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 </div>
               ) : null}
               {(() => {
-                // F1-4: cap DOM shells for very long sessions; reveal in steps.
+                // F1-4 / P1-5: cap DOM shells for very long sessions; reveal in steps.
                 const collapseCut =
-                  messages.length > HISTORY_COLLAPSE_THRESHOLD
+                  messages.length > historyCollapseThreshold
                     ? Math.max(
                         0,
                         messages.length -
-                          HISTORY_COLLAPSE_THRESHOLD -
+                          historyCollapseThreshold -
                           revealedHistoryCount,
                       )
                     : 0;
@@ -11679,7 +12177,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                             setRevealedHistoryCount((current) =>
                               Math.min(
                                 current + HISTORY_REVEAL_STEP,
-                                messages.length - HISTORY_COLLAPSE_THRESHOLD,
+                                messages.length - historyCollapseThreshold,
                               ),
                             )
                           }
@@ -11703,25 +12201,32 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 const imageAnswer = message.parts.some(
                   (part) => part.type === "image",
                 );
-                // Keep the latest 16 messages mounted and let `content-visibility: auto`
-                // isolate offscreen KaTeX/Markdown layout & paint instead of tearing
-                // down and synchronously re-parsing recent review turns on scroll.
-                // User messages stay eager so conversation-jump anchors remain
-                // addressable for the left question rail.
+                // Keep the latest 16 messages (6 on phones <768px) hot-mounted;
+                // offscreen older messages mount smoothly ahead of scroll via
+                // LazyMessageMount's 900px IntersectionObserver rootMargin.
                 const isMessageInFlight =
                   message.status === "streaming" ||
                   message.status === "pending";
                 const isMessageSettled =
                   !isMessageInFlight && editingMessageId !== message.id;
-                const eagerMount =
-                  message.role === "user" ||
-                  messageIndex >= visibleRows.length - 16 ||
-                  isMessageInFlight ||
-                  row.tasks.some(task => Boolean(task.focusId) || task.playbackStatus === "speaking") ||
-                  editingMessageId === message.id;
+                const hasActiveVoiceTask = row.tasks.some(
+                  (task) => Boolean(task.focusId) || task.playbackStatus === "speaking",
+                );
+                const { eagerMount, backgroundTrimmed } =
+                  computeLazyMessageMountPolicy({
+                    isPhoneViewport,
+                    isDocumentHidden,
+                    messageIndex,
+                    totalVisibleRows: visibleRows.length,
+                    role: message.role,
+                    isMessageInFlight,
+                    hasActiveVoiceTask,
+                    isEditing: editingMessageId === message.id,
+                  });
                 if (message.role === "user")
                   return (
                     <LazyMessageMount
+                      backgroundTrimmed={backgroundTrimmed}
                       eager={eagerMount}
                       key={rowKey}
                       messageId={message.id}
@@ -11780,6 +12285,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                   );
                 return (
                   <LazyMessageMount
+                    backgroundTrimmed={backgroundTrimmed}
                     eager={eagerMount}
                     key={rowKey}
                     messageId={message.id}
@@ -11953,6 +12459,24 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                   </>
                   );
                 })()}
+              {showColdStartPreview && coldStartStreamPreview ? (
+                <div
+                  aria-live="polite"
+                  className="chat-in-flight-preview mx-auto w-full max-w-[var(--chat-column-max,48rem)] px-4"
+                  data-in-flight-preview={
+                    coldStartStreamPreview.runId || coldStartStreamPreview.sessionId
+                  }
+                  role="status"
+                >
+                  <div className="mb-1.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <LoaderCircle className="size-3 animate-spin" />
+                    <span>{translateUi("正在恢复连接…", "Reconnecting…")}</span>
+                  </div>
+                  <div className="whitespace-pre-wrap break-words text-[15px] leading-relaxed text-foreground/90">
+                    {coldStartStreamPreview.text}
+                  </div>
+                </div>
+              ) : null}
               {streamConnectionNotice ? (
                 <StreamConnectionFeedback
                   notice={streamConnectionNotice}

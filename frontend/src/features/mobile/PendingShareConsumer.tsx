@@ -19,6 +19,7 @@ import {
   dataUrlToFile,
   getInboxFileDataUrl,
   getInboxItems,
+  isNativeApp,
 } from '@/lib/native-bridge'
 import type { FileRecord } from '@/types/files'
 
@@ -66,18 +67,36 @@ export function PendingShareConsumer() {
   }, [location.pathname])
 
   useEffect(() => {
-    if (!wid) return
+    if (!wid || !isNativeApp()) return
     let active = true
+    let retryTimer: number | null = null
     const bridgeState = window as Window & { __lgShareConsumerReady?: boolean }
     bridgeState.__lgShareConsumerReady = true
     const path = `/w/${wid}/chat/new`
+    const stopRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearInterval(retryTimer)
+        retryTimer = null
+      }
+    }
     const deliver = () => {
       const pending = pendingRef.current
-      if (active && pending?.path === path && pathnameRef.current === path) {
+      if (!active || !pending || document.hidden) {
+        stopRetryTimer()
+        return
+      }
+      if (pending.path === path && pathnameRef.current === path) {
         window.dispatchEvent(new CustomEvent(PREFILL_COMPOSER_EVENT, { detail: pending.payload }))
       }
     }
-    retryRef.current = deliver
+    const startRetryTimer = () => {
+      if (!active || !pendingRef.current || document.hidden || retryTimer !== null) return
+      retryTimer = window.setInterval(deliver, 250)
+    }
+    retryRef.current = () => {
+      deliver()
+      startRetryTimer()
+    }
     const consume = async () => {
       requestedRef.current = true
       if (busyRef.current || pendingRef.current) return
@@ -110,17 +129,30 @@ export function PendingShareConsumer() {
         pendingRef.current = { path, ids, payload: { deliveryId: createUuid(), text: textParts.join('\n'), files } }
         navigateRef.current(path, { replace: true })
         deliver()
+        startRetryTimer()
       } finally {
         busyRef.current = false
         if (!pendingRef.current && requestedRef.current) window.dispatchEvent(new Event(SHARE_INBOX_EVENT))
       }
     }
-    const wake = () => { if (document.visibilityState !== 'hidden') void consume() }
+    const wake = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        stopRetryTimer()
+        return
+      }
+      if (pendingRef.current) {
+        deliver()
+        startRetryTimer()
+        return
+      }
+      void consume()
+    }
     const applied = (event: Event) => {
       const pending = pendingRef.current
       if (!pending || (event as CustomEvent<string>).detail !== pending.payload.deliveryId) return
       pending.ids.forEach(clearInboxItem)
       pendingRef.current = null
+      stopRetryTimer()
       if (requestedRef.current) void consume()
     }
     window.addEventListener(SHARE_INBOX_EVENT, wake)
@@ -129,14 +161,13 @@ export function PendingShareConsumer() {
     document.addEventListener('visibilitychange', wake)
     window.addEventListener(PREFILL_COMPOSER_READY_EVENT, deliver)
     window.addEventListener(PREFILL_COMPOSER_APPLIED_EVENT, applied)
-    const timer = window.setInterval(deliver, 250)
     void consume()
     return () => {
       active = false
       pendingRef.current = null
       bridgeState.__lgShareConsumerReady = false
       retryRef.current = null
-      window.clearInterval(timer)
+      stopRetryTimer()
       window.removeEventListener(SHARE_INBOX_EVENT, wake)
       window.removeEventListener('focus', wake)
       window.removeEventListener('online', wake)

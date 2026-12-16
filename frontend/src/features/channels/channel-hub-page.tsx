@@ -1,5 +1,6 @@
 import { getLocale as uiLocale } from '@/lib/i18n'
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
+import { adaptivePollInterval } from '@/lib/network-quality'
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent, type TouchEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -345,7 +346,8 @@ export function ChannelHubPage() {
     queryKey: conversationsKey,
     queryFn: () => listChannelHubConversations(),
     enabled: Boolean(workspaceId),
-    refetchInterval: 15_000,
+    refetchInterval: () => adaptivePollInterval(15_000),
+    refetchIntervalInBackground: false,
     placeholderData: keepPreviousData,
   })
 
@@ -402,9 +404,14 @@ export function ChannelHubPage() {
       return result
     },
     enabled: Boolean(workspaceId && activeConversation?.id),
-    refetchInterval: (query) => activeConversation?.active_reply_in_progress ||
-      query.state.data?.messages.some((message) => ['pending', 'sending'].includes(message.delivery_status))
-      ? 1_000 : 3_000,
+    refetchInterval: (query) =>
+      adaptivePollInterval(
+        activeConversation?.active_reply_in_progress ||
+          query.state.data?.messages.some((message) => ['pending', 'sending'].includes(message.delivery_status))
+          ? 1_000
+          : 3_000,
+      ),
+    refetchIntervalInBackground: false,
     placeholderData: (previous) =>
       previous?.conversation_id === activeConversation?.id ? previous : undefined,
   })

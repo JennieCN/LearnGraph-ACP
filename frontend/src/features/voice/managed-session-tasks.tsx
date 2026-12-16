@@ -58,9 +58,31 @@ export function useManagedSessionTasks(sessionId: string | null) {
       } catch { /* The ordinary conversation remains usable while details retry. */ }
       finally { loading = false; }
     };
-    void refresh();
-    const timer = window.setInterval(refresh, 1000);
-    return () => { abort.abort(); window.clearInterval(timer); };
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const start = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refresh();
+      if (timer === undefined) {
+        timer = window.setInterval(refresh, 1000);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      abort.abort();
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [sessionId]);
   const rendered = useCallback(async (taskId: string, anchors: string[], status: "rendered" | "failed" = "rendered") => {
     const task = current.current.tasks.find(item => item.taskId === taskId), owner = current.current.owners[taskId];

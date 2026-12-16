@@ -4,6 +4,7 @@ import { ArrowLeft, BookOpenText, FileText, FolderOpen, Plus, Search, Trash2 } f
 import { apiClient } from '@/api/client'
 import { authStore } from '@/api/auth-store'
 import { tx } from '@/lib/i18n'
+import { adaptivePollInterval } from '@/lib/network-quality'
 import { toast } from '@/lib/notifications'
 import type { DocumentData } from './editor'
 import './notes.css'
@@ -29,7 +30,7 @@ export function NotesLibrary({ workspaceId, onBack, compact }: Props) {
   const client = useQueryClient()
   const key = ['study-notes', workspaceId, authStore.getSession()?.userId]
   const index = useQuery({ queryKey: key, queryFn: () => apiClient.get<Entry[]>('/study-notes'),
-    enabled: !id, refetchInterval: 15000, staleTime: 0 })
+    enabled: !id, refetchInterval: () => adaptivePollInterval(15000), refetchIntervalInBackground: false, staleTime: 0 })
   const note = useQuery({ queryKey: [...key, id], queryFn: () => apiClient.get<DocumentData>(`/study-notes/${id}`),
     enabled: !!id, gcTime: 0, staleTime: Infinity })
   const refresh = () => client.invalidateQueries({ queryKey: key, exact: true })

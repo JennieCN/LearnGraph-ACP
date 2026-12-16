@@ -14,15 +14,18 @@ import type { FileRecord } from "@/types/files";
 import { audioStudyFile, audioStudyProvider, audioStudyTranscript } from "@/test/fixtures/audio-study";
 import { englishReadingChunks, englishReadingFile, englishReadingRevision } from "@/test/fixtures/english-reading";
 
-import { DocumentLearningPage } from "./document-learning-page";
+import { DocumentLearningPage, PDF_PAGE_STORAGE_KEY } from "./document-learning-page";
 import type { PendingDocumentSelection } from "./document-chat-panel";
 import type { TextSelectionHandler } from "@/components/resources/document-previewers";
 import { readerMarksKey, type ReaderMark } from "./reader-marks";
 import { readerVocabularyNotes } from "@/test/fixtures/reader-vocabulary";
 import { getGraph, listGraphs } from "@/api/graphs";
-import { linkNodeResource } from "@/api/node-resources";
+import { getMaterialReadingSummary, linkNodeResource } from "@/api/node-resources";
 
-const previewCallbacks = vi.hoisted(() => ({ pageCount: undefined as ((count: number) => void) | undefined }));
+const previewCallbacks = vi.hoisted(() => ({
+  pageCount: undefined as ((count: number) => void) | undefined,
+  visiblePageChange: undefined as ((page: number) => void) | undefined,
+}));
 
 vi.mock("@/api/files", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/api/files")>()),
@@ -42,8 +45,23 @@ vi.mock("@/api/node-resources", () => ({
   linkNodeResource: vi.fn(),
 }));
 vi.mock("@/components/resources/file-preview-content", () => ({
-  FilePreviewContent: ({ onTextSelection, audioDetails, pdfPage, pdfJumpTo, onPdfPageCountChange }: { onTextSelection?: TextSelectionHandler; audioDetails?: ReactNode; pdfPage?: number; pdfJumpTo?: { rect?: { y: number } }; onPdfPageCountChange?: (count: number) => void }) => {
+  FilePreviewContent: ({
+    onTextSelection,
+    audioDetails,
+    pdfPage,
+    pdfJumpTo,
+    onPdfPageCountChange,
+    onPdfVisiblePageChange,
+  }: {
+    onTextSelection?: TextSelectionHandler;
+    audioDetails?: ReactNode;
+    pdfPage?: number;
+    pdfJumpTo?: { rect?: { y: number } };
+    onPdfPageCountChange?: (count: number) => void;
+    onPdfVisiblePageChange?: (page: number) => void;
+  }) => {
     previewCallbacks.pageCount = onPdfPageCountChange;
+    previewCallbacks.visiblePageChange = onPdfVisiblePageChange;
     return (
     <div data-testid="pdf-preview" data-reader-page={pdfPage} data-jump-y={pdfJumpTo?.rect?.y} onMouseUp={(event) => onTextSelection?.(event.currentTarget.dataset.selection || "Enterprise data analysis", { page: Number(event.currentTarget.dataset.page || 2), bounding_rects: [{ x: 0.1, y: 0.2, width: 0.5, height: 0.03 }] }, new DOMRect(20, 80, 120, 20))}>{audioDetails}</div>
     );
@@ -87,6 +105,7 @@ function renderLearningPage() {
 
 afterEach(() => {
   cleanup();
+  localStorage.removeItem(PDF_PAGE_STORAGE_KEY);
   vi.clearAllMocks();
 });
 
@@ -448,5 +467,130 @@ describe("document learning workbench", () => {
     expect(backButtons.length).toBeGreaterThanOrEqual(1);
     fireEvent.click(backButtons[0]);
     expect(await screen.findByTestId("sources-page")).toBeInTheDocument();
+  });
+
+  it("initializes PDF page immediately from localStorage cache, keeps newer local page over older remote, and flushes on pagehide", async () => {
+    const fileId = "cached-pdf";
+    const localTime = Date.UTC(2026, 11, 16, 12, 0, 0);
+    localStorage.setItem(
+      PDF_PAGE_STORAGE_KEY,
+      JSON.stringify({ [fileId]: { page: 7, updatedAt: localTime } }),
+    );
+    vi.mocked(listFiles).mockResolvedValue([
+      {
+        ...imageFile,
+        id: fileId,
+        original_name: "cached.pdf",
+        mime_type: "application/pdf",
+        parse_capability: "indexed_qa",
+      },
+    ]);
+    vi.mocked(listFileChunks).mockResolvedValue([]);
+    vi.mocked(listDocumentRevisions).mockResolvedValue([]);
+    vi.mocked(listDocumentConceptBranches).mockResolvedValue([]);
+    vi.mocked(listProviders).mockResolvedValue([]);
+
+    let resolveRemote!: (value: Awaited<ReturnType<typeof getMaterialReadingSummary>>) => void;
+    vi.mocked(getMaterialReadingSummary).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRemote = resolve; }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route element={<DocumentLearningPage />} path="/w/:workspaceId/documents/:fileId" />
+      </Routes>,
+      { initialEntries: [`/w/ws/documents/${fileId}`] },
+    );
+
+    // Even before remote reading summary resolves, the viewer opens directly on page 7 (no page-1 flash).
+    const preview = await screen.findByTestId("pdf-preview");
+    expect(preview).toHaveAttribute("data-reader-page", "7");
+
+    // Older remote state (page 3) must NOT overwrite the newer local page 7.
+    await act(async () => {
+      resolveRemote({
+        state: {
+          resource_kind: "file",
+          resource_id: fileId,
+          last_location: { page: 3 },
+          visited_locations: ["page:3"],
+          visited_units: 1,
+          total_units: 20,
+          reading_progress: 0.15,
+          last_read_at: new Date(localTime - 60_000).toISOString(),
+        },
+        linked_nodes: [],
+        related_qa_count: 0,
+      });
+      await Promise.resolve();
+    });
+    expect(preview).toHaveAttribute("data-reader-page", "7");
+
+    // Flipping to page 11 writes synchronously to localStorage and flushes on pagehide.
+    act(() => {
+      previewCallbacks.visiblePageChange?.(11);
+    });
+    expect(preview).toHaveAttribute("data-reader-page", "11");
+    expect(JSON.parse(localStorage.getItem(PDF_PAGE_STORAGE_KEY)!)[fileId].page).toBe(11);
+
+    // Remove and trigger pagehide -> immediate flush restores page 11 in localStorage.
+    localStorage.removeItem(PDF_PAGE_STORAGE_KEY);
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(JSON.parse(localStorage.getItem(PDF_PAGE_STORAGE_KEY)!)[fileId].page).toBe(11);
+  });
+
+  it("syncs remote PDF page when remote last_read_at is newer than local cache and enforces 50-doc LRU cap", async () => {
+    const fileId = "remote-newer-pdf";
+    const localTime = Date.UTC(2026, 11, 16, 10, 0, 0);
+    const seed: Record<string, { page: number; updatedAt: number }> = {};
+    for (let i = 1; i <= 50; i += 1) {
+      seed[`old-doc-${i}`] = { page: i, updatedAt: localTime - 1000 * i };
+    }
+    seed[fileId] = { page: 4, updatedAt: localTime };
+    localStorage.setItem(PDF_PAGE_STORAGE_KEY, JSON.stringify(seed));
+
+    vi.mocked(listFiles).mockResolvedValue([
+      {
+        ...imageFile,
+        id: fileId,
+        original_name: "remote-newer.pdf",
+        mime_type: "application/pdf",
+        parse_capability: "indexed_qa",
+      },
+    ]);
+    vi.mocked(listFileChunks).mockResolvedValue([]);
+    vi.mocked(listDocumentRevisions).mockResolvedValue([]);
+    vi.mocked(listDocumentConceptBranches).mockResolvedValue([]);
+    vi.mocked(listProviders).mockResolvedValue([]);
+    vi.mocked(getMaterialReadingSummary).mockResolvedValueOnce({
+      state: {
+        resource_kind: "file",
+        resource_id: fileId,
+        last_location: { page: 14 },
+        visited_locations: ["page:14"],
+        visited_units: 1,
+        total_units: 30,
+        reading_progress: 0.45,
+        last_read_at: new Date(localTime + 120_000).toISOString(),
+      },
+      linked_nodes: [],
+      related_qa_count: 0,
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route element={<DocumentLearningPage />} path="/w/:workspaceId/documents/:fileId" />
+      </Routes>,
+      { initialEntries: [`/w/ws/documents/${fileId}`] },
+    );
+
+    const preview = await screen.findByTestId("pdf-preview");
+    await waitFor(() => expect(preview).toHaveAttribute("data-reader-page", "14"));
+    const stored = JSON.parse(localStorage.getItem(PDF_PAGE_STORAGE_KEY)!) as Record<string, { page: number }>;
+    expect(Object.keys(stored).length).toBeLessThanOrEqual(50);
+    expect(stored[fileId]?.page).toBe(14);
+    expect(stored["old-doc-1"]).toBeUndefined();
   });
 });

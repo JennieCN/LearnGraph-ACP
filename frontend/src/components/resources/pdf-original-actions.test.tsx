@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { PdfOriginalActions } from "./pdf-original-actions";
+import { PdfOriginalActions, PDF_ORIGINAL_BLOB_TTL_MS } from "./pdf-original-actions";
 import { readPdfOriginal } from "./pdf-original";
 import { PREVIEW_MAX_READ_BYTES, PREVIEW_RANGE_BYTES } from "@/lib/seekable-file";
 import { toast } from "@/lib/notifications";
@@ -56,5 +56,63 @@ describe("explicit PDF original actions", () => {
     view.unmount();
     expect(signal?.aborted).toBe(true);
     expect(popup.close).toHaveBeenCalledOnce();
+  });
+
+  it("auto-revokes opened PDF blob URL after max TTL even if popup stays open", async () => {
+    vi.useFakeTimers();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const createSpy = vi.fn(() => "blob:original-pdf-ttl");
+    const revokeSpy = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createSpy });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeSpy });
+    try {
+      const popup = { opener: "original", closed: false, close: vi.fn(), location: { replace: vi.fn() } };
+      vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+      const read = vi.fn(async () => new Uint8Array(20));
+      render(<PdfOriginalActions filename="demo.pdf" page={3} source={{ size: 20, read }} />);
+      fireEvent.pointerDown(screen.getByRole("button", { name: "PDF 原件操作" }), { button: 0, ctrlKey: false });
+      fireEvent.click(screen.getByRole("menuitem", { name: "用浏览器打开原件" }));
+      await vi.waitFor(() => expect(popup.location.replace).toHaveBeenCalledWith("blob:original-pdf-ttl#page=3"));
+      expect(revokeSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(PDF_ORIGINAL_BLOB_TTL_MS);
+      expect(revokeSpy).toHaveBeenCalledTimes(1);
+      expect(revokeSpy).toHaveBeenCalledWith("blob:original-pdf-ttl");
+      // Polling interval is cleared too — no further timers left.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      Object.defineProperty(URL, "createObjectURL", { configurable: true, value: originalCreate });
+      Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: originalRevoke });
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears polling interval and revokes PDF blob URL on pagehide", async () => {
+    vi.useFakeTimers();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const createSpy = vi.fn(() => "blob:original-pdf-pagehide");
+    const revokeSpy = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createSpy });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeSpy });
+    try {
+      const popup = { opener: "original", closed: false, close: vi.fn(), location: { replace: vi.fn() } };
+      vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+      const read = vi.fn(async () => new Uint8Array(20));
+      render(<PdfOriginalActions filename="demo.pdf" page={2} source={{ size: 20, read }} />);
+      fireEvent.pointerDown(screen.getByRole("button", { name: "PDF 原件操作" }), { button: 0, ctrlKey: false });
+      fireEvent.click(screen.getByRole("menuitem", { name: "用浏览器打开原件" }));
+      await vi.waitFor(() => expect(popup.location.replace).toHaveBeenCalledWith("blob:original-pdf-pagehide#page=2"));
+
+      window.dispatchEvent(new Event("pagehide"));
+      expect(revokeSpy).toHaveBeenCalledTimes(1);
+      expect(revokeSpy).toHaveBeenCalledWith("blob:original-pdf-pagehide");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      Object.defineProperty(URL, "createObjectURL", { configurable: true, value: originalCreate });
+      Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: originalRevoke });
+      vi.useRealTimers();
+    }
   });
 });

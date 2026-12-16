@@ -7,6 +7,7 @@ import {
   clearPersistedQueryCache,
   flushPersistedQueryCacheNow,
   hydratePersistedQueryCache,
+  releaseInMemorySerializedQueryCache,
   startPersistedQueryCache,
 } from "./query-persistence";
 
@@ -239,6 +240,27 @@ describe("query persistence", () => {
         (arg as { queryHash: string }).queryHash === JSON.stringify(bigKey),
     );
     expect(secondWriteBigStringifyCalls).toHaveLength(0);
+
+    // Releasing the in-memory JSON mirror keeps localStorage intact and forces
+    // re-serialization on demand on the next write.
+    expect(releaseInMemorySerializedQueryCache(source)).toBeGreaterThan(0);
+    expect(releaseInMemorySerializedQueryCache(source)).toBe(0);
+
+    const restored = new QueryClient();
+    hydratePersistedQueryCache(restored);
+    expect(restored.getQueryData(bigKey)).toEqual([{ id: "m1", content: "huge katex body" }]);
+
+    source.setQueryData(metaKey, [{ id: "s-big", title: "updated-again" }]);
+    stringifySpy.mockClear();
+    vi.advanceTimersByTime(1_300);
+    const thirdWriteBigStringifyCalls = stringifySpy.mock.calls.filter(
+      ([arg]) =>
+        typeof arg === "object" &&
+        arg !== null &&
+        "queryHash" in arg &&
+        (arg as { queryHash: string }).queryHash === JSON.stringify(bigKey),
+    );
+    expect(thirdWriteBigStringifyCalls).toHaveLength(1);
     stop();
   });
 

@@ -1,4 +1,5 @@
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
+import { adaptivePollInterval } from '@/lib/network-quality'
 import { useId, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiClient, ApiError } from "@/api/client";
@@ -87,7 +88,8 @@ export function InteractiveCard({ partId, workspaceId, resource }: { partId: str
   const client = useQueryClient();
   const editingId = useId();
   const query = useQuery({ queryKey: key, queryFn: ({signal}) => apiClient.get<Result>(path, {signal}),
-    refetchInterval: ({state}) => progress && state.data && active.has(state.data.status) || state.data?.status === "waiting" ? 2000 : false,
+    refetchInterval: ({state}) => adaptivePollInterval(progress && state.data && active.has(state.data.status) || state.data?.status === "waiting" ? 2000 : false),
+    refetchIntervalInBackground: false,
     retry: false });
   const [values, setValues] = useState<Record<string, Value>>(() => Object.fromEntries(fields.map(field => {
     if (field.kind === "multiselect") return [field.key, []];
@@ -148,7 +150,7 @@ function MediaItem({ item, workspaceId }: { item: Media; workspaceId: string }) 
   const { name, url } = media.data;
   return <figure className="space-y-1 border-t pt-2">
     <figcaption className="break-words text-muted-foreground">{name}</figcaption>
-    {item.kind === "image" ? <img className="max-h-[28rem] max-w-full rounded-md object-contain" loading="lazy" src={url} alt={name} onError={() => setFailed(true)} />
+    {item.kind === "image" ? <img className="max-h-[28rem] max-w-full rounded-md object-contain" decoding="async" loading="lazy" src={url} alt={name} onError={() => setFailed(true)} />
       : item.kind === "audio" ? <audio className="w-full" controls preload="metadata" src={url} aria-label={name} onError={() => setFailed(true)} />
       : <video className="max-h-[28rem] max-w-full rounded-md" controls playsInline preload="metadata" src={url} aria-label={name} onError={() => setFailed(true)} />}
   </figure>;
