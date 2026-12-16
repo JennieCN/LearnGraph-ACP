@@ -1502,6 +1502,9 @@ function streamEventType(data: Record<string, unknown>): string {
 
 
 const DEFAULT_STREAM_RECONNECTS = 5;
+/** Pre-accept send failures (e.g. HTTP 502 before message.accepted) fail fast
+ * so the user's draft is restored quickly instead of hanging for ~15s. */
+const PRE_ACCEPT_STREAM_RECONNECTS = 1;
 /** Newest-window size for the initial chat hydrate. Older turns load on scroll-up. */
 const INITIAL_MESSAGE_PAGE = 50;
 const OLDER_MESSAGE_PAGE = 40;
@@ -1522,6 +1525,56 @@ function streamErrorDetail(error: unknown): string {
   }
   if (error instanceof Error) return error.message;
   return translateUi("连接意外中断", "Connection interrupted");
+}
+
+function hasHostedWebSearch(
+  model: { capabilities?: { hosted_web_search?: unknown; default_search_route?: unknown } } | undefined,
+  provider: { provider_type?: string; capabilities: { hosted_web_search?: unknown } } | undefined,
+): boolean {
+  const modelCap = model?.capabilities?.hosted_web_search;
+  const providerCap = provider?.capabilities.hosted_web_search;
+  if (modelCap === true || providerCap === true) {
+    if (
+      modelCap === false &&
+      provider?.provider_type !== "antigravity_acp" &&
+      model?.capabilities?.default_search_route !== "model_native"
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function formatSendFailureNotice(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 409) {
+      return translateUi(
+        "当前会话已有进行中的回复或状态冲突（HTTP 409），输入内容已保留，请稍候重发。",
+        "This conversation already has an active turn or state conflict (HTTP 409). Your draft was kept so you can resend shortly.",
+      );
+    }
+    if (error.status === 502 || error.status === 503 || error.status === 504) {
+      return translateUi(
+        "服务暂时不可用（HTTP {v0}），消息未发出；输入内容已保留，可直接点击发送重试。",
+        "Service temporarily unavailable (HTTP {v0}). Message not sent; your draft was kept for one-click resend.",
+        { v0: String(error.status) },
+      );
+    }
+    return translateUi(
+      "发送失败（HTTP {v0}）：{v1}。输入内容已保留，可重新发送。",
+      "Send failed (HTTP {v0}): {v1}. Your draft was kept so you can resend.",
+      { v0: String(error.status), v1: error.message || error.code },
+    );
+  }
+  const detail = error instanceof Error && error.message.trim()
+    ? error.message.trim()
+    : translateUi("网络连接异常", "Network connection error");
+  return translateUi(
+    "发送失败（{v0}），输入内容已保留，请检查网络后直接重发。",
+    "Send failed ({v0}). Your draft was kept; check your connection and resend.",
+    { v0: detail },
+  );
 }
 
 function streamEventFailure(data: Record<string, unknown>): string {
@@ -3470,6 +3523,7 @@ export function ChatCanvasPage() {
     setGoalInputScope((scope) => scope === conversationResetKey ? scope : null);
   }, [conversationResetKey]);
   const { notice: composerNotice, show: showComposerNotice, clear: clearComposerNotice } = useComposerFeedback(conversationResetKey);
+  const preserveNoticeOnNextDraftRestoreRef = useRef(false);
   const configureModels = useCallback(() => navigate(`/w/${workspaceId}/settings/models`), [navigate, workspaceId]);
   const selectionCopy = useCopyFeedback(conversationResetKey + ':selection');
   // Giving the visible draft its durable id is not a conversation switch.
@@ -5270,18 +5324,16 @@ export function ChatCanvasPage() {
   // (or the SearchProvider itself) so agentic send cannot request web_search
   // against an unavailable SearchProvider.
   useEffect(() => {
-    if (providers.isPending || providers.isError) return;
-    const nativeSearch = Boolean(
-      selectedModel?.capabilities?.hosted_web_search ??
-        activeModelProvider?.capabilities.hosted_web_search,
-    );
+    if (providers.isPending || providers.isError || discoveredModels?.isPending) return;
+    const nativeSearch = hasHostedWebSearch(selectedModel, activeModelProvider);
     const resolved = resolveNetworkSearchRoute(
       searchRoute, nativeSearch, hasAuthorizedAgentSearchProvider,
     );
     if (resolved !== searchRoute) setSearchRoute(resolved);
   }, [
-    activeModelProvider?.capabilities.hosted_web_search,
-    selectedModel?.capabilities?.hosted_web_search,
+    activeModelProvider,
+    discoveredModels?.isPending,
+    selectedModel,
     hasAuthorizedAgentSearchProvider,
     providers.isError,
     providers.isPending,
@@ -5296,6 +5348,10 @@ export function ChatCanvasPage() {
   const activeGenerationModelId =
     generationMode === "image" ? selectedImageModel?.id ?? "" : selectedModel?.id ?? "";
   useEffect(() => {
+    if (preserveNoticeOnNextDraftRestoreRef.current) {
+      preserveNoticeOnNextDraftRestoreRef.current = false;
+      return;
+    }
     clearComposerNotice();
   }, [composerText, composerFiles, pendingFiles, pendingStickers, selectedModelId, selectedImageModelId, generationMode, clearComposerNotice]);
   const messages = useMemo(() => {
@@ -7570,9 +7626,14 @@ export function ChatCanvasPage() {
         stickers?: Sticker[];
         /** Code trainer sends source for model analysis without server tools. */
         analysisOnly?: boolean;
+        /** Restores the submitted composer draft if the request fails before server acceptance. */
+        restoreDraft?: () => void;
       } = {},
     ) => {
-      if (viewingComposerScopeRef.current !== conversationResetKey || stopState.phase !== "idle") return;
+      if (viewingComposerScopeRef.current !== conversationResetKey || stopState.phase !== "idle") {
+        options.restoreDraft?.();
+        return;
+      }
       const stickers = options.stickers ?? [];
       const content = contentValue.trim() || (stickers.length ? "[表情]" : "");
       if (!content) return;
@@ -7586,25 +7647,37 @@ export function ChatCanvasPage() {
       // carry a question at all, so refusing text would leave the user with no
       // way to be understood. Transcript and tasks stay persisted either way.
       if (voiceModeOpen && !voiceTextFallback) {
+        options.restoreDraft?.();
         toast.message(translateUi("语音模式下无法发起普通对话请求，请先退出语音模式。", "Exit voice mode before sending a regular chat request."));
         return;
       }
       if (longGoalActive) {
+        options.restoreDraft?.();
         showComposerNotice(translateUi("请先暂停长程任务，再发送新的消息。", "Pause the long-running task before sending a new message."));
         return;
       }
       // Concurrent sessions: only block while THIS session is generating.
-      if (isSessionStreaming(sessionId)) return;
       if (
-        (status === "streaming" || status === "submitted") &&
-        activeStreamSessionId.current === sessionId
-      )
+        isSessionStreaming(sessionId) ||
+        ((status === "streaming" || status === "submitted") &&
+          activeStreamSessionId.current === sessionId)
+      ) {
+        options.restoreDraft?.();
+        showComposerNotice(
+          translateUi(
+            "当前会话正在生成回复，请稍候重试，输入内容已保留。",
+            "This conversation is still generating a response. Your draft was kept.",
+          ),
+        );
         return;
+      }
       if (closeSessionMutation.isPending) {
+        options.restoreDraft?.();
         // The confirm button and persistent inline status already report pending.
         return;
       }
       if (sessionIsClosed) {
+        options.restoreDraft?.();
         showComposerNotice(translateUi("会话已结束，可创建分支或新会话继续学习。", "This conversation has ended. Create a branch or new chat to continue learning."));
         return;
       }
@@ -7615,7 +7688,10 @@ export function ChatCanvasPage() {
         !options.analysisOnly &&
         !options.sandboxPreflighted
       ) {
-        if (!(await ensureAgentSandboxReady())) return;
+        if (!(await ensureAgentSandboxReady())) {
+          options.restoreDraft?.();
+          return;
+        }
       }
       if (viewingComposerScopeRef.current !== conversationResetKey) return;
       // Image retries can override the composer selection with an explicit
@@ -7635,10 +7711,12 @@ export function ChatCanvasPage() {
           ? options.imageModelId ?? selectedImageModel?.id ?? ""
           : selectedModel?.id ?? "";
       if (!requestProvider || !requestModelId) {
+        options.restoreDraft?.();
         showComposerNotice(requestedGenerationMode === "image" ? translateUi("尚未配置绘图模型", "No image model configured") : translateUi("尚未配置对话模型", "No chat model configured"), { label: translateUi("配置模型", "Configure models"), onClick: configureModels });
         return;
       }
       if (requestedGenerationMode === "text" && !selectedModel?.remote) {
+        options.restoreDraft?.();
         showComposerNotice(translateUi("当前模型暂不可用，请选择其他模型。", "This model is unavailable. Select another model."), { label: translateUi("选择模型", "Select model"), onClick: () => setModelMenuOpen(true) });
         return;
       }
@@ -7650,6 +7728,7 @@ export function ChatCanvasPage() {
         requestedGraphAction === "propose_create" &&
         !currentSession?.goal_id
       ) {
+        options.restoreDraft?.();
         showComposerNotice(translateUi("请先确认学习目标，再生成图谱提案。", "Confirm the learning goal before generating a graph proposal."));
         return;
       }
@@ -7657,6 +7736,7 @@ export function ChatCanvasPage() {
         requestedGraphAction === "propose_update" &&
         !currentSession?.graph_id
       ) {
+        options.restoreDraft?.();
         showComposerNotice(translateUi("请先绑定图谱，再生成增量提案。", "Link a graph before generating a change proposal."));
         return;
       }
@@ -7754,32 +7834,44 @@ export function ChatCanvasPage() {
             { replace: true },
           );
         } catch (error) {
-          setStatus("error");
-          setLocalMessages((current) =>
-            current.map((message) =>
-              message.id === assistant.id
-                ? {
-                    ...message,
-                    status: "failed",
-                    parts: [
-                      ...message.parts.map((part) => ({
-                        ...part,
-                        status: "failed" as const,
-                      })),
-                      {
-                        id: `error-${stamp}`,
-                        type: "error",
-                        status: "failed",
-                        content:
-                          error instanceof Error
-                            ? error.message
-                            : translateUi("创建会话失败", "Failed to create conversation"),
-                      },
-                    ],
-                  }
-                : message,
-            ),
-          );
+          const failureNotice = formatSendFailureNotice(error);
+          if (options.restoreDraft) {
+            options.restoreDraft();
+            setLocalMessages((current) =>
+              current.filter(
+                (message) => message.id !== user.id && message.id !== assistant.id,
+              ),
+            );
+            setStatus("ready");
+            showComposerNotice(failureNotice, undefined, "error");
+          } else {
+            setStatus("error");
+            setLocalMessages((current) =>
+              current.map((message) =>
+                message.id === assistant.id
+                  ? {
+                      ...message,
+                      status: "failed",
+                      parts: [
+                        ...message.parts.map((part) => ({
+                          ...part,
+                          status: "failed" as const,
+                        })),
+                        {
+                          id: `error-${stamp}`,
+                          type: "error",
+                          status: "failed",
+                          content:
+                            error instanceof Error
+                              ? error.message
+                              : translateUi("创建会话失败", "Failed to create conversation"),
+                        },
+                      ],
+                    }
+                  : message,
+              ),
+            );
+          }
           toast.error(error instanceof Error ? error.message : translateUi("创建会话失败", "Failed to create conversation"));
           return;
         }
@@ -7834,7 +7926,9 @@ export function ChatCanvasPage() {
       registerSessionStream(targetSessionId, controller, null);
       markSessionRunning(targetSessionId, true);
       const isViewingStream = () =>
-        viewingSessionIdRef.current === targetSessionId;
+        viewingSessionIdRef.current === targetSessionId ||
+        (viewingSessionIdRef.current === "new" &&
+          promotingDraftSessionIdRef.current === targetSessionId);
       const selectionContext = options.selectionContext
         ? {
             ...options.selectionContext,
@@ -7845,8 +7939,7 @@ export function ChatCanvasPage() {
         : undefined;
       const effectiveSearchRoute = resolveNetworkSearchRoute(
         requestedGenerationMode === "image" || options.analysisOnly ? "disabled" : searchRoute,
-        Boolean(selectedModel?.capabilities?.hosted_web_search ??
-          requestProvider.capabilities.hosted_web_search),
+        hasHostedWebSearch(selectedModel, requestProvider),
         hasAuthorizedAgentSearchProvider,
       );
       const request: MessageCreateRequest = {
@@ -7901,6 +7994,7 @@ export function ChatCanvasPage() {
       const seenEventIds = new Set<string>();
       let lastEventId: string | undefined;
       let completed = false;
+      let receivedAnyStreamEvent = false;
       let persistedAssistantId = "";
       let persistedUserId = "";
       let reconciledFromServerList = false;
@@ -8098,6 +8192,7 @@ export function ChatCanvasPage() {
               },
             })) {
               receivedEventThisAttempt = true;
+              receivedAnyStreamEvent = true;
               lastEventAt = Date.now();
               clearWakeTimer();
               consecutiveFailures = 0;
@@ -8358,7 +8453,11 @@ export function ChatCanvasPage() {
             throw new Error(terminalFailure);
           }
           consecutiveFailures += 1;
-          if (consecutiveFailures > DEFAULT_STREAM_RECONNECTS)
+          const maxReconnects =
+            persistedAssistantId || receivedAnyStreamEvent
+              ? DEFAULT_STREAM_RECONNECTS
+              : PRE_ACCEPT_STREAM_RECONNECTS;
+          if (consecutiveFailures > maxReconnects)
             throw transientError instanceof Error
               ? transientError
               : new Error(translateUi("消息流意外中断，五次恢复均未完成。", "The message stream was interrupted and all five recovery attempts failed."));
@@ -8366,7 +8465,7 @@ export function ChatCanvasPage() {
             setStreamConnectionNotice({
               phase: "reconnecting",
               attempt: consecutiveFailures,
-              maxAttempts: DEFAULT_STREAM_RECONNECTS,
+              maxAttempts: maxReconnects,
               detail: streamErrorDetail(transientError),
             });
           }
@@ -8456,9 +8555,38 @@ export function ChatCanvasPage() {
               );
             }
           } else {
+            const isConflictRejection =
+              error instanceof ApiError && error.status === 409;
             // Disconnected before receiving `message.accepted` (e.g. mobile lock
             // screen right after hitting Send): check whether the backend already
             // persisted this turn before marking the local message as failed.
+            // A 409 conflict explicitly rejected this turn, so never treat an
+            // unrelated in-flight turn on the server as success for our draft.
+            if (isConflictRejection) {
+              setLocalMessages((current) =>
+                current.filter(
+                  (message) => message.id !== user.id && message.id !== assistant.id,
+                ),
+              );
+              void queryClient.invalidateQueries({
+                queryKey: workspaceQueryKey(workspaceId, "messages", targetSessionId),
+              });
+              markSessionGenerationFinished(targetSessionId, {
+                viewing: isViewingStream(),
+                error: true,
+              });
+              if (isViewingStream()) {
+                const noticeText = formatSendFailureNotice(error);
+                options.restoreDraft?.();
+                setStatus("ready");
+                setStreamConnectionNotice(null);
+                showComposerNotice(noticeText, undefined, "error");
+                toast.error(translateUi("消息未发送", "Message not sent"), {
+                  description: noticeText,
+                });
+              }
+              return;
+            }
             const serverState = await reconcileFromSessionMessages();
             if (serverState === "completed" || serverState === "terminal_failed") {
               markSessionGenerationFinished(targetSessionId, {
@@ -8485,39 +8613,67 @@ export function ChatCanvasPage() {
             viewing: isViewingStream(),
             error: true,
           });
+          const preAcceptComposerFailure =
+            !persistedAssistantId &&
+            !persistedUserId &&
+            !receivedAnyStreamEvent &&
+            Boolean(options.restoreDraft);
           if (isViewingStream()) {
-            setStatus("error");
-            // An optimistic failed message owns its error. If the durable
-            // rows could not be reconciled above, retain transport feedback.
-            setStreamConnectionNotice(persistedAssistantId ? {
-              phase: "failed",
-              attempt: DEFAULT_STREAM_RECONNECTS,
-              maxAttempts: DEFAULT_STREAM_RECONNECTS,
-              detail: streamErrorDetail(error),
-            } : null);
-            setLocalMessages((current) =>
-              current.map((message) =>
-                message.id === assistant.id
-                  ? {
-                      ...message,
-                      status: "failed",
-                      provider_trace: {
-                        ...message.provider_trace,
-                        last_error: message.provider_trace?.last_error ?? {
-                          message: streamErrorDetail(error),
+            if (preAcceptComposerFailure) {
+              const noticeText = formatSendFailureNotice(error);
+              options.restoreDraft?.();
+              setLocalMessages((current) =>
+                current.filter(
+                  (message) => message.id !== user.id && message.id !== assistant.id,
+                ),
+              );
+              setStatus("ready");
+              setStreamConnectionNotice({
+                phase: "failed",
+                attempt: PRE_ACCEPT_STREAM_RECONNECTS,
+                maxAttempts: PRE_ACCEPT_STREAM_RECONNECTS,
+                detail: streamErrorDetail(error),
+              });
+              showComposerNotice(noticeText, undefined, "error");
+              toast.error(translateUi("消息发送失败", "Failed to send message"), {
+                description: noticeText,
+              });
+            } else {
+              setStatus("error");
+              // An optimistic failed message owns its error. If the durable
+              // rows could not be reconciled above, retain transport feedback.
+              setStreamConnectionNotice(persistedAssistantId ? {
+                phase: "failed",
+                attempt: DEFAULT_STREAM_RECONNECTS,
+                maxAttempts: DEFAULT_STREAM_RECONNECTS,
+                detail: streamErrorDetail(error),
+              } : null);
+              setLocalMessages((current) =>
+                current.map((message) =>
+                  message.id === assistant.id
+                    ? {
+                        ...message,
+                        status: "failed",
+                        provider_trace: {
+                          ...message.provider_trace,
+                          last_error: message.provider_trace?.last_error ?? {
+                            message: streamErrorDetail(error),
+                          },
                         },
-                      },
-                      parts: message.parts.map((part) =>
-                        part.data?.optimistic === true
-                          ? { ...part, status: "failed" as const }
-                          : part,
-                      ),
-                    }
-                  : message,
-              ),
-            );
+                        parts: message.parts.map((part) =>
+                          part.data?.optimistic === true
+                            ? { ...part, status: "failed" as const }
+                            : part,
+                        ),
+                      }
+                    : message,
+                ),
+              );
+            }
           }
-          retryPersistedReconciliation();
+          if (persistedAssistantId) {
+            retryPersistedReconciliation();
+          }
         }
       } finally {
         activeStreamForegroundWakeRef.current = null;
@@ -8556,9 +8712,7 @@ export function ChatCanvasPage() {
       imageProviders,
       imageSize,
       messages,
-      selectedModel?.id,
-      selectedModel?.remote,
-      selectedModel?.capabilities?.hosted_web_search,
+      selectedModel,
       selectedImageModel?.id,
       responseMode,
       effectiveAgentMode,
@@ -8793,9 +8947,24 @@ export function ChatCanvasPage() {
       // 回复进行中提交的新消息进入待发送队列：快照完整草稿（文本、附件、
       // 资料库引用、大文本附件、模式与图片比例），当前生成结束后自动发出，
       // 或由用户在队列控件上选择「打断并发送」立即发出。
+      const hasInFlightAssistant =
+        sessionId !== "new" &&
+        Boolean(
+          history.data?.some(
+            (item) =>
+              item.session_id === sessionId &&
+              item.role === "assistant" &&
+              IN_FLIGHT_MESSAGE_STATUSES.includes(
+                item.status as (typeof IN_FLIGHT_MESSAGE_STATUSES)[number],
+              ),
+          ),
+        );
       const generatingNow =
         activeStreamSessionId.current === sessionId ||
-        isSessionStreaming(sessionId);
+        isSessionStreaming(sessionId) ||
+        status === "submitted" ||
+        status === "streaming" ||
+        hasInFlightAssistant;
       const trimmedText = message.text.trim();
       const goalCommand = parseGoalCommand(trimmedText);
       if (goalCommand) {
@@ -8843,8 +9012,7 @@ export function ChatCanvasPage() {
             objective: goalCommand.objective,
             model_id: selectedModel.id, provider_id: activeModelProvider.id,
             thinking_mode: effectiveThinkingMode,
-            search_route: resolveNetworkSearchRoute(searchRoute, Boolean(selectedModel.capabilities?.hosted_web_search ??
-              activeModelProvider.capabilities.hosted_web_search), hasAuthorizedAgentSearchProvider),
+            search_route: resolveNetworkSearchRoute(searchRoute, hasHostedWebSearch(selectedModel, activeModelProvider), hasAuthorizedAgentSearchProvider),
           });
           queryClient.setQueryData(chatGoalKey(workspaceId, targetId), result);
           clearSubmittedDraft();
@@ -8904,6 +9072,15 @@ export function ChatCanvasPage() {
         showComposerNotice(translateUi("语音模式下附件与快捷操作暂不可用，请退出语音模式后再使用。", "Exit voice mode to use attachments and quick actions."));
         return false;
       }
+      if (generatingNow && sessionId === "new") {
+        showComposerNotice(
+          translateUi(
+            "正在创建会话并发送上一条消息，请稍候；当前输入已保留。",
+            "Creating the conversation and sending the previous message. Your draft was kept.",
+          ),
+        );
+        return false;
+      }
       const offlineQueueable = !networkOnline && sessionId !== "new";
       if ((generatingNow || offlineQueueable) && (trimmedText || effectiveStickers.length || effectiveFiles.length || effectivePendingFiles.length || effectiveLongPaste !== null)) {
         const queued: PendingSendItem = {
@@ -8926,6 +9103,11 @@ export function ChatCanvasPage() {
           toast.info(translateUi("当前离线，消息已加入待发队列，恢复网络后将自动发送。", "You are offline. This message is queued and will send when your connection returns."));
         }
         if (networkOnline && sessionId && sessionId !== "new" && effectiveFiles.length === 0 && effectiveLongPaste === null) {
+          const queuedSearchRoute = resolveNetworkSearchRoute(
+            effectiveGenerationMode === "image" ? "disabled" : searchRoute,
+            hasHostedWebSearch(selectedModel, activeModelProvider),
+            hasAuthorizedAgentSearchProvider,
+          );
           void enqueueQueuedTurn(sessionId, {
             client_request_id: queued.id,
             content: message.text,
@@ -8935,8 +9117,8 @@ export function ChatCanvasPage() {
               model_id: selectedModel?.id,
               thinking_mode: effectiveThinkingMode,
               agent_mode: effectiveAgentMode,
-              search_route: searchRoute,
-              web_search: searchRoute !== "disabled",
+              search_route: queuedSearchRoute,
+              web_search: queuedSearchRoute !== "disabled",
               file_ids: effectivePendingFiles.map((file) => file.id),
               sticker_ids: effectiveStickers.map((sticker) => sticker.id),
               pending_files: effectivePendingFiles,
@@ -9155,6 +9337,39 @@ export function ChatCanvasPage() {
             showComposerNotice(translateUi("请补充要生成的画面描述。", "Describe the image you want to generate."));
           return false;
         }
+        const buildRestoreDraft = (restorableFiles: FileRecord[]) => () => {
+          if (draft) return;
+          if (viewingComposerScopeRef.current !== conversationResetKey) return;
+          preserveNoticeOnNextDraftRestoreRef.current = true;
+          recentlyClearedSubmissionRef.current = null;
+          if (message.text) {
+            setComposerText((current) => (current.trim().length === 0 ? message.text : current));
+          }
+          if (restorableFiles.length) {
+            setPendingFiles((current) => {
+              const existingIds = new Set(current.map((item) => item.id));
+              return [
+                ...current,
+                ...restorableFiles.filter((item) => !existingIds.has(item.id)),
+              ];
+            });
+          }
+          if (effectiveStickers.length) {
+            setPendingStickers((current) => {
+              const existingIds = new Set(current.map((item) => item.id));
+              return [
+                ...current,
+                ...effectiveStickers.filter((item) => !existingIds.has(item.id)),
+              ];
+            });
+          }
+          if (effectiveLongPaste !== null) {
+            setLongPaste((current) => (current === null ? effectiveLongPaste : current));
+          }
+          if (effectiveGenerationMode !== "text") {
+            setGenerationMode(effectiveGenerationMode);
+          }
+        };
         if (goalMode && requestedGenerationMode === "text") {
           if (!effectiveAgentMode && (goalFlow.stage !== "capture" || goalFlow.busy)) {
             showComposerNotice(translateUi("请先完成上方的目标审核。", "Complete the goal review above first."));
@@ -9171,6 +9386,7 @@ export function ChatCanvasPage() {
             // 智能体目标模式走统一聊天流：Agent 通过工具从会话上下文中
             // 挖掘学习需求与方向，创建/确认 Goal，再生成待审核的图谱提案，
             // 与普通对话共用同一套 provider/model/thinking 协议。
+            const restoreDraft = buildRestoreDraft(attachmentFiles);
             clearSubmittedDraft();
             const sending = send(content, {
               fileIds,
@@ -9179,6 +9395,7 @@ export function ChatCanvasPage() {
               generationMode: "text",
               requireStreamSvg: effectiveRequireStreamSvg,
               sandboxPreflighted: true,
+              restoreDraft,
             });
             void sending.catch(() => undefined);
             return true;
@@ -9192,6 +9409,7 @@ export function ChatCanvasPage() {
           clearSubmittedDraft();
           return true;
         } else {
+          const restoreDraft = buildRestoreDraft(attachmentFiles);
           clearSubmittedDraft();
           const sending = send(content, {
             fileIds,
@@ -9204,6 +9422,7 @@ export function ChatCanvasPage() {
             sourceFileIds,
             sandboxPreflighted:
               requestedGenerationMode === "text" && effectiveAgentMode,
+            restoreDraft,
           });
           void sending.catch(() => undefined);
           return true;
@@ -9253,6 +9472,8 @@ export function ChatCanvasPage() {
       selectedModel,
       send,
       sessionId,
+      status,
+      history.data,
       storedAudioAsrAvailable,
       uploadAndIndex,
       voiceModeOpen,
@@ -11215,14 +11436,12 @@ ${detail.text!.trim()}` : detail.text!.trim(),
   const canUseNetworkSearch = Boolean(
     hasAuthorizedAgentSearchProvider ||
       hasQwenCompanionSearchProvider ||
-      selectedModel?.capabilities?.hosted_web_search ||
-      activeModelProvider?.capabilities.hosted_web_search,
+      hasHostedWebSearch(selectedModel, activeModelProvider),
   );
   const retryCanUseNetworkSearch = Boolean(
     hasAuthorizedAgentSearchProvider ||
       hasQwenCompanionSearchProvider ||
-      retrySelectedModel?.capabilities?.hosted_web_search ||
-      retryProvider?.capabilities.hosted_web_search,
+      hasHostedWebSearch(retrySelectedModel, retryProvider),
   );
   const preferredAgentThinkingMode = useMemo(
     () =>
@@ -11303,8 +11522,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
       if (!canUseNetworkSearch) return "disabled";
       return resolveNetworkSearchRoute(
         "auto",
-        Boolean(selectedModel?.capabilities?.hosted_web_search ??
-          activeModelProvider?.capabilities.hosted_web_search),
+        hasHostedWebSearch(selectedModel, activeModelProvider),
         hasAuthorizedAgentSearchProvider,
       );
     });
@@ -11316,11 +11534,11 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     }
     focusComposer();
   }, [
-    activeModelProvider?.capabilities.hosted_web_search,
+    activeModelProvider,
     canUseNetworkSearch,
     focusComposer,
     hasAuthorizedAgentSearchProvider,
-    selectedModel?.capabilities?.hosted_web_search,
+    selectedModel,
     voiceModeOpen,
     voiceBlocksComposer,
    setGenerationMode, uiLocale()]);
@@ -11577,7 +11795,13 @@ ${detail.text!.trim()}` : detail.text!.trim(),
       }
       if (action === "search") {
         setGenerationMode("text");
-        setSearchRoute("auto");
+        setSearchRoute(
+          resolveNetworkSearchRoute(
+            "auto",
+            hasHostedWebSearch(selectedModel, activeModelProvider),
+            hasAuthorizedAgentSearchProvider,
+          ),
+        );
         focusComposer();
         return;
       }
@@ -11623,11 +11847,13 @@ ${detail.text!.trim()}` : detail.text!.trim(),
       );
     },
     [
+      activeModelProvider,
       enableAgentMode,
       enterGoalMode,
       focusComposer,
       hasAuthorizedAgentSearchProvider,
       prepareTaskPrompt,
+      selectedModel,
       setGraphProposal,
       voiceModeOpen,
       voiceBlocksComposer,
@@ -11870,8 +12096,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     const targetCanSearch = Boolean(
       hasAuthorizedAgentSearchProvider ||
         hasQwenCompanionSearchProvider ||
-        targetModel.capabilities?.hosted_web_search ||
-        targetProvider.capabilities.hosted_web_search,
+        hasHostedWebSearch(targetModel, targetProvider),
     );
     const useWebSearch = config.webSearch && targetCanSearch;
     const allowedDomains = [
@@ -11895,10 +12120,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
         search_route: useWebSearch
           ? resolveNetworkSearchRoute(
               config.searchRoute ?? "auto",
-              Boolean(
-                targetModel.capabilities?.hosted_web_search ??
-                  targetProvider.capabilities.hosted_web_search,
-              ),
+              hasHostedWebSearch(targetModel, targetProvider),
               hasAuthorizedAgentSearchProvider,
             )
           : "disabled",

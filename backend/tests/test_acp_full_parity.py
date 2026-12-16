@@ -1429,7 +1429,7 @@ def test_acp_web_search_preflight_route_and_tool_ergonomics(parity_env):
         )
         ws_on, effective_route, _ = runner._resolve_search_settings(payload)
         assert ws_on is True
-        assert effective_route in {"auto", "external"}
+        assert effective_route == "model_native"
 
         ws_off, disabled_route, _ = runner._resolve_search_settings(
             MessageCreateRequest(content="离线提问", agent_mode=True, web_search=False)

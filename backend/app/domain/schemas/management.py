@@ -711,6 +711,16 @@ class ProviderView(ORMModel):
     secret_key_version: int | None = None
     created_at: datetime
 
+    @model_validator(mode="after")
+    def _upgrade_acp_capabilities(self) -> "ProviderView":
+        if self.provider_type == "antigravity_acp":
+            from app.acp.config import upgrade_acp_capabilities
+
+            upgraded, changed = upgrade_acp_capabilities(self.capabilities)
+            if changed:
+                self.capabilities = upgraded
+        return self
+
     @computed_field
     @property
     def role(self) -> str | None:

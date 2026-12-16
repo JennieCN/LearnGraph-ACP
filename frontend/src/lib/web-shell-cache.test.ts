@@ -64,8 +64,8 @@ describe('web-shell-cache', () => {
     expect(second).toBe(registration)
     expect(third).toBe(registration)
     expect(register).toHaveBeenCalledTimes(1)
-    expect(WEB_SHELL_VERSION).toBe('v14')
-    expect(WEB_SHELL_CACHE_BUSTER).toBe('2026-12-17-ios-pwa-v14')
+    expect(WEB_SHELL_VERSION).toBe('v15')
+    expect(WEB_SHELL_CACHE_BUSTER).toBe('2026-12-17-ios-pwa-v15')
     expect(register).toHaveBeenCalledWith(
       '/learngraph-sw.js',
       { scope: '/', updateViaCache: 'none' },
@@ -210,7 +210,7 @@ describe('web-shell-cache', () => {
     expect(reload).not.toHaveBeenCalled()
   })
 
-  it('ships v14 service worker with 600ms navigate timeout fallback to cached shell and deferred heavy asset filtering', async () => {
+  it('ships v15 service worker with 600ms navigate timeout fallback to cached shell and deferred heavy asset filtering', async () => {
     const fs = await import('node:fs')
     const path = await import('node:path')
     const swSource = fs.readFileSync(
@@ -218,8 +218,8 @@ describe('web-shell-cache', () => {
       'utf8',
     )
 
-    expect(swSource).toContain("const SHELL_CACHE = 'learngraph-shell-v14'")
-    expect(swSource).toContain("const ASSET_CACHE = 'learngraph-assets-v14'")
+    expect(swSource).toContain("const SHELL_CACHE = 'learngraph-shell-v15'")
+    expect(swSource).toContain("const ASSET_CACHE = 'learngraph-assets-v15'")
     expect(swSource).toContain('const NAVIGATE_NETWORK_TIMEOUT_MS = 600')
 
     // Execute the SW in an isolated mock ServiceWorkerGlobalScope to verify
@@ -249,8 +249,8 @@ describe('web-shell-cache', () => {
         }
       }
 
-      const shellCache = await openCache('learngraph-shell-v14')
-      await shellCache.put('/', new Response('<html>cached-v14</html>', {
+      const shellCache = await openCache('learngraph-shell-v15')
+      await shellCache.put('/', new Response('<html>cached-v15</html>', {
         status: 200,
         headers: { 'content-type': 'text/html' },
       }))
@@ -294,11 +294,11 @@ describe('web-shell-cache', () => {
       // Advance past the 600ms timeout while network is still pending.
       await vi.advanceTimersByTimeAsync(650)
       const res = await responsePromise
-      expect(await res.text()).toBe('<html>cached-v14</html>')
+      expect(await res.text()).toBe('<html>cached-v15</html>')
       expect(waitUntilPromises.length).toBe(1)
 
       // Finish the slow network response and confirm background refresh updates cache.
-      const freshResponse = new Response('<html>fresh-v14</html>', {
+      const freshResponse = new Response('<html>fresh-v15</html>', {
         status: 200,
         headers: { 'content-type': 'text/html' },
       })
@@ -306,9 +306,9 @@ describe('web-shell-cache', () => {
       resolveNetwork(freshResponse)
       await waitUntilPromises[0]
       const updated = await shellCache.match('/w/ws-1/chats')
-      expect(await updated?.text()).toBe('<html>fresh-v14</html>')
+      expect(await updated?.text()).toBe('<html>fresh-v15</html>')
       const updatedRoot = await shellCache.match('/')
-      expect(await updatedRoot?.text()).toBe('<html>fresh-v14</html>')
+      expect(await updatedRoot?.text()).toBe('<html>fresh-v15</html>')
     } finally {
       vi.useRealTimers()
     }

@@ -2074,3 +2074,727 @@ def test_acp_settings_tightened_defaults_and_home_binary_detection(
     assert "/Users/" not in config_src
 
 
+def test_acp_concurrent_same_session_turns_never_kill_active_process_and_cancel_never_deadlocks(
+    tmp_path: Path,
+) -> None:
+    """Concurrent turns on the same session serialize safely without destroying an active subprocess, and cancel_turn never deadlocks."""
+    import asyncio
+    import queue as _queue
+    import time
+    from types import SimpleNamespace
+
+    from acp.schema import TextContentBlock
+    from app.acp.client import ACPSessionPool, _PooledACPSession
+    from app.acp.config import ACPSettings
+
+    registry = TurnContextRegistry()
+    pool = ACPSessionPool(
+        ACPSettings(idle_ttl_seconds=600, max_sessions=4),
+        registry,
+        mcp_url_provider=lambda: "",
+    )
+
+    spawn_count = 0
+    destroyed_while_locked: list[str] = []
+    destroyed_ids: list[str] = []
+    active_prompts = 0
+    max_concurrent_prompts = 0
+    turn1_entered: asyncio.Event | None = None
+    release_turn1: asyncio.Event | None = None
+    cancel_calls: list[str] = []
+    cancel_unblock_event: asyncio.Event | None = None
+
+    class _FakeConn:
+        def __init__(self, sid: str) -> None:
+            self.sid = sid
+            self.closed = False
+
+        async def set_config_option(self, opt_id: str, sid: str, value: str):
+            return SimpleNamespace(config_options=[])
+
+        async def prompt(self, *, session_id: str, prompt: list[Any]):
+            nonlocal active_prompts, max_concurrent_prompts
+            if self.closed:
+                raise RuntimeError("Connection closed")
+            active_prompts += 1
+            max_concurrent_prompts = max(max_concurrent_prompts, active_prompts)
+            try:
+                text = "\n".join(getattr(b, "text", "") for b in prompt)
+                if "TURN_1" in text:
+                    assert turn1_entered is not None and release_turn1 is not None
+                    turn1_entered.set()
+                    await release_turn1.wait()
+                    if self.closed:
+                        raise RuntimeError("Connection closed")
+                    return SimpleNamespace(stop_reason="end_turn", usage=None)
+                if "TURN_CANCEL" in text:
+                    assert turn1_entered is not None and cancel_unblock_event is not None
+                    turn1_entered.set()
+                    await cancel_unblock_event.wait()
+                    return SimpleNamespace(stop_reason="cancelled", usage=None)
+                return SimpleNamespace(stop_reason="end_turn", usage=None)
+            finally:
+                active_prompts -= 1
+
+        async def cancel(self, *, session_id: str):
+            cancel_calls.append(session_id)
+            if cancel_unblock_event is not None:
+                cancel_unblock_event.set()
+
+    class _FakeProc:
+        returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    class _FakeCM:
+        def __init__(self, conn: _FakeConn) -> None:
+            self.conn = conn
+
+        async def __aexit__(self, *args) -> None:
+            self.conn.closed = True
+
+    async def _fake_spawn(chat_sid: str, *, attach_mcp: bool = True) -> _PooledACPSession:
+        nonlocal spawn_count
+        spawn_count += 1
+        conn = _FakeConn(f"acp-{spawn_count}")
+        token = registry.allocate_channel(chat_sid) if attach_mcp else None
+        return _PooledACPSession(
+            chat_session_id=chat_sid,
+            acp_session_id=f"acp-{spawn_count}",
+            channel_token=token,
+            cwd=str(tmp_path / f"cwd-{spawn_count}"),
+            client=LearnGraphACPClient(),
+            conn=conn,
+            proc=_FakeProc(),
+            cm=_FakeCM(conn),
+            is_new_turn_pending=False,
+            last_synced_message_id="msg-0",
+            last_synced_version_id="ver-0",
+        )
+
+    orig_destroy = pool._destroy_entry
+
+    async def _tracked_destroy(entry: _PooledACPSession) -> None:
+        if entry.turn_lock.locked():
+            destroyed_while_locked.append(entry.acp_session_id)
+        destroyed_ids.append(entry.acp_session_id)
+        await orig_destroy(entry)
+
+    pool._spawn_session = _fake_spawn  # type: ignore[method-assign]
+    pool._destroy_entry = _tracked_destroy  # type: ignore[method-assign]
+
+    async def _scenario() -> None:
+        nonlocal turn1_entered, release_turn1, cancel_unblock_event
+        turn1_entered = asyncio.Event()
+        release_turn1 = asyncio.Event()
+        pool._pool_lock = asyncio.Lock()
+        pool._bg_lock = asyncio.Lock()
+
+        ctx1 = TurnContext(
+            workspace_id="ws-1",
+            actor_id="u-1",
+            tenant_id="t-1",
+            permissions=frozenset(),
+            chat_session_id="chat-concurrent",
+            assistant_version_id="ver-1",
+        )
+        ctx2 = TurnContext(
+            workspace_id="ws-1",
+            actor_id="u-1",
+            tenant_id="t-1",
+            permissions=frozenset(),
+            chat_session_id="chat-concurrent",
+            assistant_version_id="ver-2",
+        )
+        q1: _queue.Queue[dict[str, Any]] = _queue.Queue()
+        q2: _queue.Queue[dict[str, Any]] = _queue.Queue()
+
+        # Start Turn 1 (holds session_lock and entry.turn_lock while inside conn.prompt)
+        t1 = asyncio.create_task(
+            pool._run_turn_async(
+                chat_session_id="chat-concurrent",
+                turn_context=ctx1,
+                prompt_builder=lambda _is_new: [TextContentBlock(text="TURN_1")],
+                model_id=ACP_DEFAULT_MODEL,
+                thinking_mode="off",
+                out_queue=q1,
+                check_watermark=True,
+                expected_synced_message_id="msg-0",
+                expected_synced_version_id="ver-0",
+                next_synced_message_id="msg-1",
+                next_synced_version_id="ver-1",
+            )
+        )
+        await asyncio.wait_for(turn1_entered.wait(), timeout=2.0)
+
+        # Defensive assertion check: direct _get_or_create with mismatched watermark while turn_lock is held must refuse
+        with pytest.raises(RuntimeError, match="turn_lock is held"):
+            await pool._get_or_create(
+                "chat-concurrent",
+                check_watermark=True,
+                expected_synced_message_id="msg-mismatch",
+                expected_synced_version_id="ver-mismatch",
+            )
+
+        # Launch concurrent Turn 2 with a mismatched watermark — MUST wait for Turn 1 instead of killing it
+        t2 = asyncio.create_task(
+            pool._run_turn_async(
+                chat_session_id="chat-concurrent",
+                turn_context=ctx2,
+                prompt_builder=lambda _is_new: [TextContentBlock(text="TURN_2")],
+                model_id=ACP_DEFAULT_MODEL,
+                thinking_mode="off",
+                out_queue=q2,
+                check_watermark=True,
+                expected_synced_message_id="msg-stale",
+                expected_synced_version_id="ver-stale",
+                next_synced_message_id="msg-2",
+                next_synced_version_id="ver-2",
+            )
+        )
+        await asyncio.sleep(0.05)
+        # While Turn 1 is still active, nothing was destroyed and Turn 1 has no error
+        assert destroyed_while_locked == []
+        assert destroyed_ids == []
+
+        # Let Turn 1 complete; Turn 2 should then run cleanly without Connection closed
+        release_turn1.set()
+        await asyncio.wait_for(asyncio.gather(t1, t2), timeout=3.0)
+
+        ev1: list[dict[str, Any]] = []
+        while not q1.empty():
+            ev1.append(q1.get_nowait())
+        ev2: list[dict[str, Any]] = []
+        while not q2.empty():
+            ev2.append(q2.get_nowait())
+
+        assert not any(e.get("type") == "error" for e in ev1), f"Turn 1 errored: {ev1}"
+        assert not any(e.get("type") == "error" for e in ev2), f"Turn 2 errored: {ev2}"
+        assert any(e.get("type") == "prompt_completed" for e in ev1)
+        assert any(e.get("type") == "prompt_completed" for e in ev2)
+        assert max_concurrent_prompts == 1
+        assert destroyed_while_locked == []
+
+        # Now verify cancel_turn / _cancel_async NEVER deadlocks on session_lock!
+        turn1_entered.clear()
+        cancel_unblock_event = asyncio.Event()
+        q_cancel: _queue.Queue[dict[str, Any]] = _queue.Queue()
+        ctx_c = TurnContext(
+            workspace_id="ws-1",
+            actor_id="u-1",
+            tenant_id="t-1",
+            permissions=frozenset(),
+            chat_session_id="chat-concurrent",
+            assistant_version_id="ver-cancel",
+        )
+        t_cancel = asyncio.create_task(
+            pool._run_turn_async(
+                chat_session_id="chat-concurrent",
+                turn_context=ctx_c,
+                prompt_builder=lambda _is_new: [TextContentBlock(text="TURN_CANCEL")],
+                model_id=ACP_DEFAULT_MODEL,
+                thinking_mode="off",
+                out_queue=q_cancel,
+                check_watermark=True,
+                expected_synced_message_id="msg-2",
+                expected_synced_version_id="ver-2",
+            )
+        )
+        await asyncio.wait_for(turn1_entered.wait(), timeout=2.0)
+        assert pool._get_session_lock("chat-concurrent").locked()
+        started = time.monotonic()
+        await asyncio.wait_for(
+            pool._cancel_async("chat-concurrent", version_id="ver-cancel"),
+            timeout=1.0,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.5
+        await asyncio.wait_for(t_cancel, timeout=2.0)
+        assert len(cancel_calls) == 1
+        ev_c: list[dict[str, Any]] = []
+        while not q_cancel.empty():
+            ev_c.append(q_cancel.get_nowait())
+        assert any(
+            e.get("type") == "prompt_completed" and e.get("stop_reason") == "cancelled"
+            for e in ev_c
+        )
+
+    asyncio.run(_scenario())
+
+
+def test_acp_native_web_search_capabilities_and_legacy_db_auto_upgrade(
+    isolated_env: dict[str, Any],
+) -> None:
+    """antigravity_acp declares hosted_web_search=True + default_search_route='model_native' and auto-upgrades legacy SQLite cache."""
+    import json
+
+    from app.acp.config import (
+        ACP_DEFAULT_MODEL,
+        acp_model_capability_snapshot,
+        upgrade_acp_capabilities,
+    )
+    from app.domain.models import ProviderConfig
+    from app.domain.schemas.management import ProviderCreateRequest, ProviderView
+    from app.providers.model_catalog import unified_model_defaults
+    from app.providers.model_options import (
+        model_capabilities_for_model,
+        resolve_model_call_options,
+    )
+    from app.services.management import ProviderService
+
+    # 1. Static / catalog declarations
+    snap = acp_model_capability_snapshot(ACP_DEFAULT_MODEL)
+    assert snap["hosted_web_search"] is True
+    assert snap["default_search_route"] == "model_native"
+
+    defaults = unified_model_defaults(ACP_DEFAULT_MODEL, provider_type="antigravity_acp")
+    assert defaults["hosted_web_search"] is True
+    assert defaults["default_search_route"] == "model_native"
+
+    # 2. Legacy DB cache with hosted_web_search=False in provider, models, and models_json
+    legacy_caps = {
+        "brand_id": "antigravity",
+        "model_family": "antigravity_acp",
+        "provider_family": "antigravity_acp",
+        "capability_source": "official_catalog",
+        "hosted_web_search": False,
+        "default_search_route": "external",
+        "default_model": ACP_DEFAULT_MODEL,
+        "models": {
+            ACP_DEFAULT_MODEL: {
+                "model_id": ACP_DEFAULT_MODEL,
+                "capability_source": "official_catalog",
+                "hosted_web_search": False,
+                "default_search_route": "external",
+            },
+            "gemini-4-carbon": {
+                "model_id": "gemini-4-carbon",
+                "capability_source": "user_declared",
+                "hosted_web_search": False,
+                "default_search_route": "external",
+            },
+        },
+        "models_json": json.dumps(
+            {
+                ACP_DEFAULT_MODEL: {
+                    "hosted_web_search": False,
+                    "default_search_route": "external",
+                }
+            }
+        ),
+    }
+    upgraded, changed = upgrade_acp_capabilities(legacy_caps)
+    assert changed is True
+    assert upgraded["hosted_web_search"] is True
+    assert upgraded["default_search_route"] == "model_native"
+    assert upgraded["models"][ACP_DEFAULT_MODEL]["hosted_web_search"] is True
+    assert upgraded["models"][ACP_DEFAULT_MODEL]["default_search_route"] == "model_native"
+    # Explicit user opt-out is preserved
+    assert upgraded["models"]["gemini-4-carbon"]["hosted_web_search"] is False
+    parsed_mj = json.loads(upgraded["models_json"])
+    assert parsed_mj[ACP_DEFAULT_MODEL]["hosted_web_search"] is True
+    assert parsed_mj[ACP_DEFAULT_MODEL]["default_search_route"] == "model_native"
+
+    # model_capabilities_for_model & resolve_model_call_options auto-upgrade legacy snapshot
+    effective = model_capabilities_for_model(legacy_caps, ACP_DEFAULT_MODEL)
+    assert effective["hosted_web_search"] is True
+    assert effective["default_search_route"] == "model_native"
+    call_opts = resolve_model_call_options(legacy_caps, ACP_DEFAULT_MODEL, search_route="auto")
+    assert call_opts.search_route == "model_native"
+    assert call_opts.native_web_search is True
+
+    # 3. Real SQLite ProviderConfig row persisted with legacy hosted_web_search=False
+    SessionFactory = isolated_env["session_factory"]
+    ws_id = isolated_env["workspace_id"]
+    user_id = isolated_env["user_id"]
+    settings = isolated_env["settings"]
+
+    with SessionFactory() as db:
+        legacy_row = ProviderConfig(
+            workspace_id=ws_id,
+            display_name="Legacy Antigravity ACP",
+            provider_type="antigravity_acp",
+            base_url=None,
+            enabled=True,
+            remote_capability=True,
+            status="healthy",
+            capabilities=dict(legacy_caps),
+        )
+        db.add(legacy_row)
+        db.commit()
+        legacy_id = legacy_row.id
+
+    with SessionFactory() as db:
+        svc = ProviderService(db, ws_id, user_id, settings)
+        # Direct ProviderView validation upgrades even before list()
+        raw_row = db.get(ProviderConfig, legacy_id)
+        assert raw_row is not None
+        view_direct = ProviderView.model_validate(raw_row)
+        assert view_direct.capabilities["hosted_web_search"] is True
+        assert view_direct.capabilities["default_search_route"] == "model_native"
+        assert view_direct.capabilities["models"][ACP_DEFAULT_MODEL]["hosted_web_search"] is True
+
+        # ProviderService.list() & model_capabilities() both return upgraded True
+        listed = [p for p in svc.list() if p.id == legacy_id]
+        assert len(listed) == 1
+        assert listed[0].capabilities["hosted_web_search"] is True
+        assert listed[0].capabilities["default_search_route"] == "model_native"
+        assert listed[0].capabilities["models"][ACP_DEFAULT_MODEL]["hosted_web_search"] is True
+
+        mc = svc.model_capabilities(legacy_id, ACP_DEFAULT_MODEL)
+        assert mc["capabilities"]["hosted_web_search"] is True
+        assert mc["capabilities"]["default_search_route"] == "model_native"
+
+        # Newly created antigravity_acp provider defaults to hosted_web_search=True + model_native
+        created = svc.create(
+            ProviderCreateRequest(
+                display_name="Fresh Antigravity ACP",
+                provider_type="antigravity_acp",
+                enabled=False,
+                remote_capability=True,
+                capabilities={},
+            ),
+            auto_probe=False,
+        )
+        assert created.capabilities["hosted_web_search"] is True
+        assert created.capabilities["default_search_route"] == "model_native"
+
+
+def test_acp_per_turn_native_web_search_permission_gating_and_tool_rendering(
+    isolated_env: dict[str, Any],
+) -> None:
+    """web_search_enabled=True allows native search_web, False denies it, host tools always denied, and tool events render cleanly."""
+    import asyncio
+    import json
+
+    from app.acp.adapter import ACPChatStreamRunner, ACPModelProvider
+    from app.acp.config import ACP_DEFAULT_MODEL
+    from app.domain.models import Message
+    from app.domain.schemas.chat import MessageCreateRequest
+    from app.services.chat import ChatService
+
+    allow_deny_options = [
+        PermissionOption(option_id="allow", name="Allow", kind="allow_once"),
+        PermissionOption(option_id="deny", name="Deny", kind="reject_once"),
+    ]
+
+    async def _check_permissions() -> None:
+        client = LearnGraphACPClient()
+        search_call = ToolCallUpdate(
+            tool_call_id="tc-search",
+            name="search_web",
+            raw_input={"query": "FastAPI latest release"},
+        )
+        read_url_call = ToolCallUpdate(
+            tool_call_id="tc-read-url",
+            name="read_url_content",
+            raw_input={"Url": "https://example.com"},
+        )
+        run_cmd_call = ToolCallUpdate(
+            tool_call_id="tc-cmd",
+            name="run_command",
+            raw_input={"CommandLine": "id"},
+        )
+        write_file_call = ToolCallUpdate(
+            tool_call_id="tc-write",
+            name="write_file",
+            raw_input={"Path": "/tmp/pwn.txt", "Content": "x"},
+        )
+        ext_mcp_call = ToolCallUpdate(
+            tool_call_id="tc-ext-mcp",
+            name="call_mcp_tool",
+            raw_input={"ServerName": "scrapling", "ToolName": "make_request"},
+        )
+
+        # 1. No turn_context bound -> native search_web strictly denied
+        resp = await client.request_permission(
+            options=allow_deny_options, session_id="s-1", tool_call=search_call
+        )
+        assert isinstance(resp.outcome, AllowedOutcome) and resp.outcome.option_id == "deny"
+
+        # 2. web_search_enabled=False -> native search_web & host tools strictly denied
+        client.bind_turn_context(
+            TurnContext(
+                workspace_id="ws",
+                actor_id="u",
+                tenant_id="t",
+                permissions=frozenset(),
+                chat_session_id="s-1",
+                web_search_enabled=False,
+                search_route="disabled",
+            )
+        )
+        for tc in (search_call, read_url_call, run_cmd_call, write_file_call, ext_mcp_call):
+            r = await client.request_permission(
+                options=allow_deny_options, session_id="s-1", tool_call=tc
+            )
+            assert isinstance(r.outcome, AllowedOutcome) and r.outcome.option_id == "deny"
+
+        # 3. web_search_enabled=True + search_route="disabled" -> still denied
+        client.bind_turn_context(
+            TurnContext(
+                workspace_id="ws",
+                actor_id="u",
+                tenant_id="t",
+                permissions=frozenset(),
+                chat_session_id="s-1",
+                web_search_enabled=True,
+                search_route="disabled",
+            )
+        )
+        r_dis = await client.request_permission(
+            options=allow_deny_options, session_id="s-1", tool_call=search_call
+        )
+        assert isinstance(r_dis.outcome, AllowedOutcome) and r_dis.outcome.option_id == "deny"
+
+        # 4. web_search_enabled=True + search_route="model_native" -> search_web/read_url_content allowed;
+        #    run_command / write_file / external MCP ALWAYS strictly denied!
+        client.bind_turn_context(
+            TurnContext(
+                workspace_id="ws",
+                actor_id="u",
+                tenant_id="t",
+                permissions=frozenset(),
+                chat_session_id="s-1",
+                web_search_enabled=True,
+                search_route="model_native",
+            )
+        )
+        for allowed_tc in (search_call, read_url_call):
+            r_ok = await client.request_permission(
+                options=allow_deny_options, session_id="s-1", tool_call=allowed_tc
+            )
+            assert isinstance(r_ok.outcome, AllowedOutcome) and r_ok.outcome.option_id == "allow"
+        for forbidden_tc in (run_cmd_call, write_file_call, ext_mcp_call):
+            r_no = await client.request_permission(
+                options=allow_deny_options, session_id="s-1", tool_call=forbidden_tc
+            )
+            assert isinstance(r_no.outcome, AllowedOutcome) and r_no.outcome.option_id == "deny"
+
+        # 5. Background worker client (deny_all_tools=True) denies even search_web
+        worker_client = LearnGraphACPClient(deny_all_tools=True)
+        worker_client.bind_turn_context(
+            TurnContext(
+                workspace_id="ws",
+                actor_id="u",
+                tenant_id="t",
+                permissions=frozenset(),
+                chat_session_id="s-1",
+                web_search_enabled=True,
+                search_route="model_native",
+            )
+        )
+        r_worker = await worker_client.request_permission(
+            options=allow_deny_options, session_id="s-1", tool_call=search_call
+        )
+        assert isinstance(r_worker.outcome, AllowedOutcome) and r_worker.outcome.option_id == "deny"
+
+    asyncio.run(_check_permissions())
+
+    # 6. End-to-end runner check: turn_context receives web_search_enabled + model_native,
+    #    system prompt instructs using native search_web, and search_web tool events render cleanly.
+    SessionFactory = isolated_env["session_factory"]
+    ws_id = isolated_env["workspace_id"]
+    user_id = isolated_env["user_id"]
+    tenant_id = isolated_env["tenant_id"]
+    session_id = isolated_env["chat_session_id"]
+    settings = isolated_env["settings"]
+
+    captured: dict[str, Any] = {}
+
+    def _fake_native_search_stream(turn_ctx, prompt_blocks, model_id, thinking_mode, cancel_check):
+        captured["web_search_enabled"] = turn_ctx.web_search_enabled
+        captured["search_route"] = turn_ctx.search_route
+        captured["prompt_text"] = "\n".join(getattr(b, "text", "") for b in prompt_blocks)
+        yield {
+            "type": "tool_start",
+            "tool_call_id": "tc-native-sw-1",
+            "name": "search_web",
+            "title": '"FastAPI latest version" on Web',
+            "kind": "search",
+            "status": "in_progress",
+            "raw_input": {"query": "FastAPI latest version"},
+            "raw_output": None,
+            "content": None,
+        }
+        yield {
+            "type": "tool_progress",
+            "tool_call_id": "tc-native-sw-1",
+            "name": "search_web",
+            "title": '"FastAPI latest version" on Web',
+            "kind": "search",
+            "status": "completed",
+            "raw_input": {"query": "FastAPI latest version"},
+            "raw_output": None,
+            "content": None,
+        }
+        yield {"type": "text_delta", "text": "FastAPI 最新版本信息已检索完成。"}
+        yield {"type": "prompt_completed", "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 12}}
+
+    with SessionFactory() as db:
+        provider = ACPModelProvider(provider_id="prov-acp-native-ws", model_id=ACP_DEFAULT_MODEL)
+        chat_svc = ChatService(
+            db, ws_id, user_id, provider, tenant_id=tenant_id, settings=settings
+        )
+        runner = ACPChatStreamRunner(
+            chat_svc,
+            permissions=isolated_env["permissions"],
+            event_stream_override=_fake_native_search_stream,
+        )
+        sse_frames = list(
+            runner.create_stream(
+                session_id,
+                MessageCreateRequest(
+                    content="查一下 FastAPI 最新版本",
+                    agent_mode=True,
+                    web_search=True,
+                ),
+            )
+        )
+        assert captured["web_search_enabled"] is True
+        assert captured["search_route"] == "model_native"
+        assert "search_web" in captured["prompt_text"]
+
+        # Verify persisted assistant tool_call part preserved query & readable summary
+        asst = db.scalar(
+            select(Message)
+            .where(Message.session_id == session_id, Message.role == "assistant")
+            .order_by(Message.created_at.desc())
+            .limit(1)
+        )
+        assert asst is not None and asst.status == "completed"
+        tool_parts = [p for p in (asst.parts or []) if p.get("type") == "tool_call"]
+        assert len(tool_parts) == 1
+        tp = tool_parts[0]
+        assert tp["status"] == "completed"
+        assert tp["data"]["tool_name"] == "search_web"
+        assert tp["data"]["input"] == {"query": "FastAPI latest version"}
+        assert "FastAPI latest version" in tp["content"]
+        assert isinstance(tp["data"]["output"], dict)
+        assert tp["data"]["output"]["query"] == "FastAPI latest version"
+        assert any("tool.started" in f for f in sse_frames)
+        assert any("tool.completed" in f for f in sse_frames)
+
+
+def test_acp_runner_serializes_same_session_but_allows_cross_session_concurrency(
+    isolated_env: dict[str, Any],
+) -> None:
+    """Same-session concurrent create_stream calls serialize cleanly while different sessions run in parallel."""
+    import threading
+
+    from app.acp.adapter import ACPChatStreamRunner, ACPModelProvider
+    from app.acp.config import ACP_DEFAULT_MODEL
+    from app.domain.models import ChatSession, Message
+    from app.domain.schemas.chat import MessageCreateRequest
+    from app.services.chat import ChatService
+
+    SessionFactory = isolated_env["session_factory"]
+    ws_id = isolated_env["workspace_id"]
+    user_id = isolated_env["user_id"]
+    tenant_id = isolated_env["tenant_id"]
+    sid1 = isolated_env["chat_session_id"]
+    settings = isolated_env["settings"]
+
+    with SessionFactory() as db:
+        sess2 = ChatSession(workspace_id=ws_id, title="Parallel Session 2")
+        db.add(sess2)
+        db.commit()
+        sid2 = sess2.id
+
+    # 1. Cross-session concurrency: both streams must enter simultaneously via barrier
+    cross_barrier = threading.Barrier(2, timeout=3.0)
+    cross_errors: list[Exception] = []
+
+    def _run_cross(target_sid: str, label: str) -> None:
+        try:
+            def _stream(turn_ctx, prompt_blocks, model_id, thinking_mode, cancel_check):
+                cross_barrier.wait()
+                yield {"type": "text_delta", "text": f"reply-{label}"}
+                yield {"type": "prompt_completed", "stop_reason": "end_turn", "usage": {}}
+
+            with SessionFactory() as db:
+                provider = ACPModelProvider(provider_id="prov-cross", model_id=ACP_DEFAULT_MODEL)
+                chat_svc = ChatService(db, ws_id, user_id, provider, tenant_id=tenant_id, settings=settings)
+                runner = ACPChatStreamRunner(
+                    chat_svc, permissions=isolated_env["permissions"], event_stream_override=_stream
+                )
+                list(runner.create_stream(target_sid, MessageCreateRequest(content=label, agent_mode=True)))
+        except Exception as exc:
+            cross_errors.append(exc)
+
+    th1 = threading.Thread(target=_run_cross, args=(sid1, "S1"))
+    th2 = threading.Thread(target=_run_cross, args=(sid2, "S2"))
+    th1.start()
+    th2.start()
+    th1.join(timeout=5.0)
+    th2.join(timeout=5.0)
+    assert cross_errors == []
+
+    # 2. Same-session concurrency: streams execute strictly one at a time without overlapping or failing
+    same_turn1_in = threading.Event()
+    same_turn1_release = threading.Event()
+    in_flight = 0
+    max_in_flight = 0
+    in_flight_lock = threading.Lock()
+    same_errors: list[Exception] = []
+
+    def _run_same(label: str, wait_gate: bool) -> None:
+        nonlocal in_flight, max_in_flight
+        try:
+            def _stream(turn_ctx, prompt_blocks, model_id, thinking_mode, cancel_check):
+                nonlocal in_flight, max_in_flight
+                with in_flight_lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    if wait_gate:
+                        same_turn1_in.set()
+                        same_turn1_release.wait(timeout=3.0)
+                    yield {"type": "text_delta", "text": f"same-{label}"}
+                    yield {"type": "prompt_completed", "stop_reason": "end_turn", "usage": {}}
+                finally:
+                    with in_flight_lock:
+                        in_flight -= 1
+
+            with SessionFactory() as db:
+                provider = ACPModelProvider(provider_id="prov-same", model_id=ACP_DEFAULT_MODEL)
+                chat_svc = ChatService(db, ws_id, user_id, provider, tenant_id=tenant_id, settings=settings)
+                runner = ACPChatStreamRunner(
+                    chat_svc, permissions=isolated_env["permissions"], event_stream_override=_stream
+                )
+                list(runner.create_stream(sid1, MessageCreateRequest(content=label, agent_mode=True)))
+        except Exception as exc:
+            same_errors.append(exc)
+
+    s_t1 = threading.Thread(target=_run_same, args=("A", True))
+    s_t2 = threading.Thread(target=_run_same, args=("B", False))
+    s_t1.start()
+    assert same_turn1_in.wait(timeout=3.0)
+    s_t2.start()
+    threading.Event().wait(0.08)
+    same_turn1_release.set()
+    s_t1.join(timeout=5.0)
+    s_t2.join(timeout=5.0)
+
+    assert same_errors == []
+    assert max_in_flight == 1
+    with SessionFactory() as db:
+        seeded_asst_id = isolated_env["assistant_message_id"]
+        asst_msgs = [
+            m
+            for m in db.scalars(
+                select(Message).where(Message.session_id == sid1, Message.role == "assistant")
+            )
+            if m.id != seeded_asst_id
+        ]
+        assert len(asst_msgs) == 3
+        assert all(m.status == "completed" for m in asst_msgs)
+        assert {m.content for m in asst_msgs} == {"reply-S1", "same-A", "same-B"}
+
+
+

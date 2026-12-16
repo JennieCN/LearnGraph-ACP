@@ -13522,6 +13522,14 @@ class ChatService:
                 )
         self.audit.record(actor_id=self.actor_id, action="message.cancel_requested", resource_type="message", resource_id=message.id)
         self.db.commit()
+        try:
+            from app.acp import get_acp_runtime
+
+            acp_runtime = get_acp_runtime()
+            if acp_runtime is not None:
+                acp_runtime.cancel_turn(session_id, version_id=version.id)
+        except Exception:
+            logger.debug("ACP immediate cancel_turn notification skipped", exc_info=True)
         return version.id
 
     def _is_version_cancelled(self, version_id: str) -> bool:

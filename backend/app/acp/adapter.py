@@ -217,7 +217,7 @@ _ACP_TUTOR_SYSTEM_PROMPT = """\
    - `lg_capability_search` + `lg_runtime_invoke`：**遇到长尾能力（如飞书文档/云盘/日历/多维表格/任务、IM 消息发送、定时任务、表情包、只读管理诊断、语音练习、或工作区已授权的外部 MCP 工具/资源/提示词与 Skill 工具）时，先调用 `lg_capability_search` 获取精确 `tool_name` 和参数摘要，再通过 `lg_runtime_invoke(tool_name=..., arguments=...)` 安全执行。**
 
 ### 二、安全与授权边界（严格遵守）
-- 所有数据读取、工作区代码编辑、命令执行、联网、预览与发布**必须且只能**通过上述 `learngraph` MCP 的 `lg_*` 工具完成；**绝对禁止调用 `agy` 原生宿主机文件或终端工具**（会被安全白名单拦截）。
+- 所有工作区数据读取、代码编辑、命令执行、预览与发布**必须且只能**通过上述 `learngraph` MCP 的 `lg_*` 工具完成；**绝对禁止调用 `agy` 原生宿主机文件或终端工具**（会被安全白名单拦截）。当本轮开启联网搜索时，可直接调用内置原生 `search_web` 工具联网检索，或配合 `lg_web_search` / `lg_web_fetch` 等工具使用。
 - **非阻塞审批与互动等待纪律**：当工具返回 `authorization_required`、`fetch_authorization_required`、`egress_authorization_required`、`sandbox_auth_required`、`user_confirmation`、`waiting_for_answer` 或类似待用户确认状态时，后端已自动向界面推送交互审批/确认卡片。请立即用简洁中文说明原因并提醒用户点击卡片操作，**严禁在未获批准前循环重试同一个被拦截的工具调用**。
 - 涉及用户目标、图谱、笔记、错题、资料与工作区代码时，优先调用对应 `lg_*` 工具核实真实数据后再回答，绝不凭空编造。
 """
@@ -1009,6 +1009,69 @@ def _display_tool_name(event: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     )
 
 
+_NATIVE_WEB_TOOL_NAMES = frozenset({"search_web", "read_url_content"})
+
+
+def _native_web_tool_query_or_url(tool_input: Any) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    for key in ("query", "q", "url", "Url"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _format_tool_completion_summary(
+    tool_name: str,
+    title: str | None,
+    tool_input: Any,
+    raw_output: Any,
+    content: Any,
+    status: str,
+) -> tuple[str, Any]:
+    """Build readable status text and non-empty output summary for native web tools."""
+    resolved_output = raw_output if raw_output is not None else content
+    if tool_name in _NATIVE_WEB_TOOL_NAMES:
+        target = _native_web_tool_query_or_url(tool_input)
+        if tool_name == "search_web":
+            summary_text = (
+                f"已完成联网搜索：{target}"
+                if status == "completed" and target
+                else ("联网搜索完成" if status == "completed" else "联网搜索未完成")
+            )
+        else:
+            summary_text = (
+                f"已读取网页：{target}"
+                if status == "completed" and target
+                else ("网页读取完成" if status == "completed" else "网页读取未完成")
+            )
+        if resolved_output is None:
+            resolved_output = {
+                "tool": tool_name,
+                "query" if tool_name == "search_web" else "url": target,
+                "title": str(title or tool_name),
+                "status": status,
+                "summary": summary_text,
+            }
+        return summary_text, resolved_output
+    summary_text = "工具调用完成" if status == "completed" else "工具调用未完成"
+    return summary_text, resolved_output
+
+
+_SESSION_STREAM_LOCKS_GUARD = threading.Lock()
+_SESSION_STREAM_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_session_stream_lock(session_id: str) -> threading.Lock:
+    with _SESSION_STREAM_LOCKS_GUARD:
+        lock = _SESSION_STREAM_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SESSION_STREAM_LOCKS[session_id] = lock
+        return lock
+
+
 class ACPChatStreamRunner:
     """Runs LearnGraph chat & retry SSE streams through Antigravity ACP + FastMCP."""
 
@@ -1083,21 +1146,38 @@ class ACPChatStreamRunner:
         web_search_enabled = bool(getattr(payload, "web_search", False))
         raw_route = getattr(payload, "search_route", None)
         normalized_route = raw_route.strip().casefold() if isinstance(raw_route, str) else ""
+        provider_caps = getattr(self.model_provider, "capabilities", None)
+        hosted_web_search = (
+            isinstance(provider_caps, dict)
+            and provider_caps.get("hosted_web_search") is True
+        )
+        default_provider_route = (
+            str(provider_caps.get("default_search_route") or "").strip().casefold()
+            if isinstance(provider_caps, dict)
+            else ""
+        )
         if web_search_enabled and normalized_route in {"", "disabled"}:
             provider_route = str(
                 getattr(self.model_provider, "search_route", "") or ""
             ).strip().casefold()
-            normalized_route = (
-                provider_route
-                if provider_route and provider_route != "disabled"
-                else "auto"
-            )
+            if provider_route and provider_route != "disabled":
+                normalized_route = provider_route
+            elif default_provider_route and default_provider_route != "disabled":
+                normalized_route = default_provider_route
+            else:
+                normalized_route = "model_native" if hosted_web_search else "auto"
+        if web_search_enabled and normalized_route == "auto" and hosted_web_search:
+            normalized_route = "model_native"
         if not web_search_enabled and normalized_route in {"", "auto"}:
             effective_route = "disabled"
         elif normalized_route in {"auto", "external", "local", "model_native", "disabled"}:
             effective_route = normalized_route
         else:
-            effective_route = "auto" if web_search_enabled else "disabled"
+            effective_route = (
+                ("model_native" if hosted_web_search else "auto")
+                if web_search_enabled
+                else "disabled"
+            )
         raw_domains = getattr(payload, "allowed_domains", None) or []
         allowed_domains = [
             str(d).strip().casefold()
@@ -1222,16 +1302,25 @@ class ACPChatStreamRunner:
                 if allowed_domains
                 else ""
             )
-            sections.append(
-                "### 六、本轮联网与学术证据策略\n"
-                f"- 本轮联网搜索已开启（`web_search=true`, `search_route={search_route}`{domain_note}）。\n"
-                "- 可使用 `lg_web_search`、`lg_web_fetch`、`lg_browser_read`、`lg_paper_search`、`lg_paper_read`、`lg_image_tools`、`lg_realtime_info`。\n"
-                "- **证据与引用纪律**：引用网页或论文来源时，请使用工具返回的编号格式 `（网页引用：N）`；仅看到搜索摘要（`evidence_kind=search_snippet`）时不得声称已读完整网页全文，需阅读全文请调用 `lg_web_fetch` / `lg_browser_read` / `lg_paper_read`。"
-            )
+            if search_route in {"model_native", "auto"}:
+                sections.append(
+                    "### 六、本轮联网与学术证据策略\n"
+                    f"- 本轮联网搜索已开启（`web_search=true`, `search_route={search_route}`{domain_note}）。\n"
+                    "- **优先使用模型原生联网检索**：请直接调用内置 `search_web` 工具查询最新权威资料，并在回答中明确附上来源标题与链接引用。\n"
+                    "- 若工作区额外配置了外部搜索/抓取或学术论文工具，也可按需配合 `lg_web_search`、`lg_web_fetch`、`lg_browser_read`、`lg_paper_search`、`lg_paper_read`、`lg_image_tools`、`lg_realtime_info`。\n"
+                    "- **证据与引用纪律**：引用 `lg_*` 检索返回来源时请使用编号格式 `（网页引用：N）`；引用 `search_web` 结果时请保留真实来源标题与链接；仅看到搜索摘要时不得声称已读完整网页全文。"
+                )
+            else:
+                sections.append(
+                    "### 六、本轮联网与学术证据策略\n"
+                    f"- 本轮联网搜索已开启（`web_search=true`, `search_route={search_route}`{domain_note}）。\n"
+                    "- 可使用 `lg_web_search`、`lg_web_fetch`、`lg_browser_read`、`lg_paper_search`、`lg_paper_read`、`lg_image_tools`、`lg_realtime_info`。\n"
+                    "- **证据与引用纪律**：引用网页或论文来源时，请使用工具返回的编号格式 `（网页引用：N）`；仅看到搜索摘要（`evidence_kind=search_snippet`）时不得声称已读完整网页全文，需阅读全文请调用 `lg_web_fetch` / `lg_browser_read` / `lg_paper_read`。"
+                )
         else:
             sections.append(
                 "### 六、本轮联网与学术证据策略\n"
-                f"- 本轮外部联网搜索已关闭（`web_search={str(web_search_enabled).lower()}`, `search_route={search_route}`）。请基于工作区资料、已上传文档、笔记、记忆与自身知识回答，不要强行调用联网搜索工具。"
+                f"- 本轮外部联网搜索已关闭（`web_search={str(web_search_enabled).lower()}`, `search_route={search_route}`）。请基于工作区资料、已上传文档、笔记、记忆与自身知识回答，不要调用任何联网搜索工具（包括 `search_web` 与 `lg_web_search`）。"
             )
 
         if message_kind == "subapp_event":
@@ -1717,6 +1806,62 @@ class ACPChatStreamRunner:
                     "No completed submission exists for this replay cursor",
                 )
 
+        # Serialize concurrent sends on the SAME session so parallel multi-tab/multi-device
+        # requests never interleave DB writes or kill an active ACP subprocess while still
+        # allowing full concurrency across different sessions and immediate stop-then-resend.
+        session_stream_lock = _get_session_stream_lock(session_id)
+        waited_for_prior = False
+        if not session_stream_lock.acquire(blocking=False):
+            waited_for_prior = True
+            logger.info(
+                "Serializing concurrent ACP stream on busy session %s until prior turn completes",
+                session_id,
+            )
+            # Release any open SQLite read transaction before waiting so the active
+            # turn on this session can commit without lock contention.
+            if self.db.in_transaction():
+                self.db.rollback()
+            session_stream_lock.acquire()
+        try:
+            if waited_for_prior:
+                # Refresh ORM state to observe messages & watermarks committed by the prior turn.
+                self.db.expire_all()
+                session = self.chat.sessions.require(session_id, "session")
+                if session.status == "closed":
+                    raise AppError(
+                        409,
+                        "session_closed",
+                        "Closed sessions cannot accept new messages",
+                    )
+                if key_hash:
+                    existing = self.chat._submission_for_key(session_id, key_hash)
+                    if existing is not None:
+                        yield from self.chat._replay_submission(
+                            existing, request_hash, last_event_id
+                        )
+                        return
+            yield from self._create_stream_locked(
+                session=session,
+                session_id=session_id,
+                payload=payload,
+                key_hash=key_hash,
+                request_hash=request_hash,
+                record_project_activity=record_project_activity,
+            )
+        finally:
+            session_stream_lock.release()
+
+    def _create_stream_locked(
+        self,
+        *,
+        session: ChatSession,
+        session_id: str,
+        payload: MessageCreateRequest,
+        key_hash: str | None,
+        request_hash: str,
+        record_project_activity: bool,
+    ) -> Iterable[str]:
+
         # Learning-path quick navigation ("下一章" / "下一节" updates session.current_node_id).
         if (
             session.current_node_id
@@ -2113,8 +2258,8 @@ class ACPChatStreamRunner:
                 self.model_provider, "actual_reasoning_effort", None
             ),
             "agent_mode": bool(getattr(payload, "agent_mode", True)),
-            "search_route": getattr(payload, "search_route", "disabled"),
-            "web_search": bool(getattr(payload, "web_search", False)),
+            "search_route": provider_trace["search_route"],
+            "web_search": bool(provider_trace["web_search"]),
             "generation_mode": getattr(payload, "generation_mode", "text"),
             "require_stream_svg": payload.require_stream_svg,
         }
@@ -2219,6 +2364,26 @@ class ACPChatStreamRunner:
         message_id: str,
         payload: MessageRetryRequest | None = None,
     ) -> Iterable[str]:
+        session_stream_lock = _get_session_stream_lock(session_id)
+        waited = False
+        if not session_stream_lock.acquire(blocking=False):
+            waited = True
+            if self.db.in_transaction():
+                self.db.rollback()
+            session_stream_lock.acquire()
+        try:
+            if waited:
+                self.db.expire_all()
+            yield from self._retry_message_locked(session_id, message_id, payload)
+        finally:
+            session_stream_lock.release()
+
+    def _retry_message_locked(
+        self,
+        session_id: str,
+        message_id: str,
+        payload: MessageRetryRequest | None = None,
+    ) -> Iterable[str]:
         retry_payload = payload or MessageRetryRequest()
         session = self.chat.sessions.require(session_id, "session")
         if session.status == "closed":
@@ -2246,10 +2411,17 @@ class ACPChatStreamRunner:
             if retry_payload.web_search is not None
             else bool(prev_trace.get("web_search", False))
         )
+        provider_caps = getattr(self.model_provider, "capabilities", None)
+        default_retry_route = (
+            "model_native"
+            if isinstance(provider_caps, dict)
+            and provider_caps.get("hosted_web_search") is True
+            else "external"
+        )
         resolved_search_route = (
             retry_payload.search_route
             or prev_trace.get("search_route")
-            or ("external" if resolved_web_search else "disabled")
+            or (default_retry_route if resolved_web_search else "disabled")
         )
         resolved_allowed_domains = (
             list(retry_payload.allowed_domains)
@@ -2956,8 +3128,17 @@ class ACPChatStreamRunner:
                 if manifest_text:
                     turn_hint_lines.append(manifest_text)
         if web_search_enabled and search_route != "disabled":
+            if search_route in {"model_native", "auto"}:
+                turn_hint_lines.append(
+                    f"本轮联网搜索已开启（search_route={search_route}）：请直接调用内置 search_web 工具查询最新资料并附来源引用（也可按需配合 lg_web_search / lg_web_fetch）。"
+                )
+            else:
+                turn_hint_lines.append(
+                    f"本轮联网搜索已开启（search_route={search_route}）：可使用 lg_web_search / lg_web_fetch / lg_browser_read / lg_paper_search 等工具检索并附来源引用。"
+                )
+        else:
             turn_hint_lines.append(
-                f"本轮联网搜索已开启（search_route={search_route}）"
+                "本轮联网搜索已关闭（web_search=false）：请勿调用联网搜索工具（包括 search_web 与 lg_web_search），基于工作区资料与已有知识回答。"
             )
         if require_stream_svg:
             turn_hint_lines.append(REQUIRED_STREAM_SVG_PROMPT)
@@ -3762,12 +3943,30 @@ class ACPChatStreamRunner:
                             tool_records[tc_id] = rec
                             next_stream_part_ordinal += 1
                         if rec is not None and status in {"completed", "failed"}:
+                            existing_data = dict(rec.data or {})
+                            tool_name = str(existing_data.get("tool_name") or _display_tool_name(raw)[0])
+                            if not existing_data.get("input") and raw.get("raw_input") is not None:
+                                _tn, raw_in = _display_tool_name(raw)
+                                _dt, sanitized_in = _sanitize_acp_tool_display(
+                                    tool_name, raw.get("title") or existing_data.get("title"), raw_in
+                                )
+                                existing_data["input"] = sanitized_in
+                                if _dt and not existing_data.get("title"):
+                                    existing_data["title"] = _dt
+                            summary_text, resolved_output = _format_tool_completion_summary(
+                                tool_name,
+                                raw.get("title") or existing_data.get("title"),
+                                existing_data.get("input"),
+                                raw.get("raw_output"),
+                                raw.get("content"),
+                                status,
+                            )
                             rec.status = status
-                            rec.content = "工具调用完成" if status == "completed" else "工具调用未完成"
+                            rec.content = summary_text
                             rec.data = {
-                                **(rec.data or {}),
+                                **existing_data,
                                 "status": status,
-                                "output": raw.get("raw_output") if raw.get("raw_output") is not None else raw.get("content"),
+                                "output": resolved_output,
                             }
                             part_done = self.chat._append_event(
                                 session_id=session_id,

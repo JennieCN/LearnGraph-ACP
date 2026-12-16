@@ -46,12 +46,40 @@ let mermaidCached: Promise<typeof import("@streamdown/mermaid")> | undefined;
 export function LazyStreamdown({
   children,
   codeHighlight = "shiki",
+  isAnimating = false,
+  mode,
+  parseIncompleteMarkdown,
+  remend,
   ...props
 }: {
   children: ReactNode;
   codeHighlight?: CodeHighlightMode;
+  isAnimating?: boolean;
+  mode?: ComponentProps<typeof Streamdown>["mode"];
+  parseIncompleteMarkdown?: boolean;
+  remend?: ComponentProps<typeof Streamdown>["remend"];
   [key: string]: unknown;
 }) {
+  const streaming = isAnimating === true;
+  const resolvedMode: NonNullable<ComponentProps<typeof Streamdown>["mode"]> =
+    mode ?? (streaming ? "streaming" : "static");
+  // Never run incomplete-markdown repair on settled/static content: remend
+  // otherwise mistakes half-open math intervals like `$[2, \infty)$` followed
+  // by prose for an unclosed markdown link and appends `](streamdown:incomplete-link)`.
+  const resolvedParseIncompleteMarkdown =
+    resolvedMode === "static" || !streaming
+      ? false
+      : (parseIncompleteMarkdown ?? true);
+  // While streaming, disable remend's link/image auto-completion (remend runs
+  // its links handler unless BOTH `links: false` and `images: false` are set).
+  const resolvedRemend = useMemo<ComponentProps<typeof Streamdown>["remend"]>(
+    () => ({
+      ...remend,
+      links: remend?.links ?? false,
+      images: remend?.images ?? false,
+    }),
+    [remend],
+  );
   const components = props.components as ComponentProps<typeof Streamdown>["components"];
   const renderComponents = useMemo(() => {
     const OriginalSpan = components?.span ?? "span";
@@ -86,7 +114,17 @@ export function LazyStreamdown({
 
   const plugins = pluginsByMode[codeHighlight];
   return (
-    <Streamdown {...props} className={`answer-markdown-flow ${String(props.className ?? "")}`} components={renderComponents} rehypePlugins={rehypePlugins} plugins={diagramPlugin ? { ...plugins, mermaid: diagramPlugin } : plugins}>
+    <Streamdown
+      {...props}
+      className={`answer-markdown-flow ${String(props.className ?? "")}`}
+      components={renderComponents}
+      isAnimating={streaming}
+      mode={resolvedMode}
+      parseIncompleteMarkdown={resolvedParseIncompleteMarkdown}
+      plugins={diagramPlugin ? { ...plugins, mermaid: diagramPlugin } : plugins}
+      rehypePlugins={rehypePlugins}
+      remend={resolvedRemend}
+    >
       {typeof children === "string" ? children : ""}
     </Streamdown>
   );

@@ -113,16 +113,24 @@ def _model_capabilities(capabilities: dict[str, Any], model_id: str) -> dict[str
     merged.update(capabilities)
     if capabilities.get("capability_source") == "official_catalog":
         merged.update(catalog_thinking)
-    # Older Codex discovery rows cached hosted_web_search=false even though
-    # search is provided by the authenticated transport. Refresh catalog
-    # defaults without overriding explicit group/per-model user settings below.
+    # Older Codex and Antigravity ACP discovery rows cached
+    # hosted_web_search=false even though search is provided natively by the
+    # authenticated transport. Refresh catalog defaults without overriding
+    # explicit group/per-model user settings below.
+    provider_family = capabilities.get("provider_family")
     if (
-        capabilities.get("provider_family") == "codex_chatgpt"
+        provider_family in {"codex_chatgpt", "antigravity_acp"}
         and capabilities.get("capability_source", "official_catalog") == "official_catalog"
     ):
-        defaults = unified_model_defaults(model_id, provider_type="codex_chatgpt")
+        defaults = unified_model_defaults(model_id, provider_type=str(provider_family))
         if defaults.get("hosted_web_search") is True:
             merged["hosted_web_search"] = True
+        if (
+            provider_family == "antigravity_acp"
+            and defaults.get("default_search_route") == "model_native"
+            and merged.get("default_search_route") in {None, "", "external", "auto"}
+        ):
+            merged["default_search_route"] = "model_native"
     # An unknown model does not acquire native tiers from its name. Explicit
     # provider, group and per-model declarations are still applied and retained.
     if merged.get("models_dev_known") is False and not capabilities.get("reasoning_efforts"):
@@ -133,7 +141,11 @@ def _model_capabilities(capabilities: dict[str, Any], model_id: str) -> dict[str
     # Discovery snapshots are defaults, not explicit user overrides. A group
     # template applies to them, while a model explicitly edited by the user wins.
     if isinstance(selected, dict):
-        if selected.get("capability_source") == "official_catalog":
+        selected_source = selected.get("capability_source")
+        is_official_snapshot = selected_source == "official_catalog" or (
+            provider_family == "antigravity_acp" and selected_source is None
+        )
+        if is_official_snapshot:
             # Official snapshots are cached defaults, not user declarations.
             # Refresh their derived fields on every channel, even background
             # tasks that never run model discovery after a catalogue upgrade.

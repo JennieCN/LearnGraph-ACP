@@ -1372,6 +1372,7 @@ export function TextWithCitations({
               codeHighlight="plain"
               components={components}
               epoch={streamEpoch}
+              isAnimating={streaming}
               text={markdown}
             />
           ) : (

@@ -52,6 +52,9 @@ logger = logging.getLogger(__name__)
 
 _VALID_THOUGHT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _OFF_THOUGHT_CANDIDATES: tuple[str, ...] = ("none", "off", "disabled", "minimal", "low")
+# Antigravity native read-only web search/fetch tools permitted ONLY when
+# web_search_enabled=True and search_route != "disabled" for the active turn.
+ACP_NATIVE_WEB_TOOLS: frozenset[str] = frozenset({"search_web", "read_url_content"})
 
 
 class ACPWorkerStartupError(RuntimeError):
@@ -316,6 +319,26 @@ def _is_allowed_learngraph_mcp_call(tool_call: Any) -> bool:
     )
 
 
+def _is_allowed_native_web_tool_call(
+    tool_call: Any,
+    *,
+    web_search_enabled: bool,
+    search_route: str = "disabled",
+) -> bool:
+    """Allow Antigravity native read-only web tools ONLY when web search is enabled for this turn."""
+    if not web_search_enabled:
+        return False
+    normalized_route = (search_route or "").strip().casefold()
+    if normalized_route == "disabled":
+        return False
+    name = (
+        tool_call.get("name")
+        if isinstance(tool_call, dict)
+        else getattr(tool_call, "name", None)
+    )
+    return isinstance(name, str) and name in ACP_NATIVE_WEB_TOOLS
+
+
 def _extract_block_text(content: Any) -> str:
     if content is None:
         return ""
@@ -363,14 +386,18 @@ def _extract_config_option_values(option: Any) -> list[str]:
 
 
 class LearnGraphACPClient(acp.Client):
-    """Strict ACP client: allowlists only LearnGraph ``lg_*`` MCP tools (or denies all tools in worker mode)."""
+    """Strict ACP client: allowlists LearnGraph ``lg_*`` MCP tools and per-turn native web search tools."""
 
     def __init__(self, *, deny_all_tools: bool = False) -> None:
         self._event_queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._turn_context: TurnContext | None = None
         self._deny_all_tools = bool(deny_all_tools)
 
     def bind_event_queue(self, event_queue: asyncio.Queue[dict[str, Any]] | None) -> None:
         self._event_queue = event_queue
+
+    def bind_turn_context(self, turn_context: TurnContext | None) -> None:
+        self._turn_context = turn_context
 
     def _enqueue(self, event: dict[str, Any]) -> None:
         target = self._event_queue
@@ -390,7 +417,18 @@ class LearnGraphACPClient(acp.Client):
             if getattr(opt, "option_id", None)
         ]
 
-        if not self._deny_all_tools and _is_allowed_learngraph_mcp_call(tool_call):
+        turn_ctx = self._turn_context
+        turn_web_search_enabled = bool(turn_ctx.web_search_enabled) if turn_ctx is not None else False
+        turn_search_route = str(turn_ctx.search_route or "disabled") if turn_ctx is not None else "disabled"
+
+        if not self._deny_all_tools and (
+            _is_allowed_learngraph_mcp_call(tool_call)
+            or _is_allowed_native_web_tool_call(
+                tool_call,
+                web_search_enabled=turn_web_search_enabled,
+                search_route=turn_search_route,
+            )
+        ):
             if "allow" in option_ids:
                 return RequestPermissionResponse(outcome=AllowedOutcome(option_id="allow"))
             for opt in options or []:
@@ -406,9 +444,11 @@ class LearnGraphACPClient(acp.Client):
             else getattr(tool_call, "name", None)
         )
         logger.warning(
-            "ACP security allowlist denied non-LearnGraph tool call: session=%s name=%s raw_input=%r",
+            "ACP security allowlist denied non-LearnGraph tool call: session=%s name=%s web_search=%s route=%s raw_input=%r",
             session_id,
             denied_name,
+            turn_web_search_enabled,
+            turn_search_route,
             _extract_raw_input(tool_call),
         )
         if "deny" in option_ids:
@@ -621,6 +661,10 @@ class ACPSessionPool:
         self._thread: threading.Thread | None = None
         self._loop_ready = threading.Event()
         self._sessions: OrderedDict[str, _PooledACPSession] = OrderedDict()
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._active_turn_ids: dict[str, str] = {}
+        self._active_version_ids: dict[str, str | None] = {}
+        self._turn_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pool_lock: asyncio.Lock | None = None
         self._bg_workers: list[_BackgroundACPWorker] = []
         self._bg_lock: asyncio.Lock | None = None
@@ -681,6 +725,24 @@ class ACPSessionPool:
         assert self._loop is not None
         return self._loop
 
+    def _get_session_lock(self, chat_session_id: str) -> asyncio.Lock:
+        lock = self._session_locks.get(chat_session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[chat_session_id] = lock
+        return lock
+
+    def _is_session_locked(self, chat_session_id: str) -> bool:
+        lock = self._session_locks.get(chat_session_id)
+        return bool(lock is not None and lock.locked())
+
+    def _cleanup_idle_session_lock(self, chat_session_id: str) -> None:
+        if chat_session_id in self._sessions:
+            return
+        lock = self._session_locks.get(chat_session_id)
+        if lock is not None and not lock.locked():
+            self._session_locks.pop(chat_session_id, None)
+
     def has_active_session(self, chat_session_id: str) -> bool:
         entry = self._sessions.get(chat_session_id)
         return bool(entry is not None and entry.is_alive())
@@ -709,6 +771,7 @@ class ACPSessionPool:
                     key
                     for key, entry in list(self._sessions.items())
                     if not entry.turn_lock.locked()
+                    and not self._is_session_locked(key)
                     and (
                         not entry.is_alive()
                         or (now - entry.last_used_at) > self.settings.idle_ttl_seconds
@@ -718,6 +781,7 @@ class ACPSessionPool:
                     entry = self._sessions.pop(key, None)
                     if entry is not None:
                         await self._destroy_entry(entry)
+                        self._cleanup_idle_session_lock(key)
                         evicted += 1
         if self._bg_lock is not None:
             stale_workers: list[_BackgroundACPWorker] = []
@@ -783,6 +847,7 @@ class ACPSessionPool:
             for key, entry in self._sessions.items()
             if key != keep_key
             and not entry.turn_lock.locked()
+            and not self._is_session_locked(key)
             and (
                 not entry.is_alive()
                 or (now - entry.last_used_at) > self.settings.idle_ttl_seconds
@@ -792,13 +857,16 @@ class ACPSessionPool:
             entry = self._sessions.pop(key, None)
             if entry is not None:
                 await self._destroy_entry(entry)
+                self._cleanup_idle_session_lock(key)
 
         while len(self._sessions) >= max(1, self.settings.max_sessions):
             evict_key = next(
                 (
                     key
                     for key, entry in self._sessions.items()
-                    if key != keep_key and not entry.turn_lock.locked()
+                    if key != keep_key
+                    and not entry.turn_lock.locked()
+                    and not self._is_session_locked(key)
                 ),
                 None,
             )
@@ -806,6 +874,7 @@ class ACPSessionPool:
                 break
             entry = self._sessions.pop(evict_key)
             await self._destroy_entry(entry)
+            self._cleanup_idle_session_lock(evict_key)
 
     async def _spawn_session(
         self,
@@ -1002,18 +1071,30 @@ class ACPSessionPool:
             await self._destroy_background_worker(worker)
 
     async def _reset_session_async(self, chat_session_id: str) -> bool:
-        if self._pool_lock is None:
-            entry = self._sessions.pop(chat_session_id, None)
-            if entry is not None:
-                await self._destroy_entry(entry)
-                return True
-            return False
-        async with self._pool_lock:
-            entry = self._sessions.pop(chat_session_id, None)
-        if entry is None:
-            return False
-        await self._destroy_entry(entry)
-        return True
+        session_lock = self._get_session_lock(chat_session_id)
+        async with session_lock:
+            if self._pool_lock is None:
+                entry = self._sessions.get(chat_session_id)
+                if entry is not None:
+                    if entry.turn_lock.locked():
+                        raise RuntimeError(
+                            f"Refusing to reset active ACP session {chat_session_id} while turn_lock is held"
+                        )
+                    self._sessions.pop(chat_session_id, None)
+                    await self._destroy_entry(entry)
+                    return True
+                return False
+            async with self._pool_lock:
+                entry = self._sessions.get(chat_session_id)
+                if entry is None:
+                    return False
+                if entry.turn_lock.locked():
+                    raise RuntimeError(
+                        f"Refusing to reset active ACP session {chat_session_id} while turn_lock is held"
+                    )
+                self._sessions.pop(chat_session_id, None)
+            await self._destroy_entry(entry)
+            return True
 
     def reset_session(
         self,
@@ -1069,6 +1150,10 @@ class ACPSessionPool:
                     self._sessions.move_to_end(chat_session_id)
                     existing.last_used_at = time.monotonic()
                     return existing, False
+                if existing.turn_lock.locked():
+                    raise RuntimeError(
+                        f"Refusing to destroy active ACP session {chat_session_id} while turn_lock is held"
+                    )
                 logger.info(
                     "ACP session timeline watermark mismatch for %s "
                     "(cached=%s/%s expected=%s/%s); resetting cached subprocess",
@@ -1081,6 +1166,10 @@ class ACPSessionPool:
                 self._sessions.pop(chat_session_id, None)
                 await self._destroy_entry(existing)
             elif existing is not None:
+                if existing.turn_lock.locked():
+                    raise RuntimeError(
+                        f"Refusing to destroy active ACP session {chat_session_id} while turn_lock is held"
+                    )
                 self._sessions.pop(chat_session_id, None)
                 await self._destroy_entry(existing)
             await self._evict_expired_and_overflow(keep_key=chat_session_id)
@@ -1236,78 +1325,106 @@ class ACPSessionPool:
         expected_synced_version_id: str | None = None,
         next_synced_message_id: str | None = None,
         next_synced_version_id: str | None = None,
+        turn_id: str | None = None,
+        turn_cancel_event: threading.Event | None = None,
     ) -> None:
-        entry: _PooledACPSession | None = None
+        resolved_turn_id = turn_id or uuid4().hex
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._turn_tasks[resolved_turn_id] = current_task
+        session_lock = self._get_session_lock(chat_session_id)
         try:
-            entry, is_new = await self._get_or_create(
-                chat_session_id,
-                check_watermark=check_watermark,
-                expected_synced_message_id=expected_synced_message_id,
-                expected_synced_version_id=expected_synced_version_id,
-            )
-            async with entry.turn_lock:
-                await self._apply_model_and_effort(
-                    entry,
-                    model_id=model_id,
-                    thinking_mode=thinking_mode,
-                )
-                prompt_blocks = list(prompt_builder(is_new or entry.is_new_turn_pending))
-                async_events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-                entry.client.bind_event_queue(async_events)
-                if entry.channel_token:
-                    self.registry.bind_turn(entry.channel_token, turn_context)
-                turn_context.attach_async_queue(asyncio.get_running_loop(), async_events)
-
-                last_usage_update: list[dict[str, Any] | None] = [None]
-
-                async def _forwarder() -> None:
-                    while True:
-                        item = await async_events.get()
-                        if item.get("type") == "_sentinel":
-                            break
-                        if item.get("type") == "usage_update":
-                            last_usage_update[0] = item
-                        out_queue.put(item)
-
-                forward_task = asyncio.create_task(_forwarder())
+            async with session_lock:
+                if turn_cancel_event is not None and turn_cancel_event.is_set():
+                    out_queue.put({"type": "cancelled"})
+                    return
+                self._active_turn_ids[chat_session_id] = resolved_turn_id
+                self._active_version_ids[chat_session_id] = turn_context.assistant_version_id
+                entry: _PooledACPSession | None = None
                 try:
-                    response = await entry.conn.prompt(
-                        session_id=entry.acp_session_id,
-                        prompt=prompt_blocks,
+                    entry, is_new = await self._get_or_create(
+                        chat_session_id,
+                        check_watermark=check_watermark,
+                        expected_synced_message_id=expected_synced_message_id,
+                        expected_synced_version_id=expected_synced_version_id,
                     )
-                    entry.is_new_turn_pending = False
-                    entry.last_used_at = time.monotonic()
-                    if response.stop_reason != "cancelled":
-                        if next_synced_message_id is not None or check_watermark:
-                            entry.last_synced_message_id = next_synced_message_id
-                            entry.last_synced_version_id = next_synced_version_id
-                    await async_events.put({"type": "_sentinel"})
-                    await forward_task
-                    usage_payload = _extract_usage_payload(
-                        getattr(response, "usage", None),
-                        last_usage_update[0],
-                    )
-                    out_queue.put(
-                        {
-                            "type": "prompt_completed",
-                            "stop_reason": response.stop_reason,
-                            "usage": usage_payload,
-                        }
-                    )
+                    async with entry.turn_lock:
+                        await self._apply_model_and_effort(
+                            entry,
+                            model_id=model_id,
+                            thinking_mode=thinking_mode,
+                        )
+                        prompt_blocks = list(prompt_builder(is_new or entry.is_new_turn_pending))
+                        async_events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                        entry.client.bind_event_queue(async_events)
+                        entry.client.bind_turn_context(turn_context)
+                        if entry.channel_token:
+                            self.registry.bind_turn(entry.channel_token, turn_context)
+                        turn_context.attach_async_queue(asyncio.get_running_loop(), async_events)
+
+                        last_usage_update: list[dict[str, Any] | None] = [None]
+
+                        async def _forwarder() -> None:
+                            while True:
+                                item = await async_events.get()
+                                if item.get("type") == "_sentinel":
+                                    break
+                                if item.get("type") == "usage_update":
+                                    last_usage_update[0] = item
+                                out_queue.put(item)
+
+                        forward_task = asyncio.create_task(_forwarder())
+                        try:
+                            response = await entry.conn.prompt(
+                                session_id=entry.acp_session_id,
+                                prompt=prompt_blocks,
+                            )
+                            entry.is_new_turn_pending = False
+                            entry.last_used_at = time.monotonic()
+                            if response.stop_reason != "cancelled":
+                                if next_synced_message_id is not None or check_watermark:
+                                    entry.last_synced_message_id = next_synced_message_id
+                                    entry.last_synced_version_id = next_synced_version_id
+                            await async_events.put({"type": "_sentinel"})
+                            await forward_task
+                            usage_payload = _extract_usage_payload(
+                                getattr(response, "usage", None),
+                                last_usage_update[0],
+                            )
+                            out_queue.put(
+                                {
+                                    "type": "prompt_completed",
+                                    "stop_reason": response.stop_reason,
+                                    "usage": usage_payload,
+                                }
+                            )
+                        finally:
+                            if not forward_task.done():
+                                forward_task.cancel()
+                            entry.client.bind_event_queue(None)
+                            entry.client.bind_turn_context(None)
+                            turn_context.detach_async_queue()
+                            if entry.channel_token:
+                                self.registry.clear_turn(entry.channel_token)
+                except Exception as exc:
+                    # Drop broken subprocess from pool so next turn starts fresh.
+                    if entry is not None and not entry.is_alive():
+                        if self._pool_lock is not None:
+                            async with self._pool_lock:
+                                if self._sessions.get(chat_session_id) is entry:
+                                    self._sessions.pop(chat_session_id, None)
+                        elif self._sessions.get(chat_session_id) is entry:
+                            self._sessions.pop(chat_session_id, None)
+                        await self._destroy_entry(entry)
+                    out_queue.put({"type": "error", "error": exc})
                 finally:
-                    if not forward_task.done():
-                        forward_task.cancel()
-                    entry.client.bind_event_queue(None)
-                    turn_context.detach_async_queue()
-                    if entry.channel_token:
-                        self.registry.clear_turn(entry.channel_token)
-        except Exception as exc:
-            # Drop broken subprocess from pool so next turn starts fresh.
-            if entry is not None and not entry.is_alive():
-                self._sessions.pop(chat_session_id, None)
-                await self._destroy_entry(entry)
-            out_queue.put({"type": "error", "error": exc})
+                    if self._active_turn_ids.get(chat_session_id) == resolved_turn_id:
+                        self._active_turn_ids.pop(chat_session_id, None)
+                        self._active_version_ids.pop(chat_session_id, None)
+        except asyncio.CancelledError:
+            out_queue.put({"type": "cancelled"})
         finally:
+            self._turn_tasks.pop(resolved_turn_id, None)
             out_queue.put({"type": "_done"})
 
     def stream_turn(
@@ -1329,6 +1446,8 @@ class ACPSessionPool:
         """Synchronously stream ACP session events + side effects for one chat turn."""
         loop = self._ensure_loop()
         out_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        turn_id = uuid4().hex
+        turn_cancel_event = threading.Event()
         future = asyncio.run_coroutine_threadsafe(
             self._run_turn_async(
                 chat_session_id=chat_session_id,
@@ -1342,6 +1461,8 @@ class ACPSessionPool:
                 expected_synced_version_id=expected_synced_version_id,
                 next_synced_message_id=next_synced_message_id,
                 next_synced_version_id=next_synced_version_id,
+                turn_id=turn_id,
+                turn_cancel_event=turn_cancel_event,
             ),
             loop,
         )
@@ -1353,7 +1474,8 @@ class ACPSessionPool:
 
             if cancel_check is not None and not cancel_sent and cancel_check():
                 cancel_sent = True
-                self.cancel(chat_session_id)
+                turn_cancel_event.set()
+                self._cancel_specific_turn(chat_session_id, turn_id)
                 yield {"type": "cancelled"}
                 break
 
@@ -1695,7 +1817,18 @@ class ACPSessionPool:
             poll_interval=poll_interval,
         )
 
-    async def _cancel_async(self, chat_session_id: str) -> None:
+    async def _cancel_async(
+        self,
+        chat_session_id: str,
+        *,
+        version_id: str | None = None,
+    ) -> None:
+        """Immediately signal ACP cancellation WITHOUT acquiring per-session turn locks."""
+        if (
+            version_id is not None
+            and self._active_version_ids.get(chat_session_id) != version_id
+        ):
+            return
         entry = self._sessions.get(chat_session_id)
         if entry is None or not entry.is_alive():
             return
@@ -1708,15 +1841,48 @@ class ACPSessionPool:
                 exc_info=True,
             )
 
-    def cancel(self, chat_session_id: str) -> None:
-        """Request cancellation of the active prompt on ``chat_session_id``."""
+    async def _cancel_specific_turn_async(
+        self,
+        chat_session_id: str,
+        turn_id: str,
+    ) -> None:
+        """Cancel either the active ACP prompt (if this turn owns it) or a queued waiter."""
+        active_id = self._active_turn_ids.get(chat_session_id)
+        if active_id == turn_id:
+            await self._cancel_async(chat_session_id)
+            return
+        waiting_task = self._turn_tasks.get(turn_id)
+        if waiting_task is not None and not waiting_task.done():
+            waiting_task.cancel()
+
+    def _cancel_specific_turn(self, chat_session_id: str, turn_id: str) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
         try:
-            asyncio.run_coroutine_threadsafe(self._cancel_async(chat_session_id), loop)
+            asyncio.run_coroutine_threadsafe(
+                self._cancel_specific_turn_async(chat_session_id, turn_id),
+                loop,
+            )
         except RuntimeError:
             pass
+
+    def cancel(self, chat_session_id: str, *, version_id: str | None = None) -> None:
+        """Request cancellation of the active prompt on ``chat_session_id`` without waiting on locks."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._cancel_async(chat_session_id, version_id=version_id),
+                loop,
+            )
+        except RuntimeError:
+            pass
+
+    def cancel_turn(self, chat_session_id: str, *, version_id: str | None = None) -> None:
+        """Non-blocking cancellation of the active turn on ``chat_session_id``."""
+        self.cancel(chat_session_id, version_id=version_id)
 
     async def _close_all_async(self) -> None:
         reaper = self._reaper_task
@@ -1729,6 +1895,10 @@ class ACPSessionPool:
                 pass
         entries = list(self._sessions.values())
         self._sessions.clear()
+        self._session_locks.clear()
+        self._active_turn_ids.clear()
+        self._active_version_ids.clear()
+        self._turn_tasks.clear()
         for entry in entries:
             await self._destroy_entry(entry)
         workers = list(self._bg_workers)

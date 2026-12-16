@@ -315,11 +315,25 @@ class ProviderService:
         self.providers = ProviderRepository(db, workspace_id)
         self.audit = AuditRepository(db, workspace_id)
 
+    @staticmethod
+    def _ensure_acp_provider_capabilities(provider: ProviderConfig) -> bool:
+        """Auto-upgrade legacy cached ``antigravity_acp`` capabilities in place."""
+        if provider.provider_type != "antigravity_acp":
+            return False
+        from app.acp.config import upgrade_acp_capabilities
+
+        upgraded, changed = upgrade_acp_capabilities(provider.capabilities)
+        if changed:
+            provider.capabilities = upgraded
+        return changed
+
     def list(self) -> list[ProviderConfig]:
         providers = [
             item for item in self.providers.list()
             if provider_type_spec(item.provider_type) is not None
         ]
+        for item in providers:
+            self._ensure_acp_provider_capabilities(item)
 
         def priority(provider: ProviderConfig) -> int:
             raw = (provider.capabilities or {}).get("provider_priority", 0)
@@ -517,6 +531,8 @@ class ProviderService:
                 "supports_agent_tools": True,
                 "supports_vision": True,
                 "supports_image_input": True,
+                "hosted_web_search": True,
+                "default_search_route": "model_native",
                 "discovered_model_ids": list(SUPPORTED_MODEL_IDS),
                 "discovered_model_count": len(SUPPORTED_MODEL_IDS),
                 "model_states": {
@@ -2011,6 +2027,7 @@ class ProviderService:
                 "provider_has_no_models",
                 "Model capabilities can only be configured on a Provider that exposes a model discovery endpoint",
             )
+        self._ensure_acp_provider_capabilities(provider)
         capabilities = dict(provider.capabilities or {})
         hidden_model_ids = {
             str(item).strip()
@@ -2898,6 +2915,7 @@ class ProviderService:
                 "provider_has_no_models",
                 "Model capabilities can only be read from a Provider that exposes a model discovery endpoint",
             )
+        self._ensure_acp_provider_capabilities(provider)
         capabilities = dict(provider.capabilities or {})
         capabilities["provider_family"] = provider.provider_type
         capabilities["protocol_family"] = protocol_family_for(provider.provider_type, provider.base_url)
@@ -3566,6 +3584,7 @@ class ProviderService:
                 "This provider does not expose a model discovery endpoint",
             )
         model_ids = self._discover(provider)
+        self._ensure_acp_provider_capabilities(provider)
         capabilities = dict(provider.capabilities or {})
         hidden_model_ids = {
             str(item).strip()

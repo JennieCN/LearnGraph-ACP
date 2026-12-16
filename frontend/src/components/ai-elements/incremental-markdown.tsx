@@ -378,6 +378,8 @@ function isContainerBlock(node: RootContent): boolean {
  * re-renders only blocks whose text actually changed (the active path).
  * Idempotent per text value, so React may re-execute the calling render freely.
  */
+const STREAMING_REMEND_OPTIONS = { links: false, images: false } as const;
+
 class IncrementalRenderer {
   private readonly parser = new IncrementalMarkdownParser();
   private readonly codeHighlight: CodeHighlightMode;
@@ -385,10 +387,11 @@ class IncrementalRenderer {
   private generation = -1;
   private frozenElements: ReactNode[] = [];
   private lastFrozenCount = 0;
-  /** Stable-block element cache: absolute start offset -> source slice + element. */
-  private blockCache = new Map<number, { src: string; element: ReactNode }>();
+  /** Stable-block element cache: absolute start offset -> source slice + mode + element. */
+  private blockCache = new Map<number, { src: string; streamingBlock: boolean; element: ReactNode }>();
   private lastText: string | null = null;
   private lastEpoch: object | undefined;
+  private lastAnimating = false;
   private lastRendered: ReactNode[] = [];
 
   constructor(codeHighlight: CodeHighlightMode, components?: Record<string, unknown>) {
@@ -396,8 +399,8 @@ class IncrementalRenderer {
     this.components = components;
   }
 
-  render(text: string, epoch?: object): ReactNode[] {
-    if (text === this.lastText) return this.lastRendered;
+  render(text: string, epoch?: object, isAnimating = false): ReactNode[] {
+    if (text === this.lastText && isAnimating === this.lastAnimating) return this.lastRendered;
     const appendOnly =
       epoch !== undefined &&
       epoch === this.lastEpoch &&
@@ -410,26 +413,26 @@ class IncrementalRenderer {
       this.frozenElements = [];
       this.blockCache.clear();
     }
-    // Newly frozen blocks render once and are cached by source offset. The
-    // safety margin (UNSTABLE_TAIL_BLOCKS) guarantees frozen blocks never
-    // reshape, but the cache is still verified against the source slice so
-    // any parser edge case self-heals on the next frame.
+    // Newly frozen blocks render once in static mode and are cached by source
+    // offset. The safety margin (UNSTABLE_TAIL_BLOCKS) guarantees frozen blocks
+    // never reshape, and the cache still verifies against the source slice.
     for (let index = this.lastFrozenCount; index < frozen.length; index += 1) {
       const block = frozen[index];
-      const element = this.renderBlockElement(text, block, 0, appendOnly);
+      const element = this.renderBlockElement(text, block, 0, appendOnly, false);
       if (this.frozenElements.length > 0) this.frozenElements.push("\n");
       this.frozenElements.push(element);
     }
     this.lastFrozenCount = frozen.length;
-    // The unstable tail: cache each block by its source offsets + slice, so
-    // only blocks whose text changed re-render (the active path).
+    // The unstable tail: cache each block by its source offsets + slice + mode,
+    // so only blocks whose text or streaming state changed re-render.
     const children = [...this.frozenElements];
     for (const block of tail) {
       if (children.length > 0) children.push("\n");
-      children.push(this.renderBlockElement(text, block, 0, appendOnly));
+      children.push(this.renderBlockElement(text, block, 0, appendOnly, isAnimating));
     }
     this.lastText = text;
     this.lastEpoch = epoch;
+    this.lastAnimating = isAnimating;
     this.lastRendered = children;
     return children;
   }
@@ -440,6 +443,7 @@ class IncrementalRenderer {
     block: PositionedBlock,
     depth: number,
     appendOnly: boolean,
+    streamingBlock: boolean,
   ): ReactNode {
     const streamNode = block.node as Partial<StreamTailNode>;
     const streamedTail =
@@ -449,9 +453,11 @@ class IncrementalRenderer {
     // the entire accumulated message just to compare/cache them.
     const src = streamedTail ? `stream:${text.length}` : text.slice(block.start, block.end);
     const cached = this.blockCache.get(block.key);
-    if (cached !== undefined && cached.src === src) return cached.element;
-    const element = this.buildBlockElement(text, block, src, depth, appendOnly);
-    this.blockCache.set(block.key, { src, element });
+    if (cached !== undefined && cached.src === src && cached.streamingBlock === streamingBlock) {
+      return cached.element;
+    }
+    const element = this.buildBlockElement(text, block, src, depth, appendOnly, streamingBlock);
+    this.blockCache.set(block.key, { src, streamingBlock, element });
     return element;
   }
 
@@ -462,6 +468,7 @@ class IncrementalRenderer {
     src: string,
     depth: number,
     appendOnly: boolean,
+    streamingBlock: boolean,
   ): ReactNode {
     const node = block.node;
     // A full part replacement resets parser state. Include that generation in
@@ -480,6 +487,9 @@ class IncrementalRenderer {
         return createElement(LazyStreamdown, {
           codeHighlight: this.codeHighlight,
           components: this.components,
+          isAnimating: false,
+          mode: "static",
+          parseIncompleteMarkdown: false,
           key: renderKey,
           children: src,
         });
@@ -509,7 +519,7 @@ class IncrementalRenderer {
     const customList = node.type === "list" && src.length <= MAX_ACTIVE_PARSE_CHARS &&
       this.components?.[node.ordered ? "ol" : "ul"];
     if (!customList && depth < MAX_CONTAINER_DEPTH && isContainerBlock(node)) {
-      return this.renderContainer(text, block, node, depth, appendOnly);
+      return this.renderContainer(text, block, node, depth, appendOnly, streamingBlock);
     }
     // Leaf block: render its source slice through the exact streamdown
     // pipeline settled messages use, keyed by the absolute start offset so
@@ -517,6 +527,10 @@ class IncrementalRenderer {
     return createElement(LazyStreamdown, {
       codeHighlight: this.codeHighlight,
       components: this.components,
+      isAnimating: streamingBlock,
+      mode: streamingBlock ? "streaming" : "static",
+      parseIncompleteMarkdown: streamingBlock,
+      remend: STREAMING_REMEND_OPTIONS,
       key: renderKey,
       children: normalizeLatexDelimiters(src),
     });
@@ -533,6 +547,7 @@ class IncrementalRenderer {
     },
     depth: number,
     appendOnly: boolean,
+    streamingBlock: boolean,
   ): ReactNode {
     const children = node.children ?? [];
     const items: PositionedBlock[] = [];
@@ -560,9 +575,11 @@ class IncrementalRenderer {
     // view stays cheap; the settled full streamdown render replaces it once
     // the message completes.
     const renderedItems: ReactNode[] = [];
-    for (const item of items) {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      const itemStreaming = streamingBlock && index === items.length - 1;
       if (renderedItems.length > 0) renderedItems.push("\n");
-      renderedItems.push(this.renderBlockElement(text, item, depth + 1, appendOnly));
+      renderedItems.push(this.renderBlockElement(text, item, depth + 1, appendOnly, itemStreaming));
     }
     if (node.type === "list") {
       const ordered = node.ordered === true;
@@ -598,12 +615,14 @@ export function IncrementalMarkdown({
   codeHighlight = "shiki",
   components,
   epoch,
+  isAnimating = false,
 }: {
   text: string;
   codeHighlight?: CodeHighlightMode;
   components?: Record<string, unknown>;
   epoch?: object;
+  isAnimating?: boolean;
 }): ReactNode {
   const renderer = useMemo(() => new IncrementalRenderer(codeHighlight, components), [codeHighlight, components]);
-  return useMemo(() => renderer.render(text, epoch), [renderer, text, epoch]);
+  return useMemo(() => renderer.render(text, epoch, isAnimating), [renderer, text, epoch, isAnimating]);
 }

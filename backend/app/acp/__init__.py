@@ -20,6 +20,7 @@ from app.acp.config import (
     discover_acp_model_ids,
     discover_acp_models,
     run_isolated_subprocess,
+    upgrade_acp_capabilities,
 )
 from app.acp.context_registry import TurnContext, TurnContextRegistry
 from app.acp.mcp_server import EmbeddedMCPServer
@@ -59,9 +60,13 @@ class ACPRuntime:
         """Invalidate and tear down any cached ACP subprocess for ``chat_session_id``."""
         return self.session_pool.reset_session(chat_session_id, wait=wait)
 
-    def cancel(self, chat_session_id: str) -> None:
+    def cancel(self, chat_session_id: str, *, version_id: str | None = None) -> None:
         """Request cancellation of the active ACP prompt on ``chat_session_id``."""
-        self.session_pool.cancel(chat_session_id)
+        self.session_pool.cancel(chat_session_id, version_id=version_id)
+
+    def cancel_turn(self, chat_session_id: str, *, version_id: str | None = None) -> None:
+        """Request non-blocking cancellation of the active ACP turn on ``chat_session_id``."""
+        self.session_pool.cancel_turn(chat_session_id, version_id=version_id)
 
 
 def install_acp_runtime(

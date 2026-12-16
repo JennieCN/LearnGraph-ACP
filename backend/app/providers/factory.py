@@ -542,6 +542,11 @@ def model_provider_for_workspace(
                 model_id=resolved_model_id or "unavailable",
             )
         is_acp = provider.provider_type == "antigravity_acp"
+        if is_acp:
+            from app.acp.config import upgrade_acp_capabilities
+
+            capabilities, _ = upgrade_acp_capabilities(capabilities)
+            capabilities["provider_family"] = "antigravity_acp"
         if not provider.base_url and not is_acp:
             return UnavailableModelProvider(
                 "The enabled model provider has no base URL",

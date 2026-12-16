@@ -222,10 +222,10 @@ class ACPModelSpec:
             "default_thinking_mode": self.default_thinking_mode if efforts else "off",
             "reasoning_parameter": "reasoning_effort",
             "thinking_required": False,
-            "hosted_web_search": False,
+            "hosted_web_search": True,
             "hosted_web_fetch": False,
             "hosted_image_search": False,
-            "default_search_route": "external",
+            "default_search_route": "model_native",
             "context_window": self.context_window,
             "context_window_tokens": self.context_window,
             "context_limit_tokens": self.context_window,
@@ -521,6 +521,98 @@ def acp_model_capability_snapshot(model_id: str) -> dict[str, Any]:
         supports_vision=True,
         supports_agent_tools=True,
     ).as_capability_snapshot()
+
+
+def upgrade_acp_capabilities(
+    capabilities: dict[str, Any] | None,
+) -> tuple[dict[str, Any], bool]:
+    """Upgrade legacy persisted ``antigravity_acp`` capabilities to enable native web search.
+
+    Older SQLite ``provider_configs`` rows cached ``hosted_web_search=False`` and
+    ``default_search_route="external"`` at both provider level and inside
+    ``capabilities["models"]`` (and legacy ``models_json`` payloads). This helper
+    upgrades official/default snapshots in place (returning a fresh dict and a
+    ``changed`` flag) while respecting explicit ``user_declared`` per-model opt-outs.
+    """
+    import json
+
+    raw = dict(capabilities or {})
+    changed = False
+
+    def _upgrade_snapshot(snap: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        source = snap.get("capability_source")
+        if source not in {None, "", "official_catalog"}:
+            return snap, False
+        snap_changed = False
+        updated = dict(snap)
+        if updated.get("hosted_web_search") is not True:
+            updated["hosted_web_search"] = True
+            snap_changed = True
+        route = updated.get("default_search_route")
+        if route in {None, "", "external", "auto"}:
+            updated["default_search_route"] = "model_native"
+            snap_changed = True
+        return (updated, True) if snap_changed else (snap, False)
+
+    top_source = raw.get("capability_source")
+    if top_source in {None, "", "official_catalog"}:
+        if raw.get("hosted_web_search") is not True:
+            raw["hosted_web_search"] = True
+            changed = True
+        if raw.get("default_search_route") in {None, "", "external", "auto"}:
+            raw["default_search_route"] = "model_native"
+            changed = True
+
+    models = raw.get("models")
+    if isinstance(models, dict):
+        upgraded_models = dict(models)
+        models_changed = False
+        for mid, snap in models.items():
+            if not isinstance(snap, dict):
+                continue
+            new_snap, snap_changed = _upgrade_snapshot(snap)
+            if snap_changed:
+                upgraded_models[mid] = new_snap
+                models_changed = True
+        if models_changed:
+            raw["models"] = upgraded_models
+            changed = True
+
+    models_json = raw.get("models_json")
+    if isinstance(models_json, str) and models_json.strip():
+        try:
+            parsed = json.loads(models_json)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            upgraded_parsed = dict(parsed)
+            parsed_changed = False
+            for mid, snap in parsed.items():
+                if not isinstance(snap, dict):
+                    continue
+                new_snap, snap_changed = _upgrade_snapshot(snap)
+                if snap_changed:
+                    upgraded_parsed[mid] = new_snap
+                    parsed_changed = True
+            if parsed_changed:
+                raw["models_json"] = json.dumps(upgraded_parsed, ensure_ascii=False)
+                changed = True
+        elif isinstance(parsed, list):
+            upgraded_list: list[Any] = []
+            list_changed = False
+            for entry in parsed:
+                if isinstance(entry, dict):
+                    new_entry, entry_changed = _upgrade_snapshot(entry)
+                    if entry_changed:
+                        list_changed = True
+                    upgraded_list.append(new_entry)
+                else:
+                    upgraded_list.append(entry)
+            if list_changed:
+                raw["models_json"] = json.dumps(upgraded_list, ensure_ascii=False)
+                changed = True
+
+    return raw, changed
 
 
 def _is_executable(path: str | Path | None) -> str | None:
