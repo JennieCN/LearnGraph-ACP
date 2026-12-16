@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StreamUI } from "./stream-ui";
@@ -68,5 +68,53 @@ describe("inline graph and expanded workspace", () => {
     expect(container.querySelector('[data-graph-node="root"]')).toHaveAttribute("data-root", "true");
     fireEvent.click(screen.getByRole("button", { name: /自动布局/ }));
     expect(screen.getByLabelText("图谱缩放")).toHaveValue("1");
+  });
+
+  it("pans on fullscreen two-finger wheel, zooms on ctrl/meta wheel, guards drawer swipe, and defaults to hand-pan over nodes", async () => {
+    const { container } = render(<StreamUI data={updated} partId="graph-pan-and-quick-actions" />);
+    const scrollHost = container.querySelector(".stream-ui__graph-scroll")!;
+    expect(scrollHost).toHaveAttribute("data-drawer-swipe", "ignore");
+    expect(scrollHost).toHaveAttribute("data-ios-scroll-guard", "ignore");
+
+    // Inline quick actions exist and can expand to fullscreen
+    expect(screen.getByRole("button", { name: "适应画布" })).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "全屏查看" }));
+    expect(await screen.findByLabelText("图谱缩放")).toBeInTheDocument();
+
+    const svg = container.querySelector('.stream-ui__graph svg[role="group"]') as SVGSVGElement;
+    // Plain wheel in fullscreen pans by (-deltaX, -deltaY) without zooming
+    const panWheel = new WheelEvent("wheel", { deltaX: 25, deltaY: -40, cancelable: true });
+    act(() => {
+      svg.dispatchEvent(panWheel);
+    });
+    expect(panWheel.defaultPrevented).toBe(true);
+    expect(container.querySelector("[data-graph-camera]")?.getAttribute("transform")).toBe("translate(-25 40) scale(1)");
+
+    // Ctrl+wheel zooms instead of panning
+    const zoomWheel = new WheelEvent("wheel", { deltaY: -100, ctrlKey: true, cancelable: true });
+    act(() => {
+      svg.dispatchEvent(zoomWheel);
+    });
+    expect(zoomWheel.defaultPrevented).toBe(true);
+    const zoomedTransform = container.querySelector("[data-graph-camera]")?.getAttribute("transform") ?? "";
+    expect(Number(zoomedTransform.match(/scale\(([^)]+)/)?.[1])).toBeGreaterThan(1);
+
+    // Safari gesture events are prevented
+    const gestureStart = new Event("gesturestart", { cancelable: true });
+    svg.dispatchEvent(gestureStart);
+    expect(gestureStart.defaultPrevented).toBe(true);
+
+    // Default hand-browse mode drags the canvas when starting on a node instead of dragging the node away
+    fireEvent.click(screen.getByRole("button", { name: /自动布局/ }));
+    expect(container.querySelector(".stream-ui__graph")).toHaveAttribute("data-drag-mode", "pan");
+    const nodeEl = container.querySelector('[data-graph-node="root"]')!;
+    const initialNodeTransform = nodeEl.getAttribute("transform");
+    svg.setPointerCapture = vi.fn();
+    fireEvent.pointerDown(nodeEl, { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(svg, { button: 0, pointerId: 1, clientX: 145, clientY: 130 });
+    expect(container.querySelector("[data-graph-camera]")?.getAttribute("transform")).toBe("translate(45 30) scale(1)");
+    fireEvent.pointerUp(svg, { button: 0, pointerId: 1, clientX: 145, clientY: 130 });
+    expect(nodeEl.getAttribute("transform")).toBe(initialNodeTransform);
+    expect(container.querySelector("[data-graph-camera]")?.getAttribute("transform")).toBe("translate(45 30) scale(1)");
   });
 });

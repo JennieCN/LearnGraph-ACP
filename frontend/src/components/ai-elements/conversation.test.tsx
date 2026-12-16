@@ -171,4 +171,37 @@ describe("conversation return-to-latest button", () => {
     }
     expect(canvas.style.getPropertyValue("--chat-scroll-gutter")).toBe("0px");
   });
+
+  it("does not detach and re-attach scrollRef when controller state updates with the same scrollRef", () => {
+    const scrollRef = vi.fn();
+    const initialController: ConversationScrollController = {
+      ...controller,
+      scrollRef,
+    };
+    const view = render(
+      <Conversation controller={initialController}>
+        <ConversationContent>
+          <p>message</p>
+        </ConversationContent>
+      </Conversation>,
+    );
+    expect(scrollRef).toHaveBeenCalledTimes(1);
+    expect(scrollRef.mock.calls[0]?.[0]).toBeInstanceOf(HTMLDivElement);
+
+    // Rerender with a new controller object (e.g. mode/hasNewContent changed)
+    // that preserves the stable scrollRef callback identity.
+    const nextController: ConversationScrollController = {
+      ...initialController,
+      mode: "MANUAL_READING",
+      hasNewContent: false,
+    };
+    view.rerender(
+      <Conversation controller={nextController}>
+        <ConversationContent>
+          <p>message</p>
+        </ConversationContent>
+      </Conversation>,
+    );
+    expect(scrollRef).toHaveBeenCalledTimes(1);
+  });
 });

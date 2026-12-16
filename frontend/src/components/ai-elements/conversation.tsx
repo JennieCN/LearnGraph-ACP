@@ -80,14 +80,15 @@ export const ConversationContent = ({
   ...props
 }: ConversationContentProps) => {
   const { controller } = useConversationScrollContext();
+  const { scrollRef } = controller;
   const scrollNodeRef = useRef<HTMLDivElement | null>(null);
 
   const assignScrollRef = useCallback(
     (node: HTMLDivElement | null) => {
       scrollNodeRef.current = node;
-      controller.scrollRef(node);
+      scrollRef(node);
     },
-    [controller],
+    [scrollRef],
   );
 
   // Mirror the scroller's symmetric scrollbar gutter onto the parent canvas so

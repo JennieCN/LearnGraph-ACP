@@ -2,7 +2,7 @@ import { apiClient, ApiError, type ApiClient } from '@/api/client'
 import { authStore } from '@/api/auth-store'
 import type { Message, MessageListPage } from '@/types/sessions'
 
-export const VISIBLE_TIMELINE_POLL_MS = 2_000
+export const VISIBLE_TIMELINE_POLL_MS = 10_000
 
 /** One currently mounted timeline, bounded to the same latest page as normal history. */
 export class ConditionalSessionTimeline {

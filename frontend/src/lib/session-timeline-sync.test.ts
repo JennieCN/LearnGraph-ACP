@@ -68,7 +68,7 @@ describe('visible conversation conditional synchronization', () => {
     expect(timelinePollInterval('s', true, 'ready')).toBe(false)
     expect(timelinePollInterval('s', false, 'streaming')).toBe(false)
     expect(timelinePollInterval('s', false, 'submitted')).toBe(false)
-    expect(timelinePollInterval('s', false, 'ready')).toBe(2_000)
+    expect(timelinePollInterval('s', false, 'ready')).toBe(10_000)
   })
 
   it('restores evicted history and pagination on return while the answer is streaming', async () => {

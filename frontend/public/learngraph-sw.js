@@ -4,8 +4,8 @@
  * resources are cache-first; local caches stay enough to reopen the UI during a
  * short outage, while API data continues to use the app's own persistence.
  */
-const SHELL_CACHE = 'learngraph-shell-v10'
-const ASSET_CACHE = 'learngraph-assets-v10'
+const SHELL_CACHE = 'learngraph-shell-v11'
+const ASSET_CACHE = 'learngraph-assets-v11'
 const MAX_CACHED_ASSETS = 240
 const ROUTES = ['/', '/auth/login', '/auth/change-password']
 const CACHEABLE_STATUS = 200

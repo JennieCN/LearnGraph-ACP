@@ -122,6 +122,20 @@
   .stream-ui__graph[data-background="cool"] { --graph-background: #edf4fc; --graph-node: #fff; --graph-foreground: #213b55; --graph-edge: #526d89; --graph-border: #becfe2; }
   .stream-ui__graph[data-background="dark"] { --graph-background: #18212e; --graph-node: #243246; --graph-foreground: #f0f5ff; --graph-edge: #a2b4cc; --graph-border: #52647e; }
   .stream-ui__graph-scroll { position: relative; overflow: clip; block-size: var(--graph-height); border-radius: var(--viz-radius); background: var(--graph-background); }
+  .stream-ui__graph-quick-actions {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid color-mix(in oklab, var(--border) 85%, transparent);
+    border-radius: 8px;
+    background: color-mix(in oklab, var(--background) 94%, transparent);
+    box-shadow: 0 1px 4px rgb(15 23 42 / .08);
+  }
   .stream-ui__graph[data-expanded] { display: flex; flex-direction: column; flex: 1 0 220px; min-block-size: 0; }
   .stream-ui__graph[data-expanded] .stream-ui__graph-scroll { background: var(--viz-canvas); flex: 1; min-height: 0; }
   .stream-ui__graph[data-expanded]:not([data-background="auto"]) .stream-ui__graph-scroll { background: var(--graph-background); }
@@ -140,6 +154,9 @@
   .stream-ui__graph .stream-ui__toolbar select { max-width: 110px; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--foreground); padding: 3px 6px; }
   .stream-ui__graph .stream-ui__toolbar output { min-width: 3em; font-variant-numeric: tabular-nums; }
   .stream-ui__node { cursor: grab; touch-action: none; }
+  .stream-ui__node:active { cursor: grabbing; }
+  .stream-ui__graph[data-drag-mode="edit"] .stream-ui__node { cursor: move; }
+  .stream-ui__graph[data-drag-mode="edit"] .stream-ui__node:active { cursor: grabbing; }
   .stream-ui__node rect { fill: var(--background); stroke: var(--border); stroke-width: 1.5; }
   .stream-ui__node text { fill: var(--foreground); font-weight: 500; pointer-events: none; }
   .stream-ui__node[data-selected="true"] rect { stroke: var(--genui-accent); stroke-width: 2; fill: var(--muted); }

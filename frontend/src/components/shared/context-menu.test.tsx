@@ -130,4 +130,19 @@ describe("object context menu", () => {
     act(() => vi.advanceTimersByTime(600));
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
+
+  it("cancels long press past the 5px threshold and while an ancestor canvas is panning", () => {
+    vi.useFakeTimers();
+    const { file } = fixture();
+    touch(file, "pointerdown", { x: 40 });
+    touch(file, "pointermove", { x: 46 });
+    act(() => vi.advanceTimersByTime(600));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    file.parentElement!.setAttribute("data-panning", "true");
+    touch(file, "pointerdown", { x: 40 });
+    act(() => vi.advanceTimersByTime(600));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    file.parentElement!.removeAttribute("data-panning");
+  });
 });

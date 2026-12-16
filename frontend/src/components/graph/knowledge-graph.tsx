@@ -17,6 +17,7 @@ import {
   Controls,
   Handle,
   MiniMap,
+  PanOnScrollMode,
   Position,
   ReactFlow,
   applyNodeChanges,
@@ -33,11 +34,13 @@ import {
   Check,
   Download,
   GitFork,
+  Hand,
   LayoutDashboard,
   Link2,
   Lock,
   Minus,
   MoreHorizontal,
+  Move,
   Plus,
   RotateCcw,
   Sparkles,
@@ -501,7 +504,7 @@ const KnowledgeNodeView = memo(function KnowledgeNodeView({
   );
 });
 
-function KnowledgeTreeEdge({
+const KnowledgeTreeEdge = memo(function KnowledgeTreeEdge({
   id,
   sourceX,
   sourceY,
@@ -549,9 +552,9 @@ function KnowledgeTreeEdge({
       )}
     />
   );
-}
+});
 
-function KnowledgePlanEdge({
+const KnowledgePlanEdge = memo(function KnowledgePlanEdge({
   id,
   sourceX,
   sourceY,
@@ -572,9 +575,9 @@ function KnowledgePlanEdge({
       className={cn("knowledge-plan-edge", selected && "is-selected")}
     />
   );
-}
+});
 
-function KnowledgeCrossEdge({
+const KnowledgeCrossEdge = memo(function KnowledgeCrossEdge({
   id,
   sourceX,
   sourceY,
@@ -608,6 +611,14 @@ function KnowledgeCrossEdge({
       )}
     />
   );
+});
+
+const ZOOM_ACTIVATION_KEYS = ["Control", "Meta"];
+const PAN_ON_SCROLL_FREE: PanOnScrollMode =
+  PanOnScrollMode?.Free ?? ("free" as PanOnScrollMode);
+
+function resolveZoomLevel(value: number): "low" | "mid" | "high" {
+  return value < 0.4 ? "low" : value < 0.8 ? "mid" : "high";
 }
 
 const nodeTypes = { knowledge: KnowledgeNodeView };
@@ -629,7 +640,7 @@ export function KnowledgeGraph({
   layout = "spatial",
   maxDepth,
   rootEmphasis = false,
-  minimumZoom = layout === "tree" || compact ? 0.3 : 0.5,
+  minimumZoom = 0.1,
   maximumZoom = 1.8,
   showZoomControls = false,
   toolbarMode = "full",
@@ -668,6 +679,9 @@ export function KnowledgeGraph({
   const [flowInstance, setFlowInstance] =
     useState<ReactFlowInstance<KnowledgeNode>>();
   const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(1);
+  const zoomOutputRef = useRef<HTMLOutputElement>(null);
+  const [dragMode, setDragMode] = useState<"pan" | "edit">("pan");
   const [revealedDepth, setRevealedDepth] = useState<number>();
   const [pendingFocus, setPendingFocus] = useState<{id: string; neighbors?: boolean} | null>(null);
   useEffect(() => setRevealedDepth(undefined), [maxDepth]);
@@ -688,6 +702,38 @@ export function KnowledgeGraph({
   const suppressAutoFit = useRef(false);
   /** True once the learner pans/zooms themselves: stop re-framing on resize. */
   const userInteracted = useRef(false);
+
+  const onSelectRef = useRef(onSelect);
+  const onOpenExploreRef = useRef(onOpenExplore);
+  const onStudyRef = useRef(onStudy);
+  onSelectRef.current = onSelect;
+  onOpenExploreRef.current = onOpenExplore;
+  onStudyRef.current = onStudy;
+  const hasOnSelect = Boolean(onSelect);
+  const hasOnOpenExplore = Boolean(onOpenExplore);
+  const hasOnStudy = Boolean(onStudy);
+
+  const syncZoomOutput = useCallback((nextZoom: number) => {
+    zoomRef.current = nextZoom;
+    if (zoomOutputRef.current) {
+      zoomOutputRef.current.textContent = `${Math.round(nextZoom * 100)}%`;
+    }
+  }, []);
+
+  // Prevent macOS Safari native page pinch-zoom when interacting with the canvas.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !interactive) return;
+    const preventSafariGesture = (event: Event) => {
+      event.preventDefault();
+    };
+    canvas.addEventListener("gesturestart", preventSafariGesture, { passive: false });
+    canvas.addEventListener("gesturechange", preventSafariGesture, { passive: false });
+    return () => {
+      canvas.removeEventListener("gesturestart", preventSafariGesture);
+      canvas.removeEventListener("gesturechange", preventSafariGesture);
+    };
+  }, [interactive]);
 
   // Collapse the header toolbar into a "more" menu when the canvas itself is
   // narrow (the canvas is often narrower than the viewport, e.g. inside a
@@ -730,6 +776,7 @@ export function KnowledgeGraph({
 
   useEffect(() => {
     setView(layout);
+    setDragMode("pan");
     setPositionOverrides({});
   }, [layout]);
 
@@ -844,8 +891,9 @@ export function KnowledgeGraph({
   const collapsedIds = internalCollapsed;
 
   // Depth LOD: low / mid / high.
-  const zoomLevel: "low" | "mid" | "high" =
-    zoom < 0.4 ? "low" : zoom < 0.8 ? "mid" : "high";
+  const zoomLevel: "low" | "mid" | "high" = resolveZoomLevel(zoom);
+  const nodesCanDrag = interactive && view !== "tree" && dragMode === "edit";
+  const hasPositionOverrides = Object.keys(positionOverrides).length > 0;
 
   /**
    * Neighbourhood pass: selecting a node highlights the node, its ancestors and
@@ -989,8 +1037,9 @@ export function KnowledgeGraph({
 
   type LaidOutCacheEntry = {
     source: KnowledgeNode;
-    openExplore: KnowledgeGraphProps["onOpenExplore"];
-    study: KnowledgeGraphProps["onStudy"];
+    hasSelect: boolean;
+    hasOpenExplore: boolean;
+    hasStudy: boolean;
     built: KnowledgeNode;
   };
 
@@ -1083,15 +1132,15 @@ export function KnowledgeGraph({
             matched: matchIds ? matchIds.includes(node.id) : false,
             highlight: highlightStateOf(node.id),
             onToggleCollapse: toggleCollapse,
-            onInspect: onSelect ? () => onSelect({ ...node.data, id: node.id }) : undefined,
-            onOpenExplore: onOpenExplore || node.data.onOpenExplore ? (nodeId: string) => {
+            onInspect: hasOnSelect ? () => onSelectRef.current?.({ ...node.data, id: node.id }) : undefined,
+            onOpenExplore: hasOnOpenExplore || node.data.onOpenExplore ? (nodeId: string) => {
               const selected = { ...node.data, id: nodeId };
-              if (onOpenExplore) onOpenExplore(selected);
+              if (onOpenExploreRef.current) onOpenExploreRef.current(selected);
               else node.data.onOpenExplore?.(nodeId);
             } : undefined,
-            onStudy: onStudy || node.data.onStudy ? (nodeId: string) => {
+            onStudy: hasOnStudy || node.data.onStudy ? (nodeId: string) => {
               const selected = { ...node.data, id: nodeId };
-              if (onStudy) onStudy(selected);
+              if (onStudyRef.current) onStudyRef.current(selected);
               else node.data.onStudy?.(nodeId);
             } : undefined,
           },
@@ -1103,8 +1152,9 @@ export function KnowledgeGraph({
             centered ??
             freeLayoutPositions[node.id] ??
             node.position,
-          // Tree cards stay locked to the algorithm; free layouts stay draggable.
-          draggable: interactive && view !== "tree",
+          // Tree cards stay locked to the algorithm; free layouts default to pan-browse
+          // and only drag nodes when edit mode is explicitly enabled.
+          draggable: nodesCanDrag,
           selectable: interactive,
           style:
             view === "tree"
@@ -1116,14 +1166,15 @@ export function KnowledgeGraph({
         };
         // F1-3: keep the reference of unchanged nodes stable so React Flow's
         // memoized node wrapper skips re-render for unaffected nodes on
-        // collapse/expand; only nodes whose derived fields actually changed
-        // (or whose source/openExplore identity changed) get a new object.
+        // collapse/expand; callbacks are read through stable refs so inline
+        // parent handlers never bust this cache.
         const prior = previous.get(node.id);
         if (
           prior &&
           prior.source === node &&
-          prior.openExplore === onOpenExplore &&
-          prior.study === onStudy &&
+          prior.hasSelect === hasOnSelect &&
+          prior.hasOpenExplore === hasOnOpenExplore &&
+          prior.hasStudy === hasOnStudy &&
           sameLaidOutNode(prior.built, candidate)
         ) {
           next.set(node.id, prior);
@@ -1131,8 +1182,9 @@ export function KnowledgeGraph({
         }
         next.set(node.id, {
           source: node,
-          openExplore: onOpenExplore,
-          study: onStudy,
+          hasSelect: hasOnSelect,
+          hasOpenExplore: hasOnOpenExplore,
+          hasStudy: hasOnStudy,
           built: candidate,
         });
         return candidate;
@@ -1144,11 +1196,15 @@ export function KnowledgeGraph({
       currentId,
       freeLayoutPositions,
       grow,
+      hasOnOpenExplore,
+      hasOnSelect,
+      hasOnStudy,
       highlightStateOf,
       interactive,
       internalSelectedIds,
       layoutItemById,
       matchIds,
+      nodesCanDrag,
       positionOverrides,
       nodePositions,
       relationFeedback.targets,
@@ -1157,9 +1213,6 @@ export function KnowledgeGraph({
       structuredTree.depths,
       structuredTree.positions,
       toggleCollapse,
-      onSelect,
-      onOpenExplore,
-      onStudy,
       view,
       visibleCount,
       visibleSourceNodes,
@@ -1510,10 +1563,19 @@ export function KnowledgeGraph({
     // An explicit layout change may frame its new arrangement. Incoming
     // relations alone must leave a viewport the learner has moved untouched.
     userInteracted.current = false;
+    setDragMode("pan");
     setPositionOverrides({});
     setView(nextView);
     lastFocusedId.current = null;
   };
+
+  const resetNodePositions = useCallback(() => {
+    setPositionOverrides({});
+    if (!flowInstance) return;
+    window.requestAnimationFrame(() => {
+      fitAll();
+    });
+  }, [fitAll, flowInstance]);
 
   const zoomBy = (delta: number) => {
     if (!flowInstance) return;
@@ -1524,12 +1586,53 @@ export function KnowledgeGraph({
       maximumZoom,
     );
     void flowInstance.zoomTo(next, { duration: motionDuration(180) });
+    syncZoomOutput(next);
     setZoom(next);
   };
 
   const resetView = () => {
     fitAll();
   };
+
+  const handleMoveStart = useCallback((event: unknown) => {
+    if (event) userInteracted.current = true;
+    canvasRef.current?.setAttribute("data-panning", "true");
+  }, []);
+
+  const handleMove = useCallback(
+    (event: unknown, viewport: { zoom: number }) => {
+      if (event) userInteracted.current = true;
+      const quantized = Math.round(viewport.zoom * 100) / 100;
+      const prevLevel = resolveZoomLevel(zoomRef.current);
+      syncZoomOutput(quantized);
+      const nextLevel = resolveZoomLevel(quantized);
+      if (nextLevel !== prevLevel) {
+        setZoom(quantized);
+      }
+    },
+    [syncZoomOutput],
+  );
+
+  const handleMoveEnd = useCallback(
+    (event: unknown, viewport: { zoom: number }) => {
+      if (event) userInteracted.current = true;
+      canvasRef.current?.removeAttribute("data-panning");
+      const quantized = Math.round(viewport.zoom * 100) / 100;
+      syncZoomOutput(quantized);
+      setZoom((current) =>
+        Math.round(current * 100) === Math.round(quantized * 100)
+          ? current
+          : quantized,
+      );
+    },
+    [syncZoomOutput],
+  );
+
+  const minimapNodeColor = useCallback(
+    (node: KnowledgeNode) =>
+      internalSelectedIds.includes(node.id) ? "#111111" : "#9a9a9a",
+    [internalSelectedIds],
+  );
 
   /** Serialize the current visible graph into a standalone SVG/PNG file. */
   const exportGraph = async (format: "svg" | "png") => {
@@ -1666,6 +1769,7 @@ export function KnowledgeGraph({
         neighborhoodHighlight && "graph-canvas--highlighting",
         className,
       )}
+      data-drag-mode={view === "tree" ? "pan" : dragMode}
       data-zoom-level={zoomLevel}
       onKeyDown={handleCanvasKeyDown}
       ref={canvasRef}
@@ -1689,7 +1793,7 @@ export function KnowledgeGraph({
         )}
         {interactive && toolbarMode === "minimal" ? <div className="graph-rail-zoom pointer-events-auto flex items-center gap-1">
           <Button aria-label={translateUi("缩小图谱", "Zoom out graph")} disabled={!flowInstance || zoom <= minimumZoom + 0.01} onClick={() => zoomBy(-0.15)} size="icon-sm" variant="ghost"><ZoomOut className="size-3.5" /></Button>
-          <output aria-live="polite" className="text-xs tabular-nums">{Math.round(zoom * 100)}%</output>
+          <output ref={zoomOutputRef} aria-live="polite" className="text-xs tabular-nums">{Math.round(zoomRef.current * 100)}%</output>
           <Button aria-label={translateUi("放大图谱", "Zoom in graph")} disabled={!flowInstance || zoom >= maximumZoom - 0.01} onClick={() => zoomBy(0.15)} size="icon-sm" variant="ghost"><ZoomIn className="size-3.5" /></Button>
           <Button aria-label={translateUi("适应完整图谱", "Fit entire graph")} title={translateUi("适应完整图谱", "Fit entire graph")} disabled={!flowInstance} onClick={resetView} size="icon-sm" variant="ghost"><RotateCcw className="size-3.5" /></Button>
         </div> : null}
@@ -1729,10 +1833,11 @@ export function KnowledgeGraph({
                           {translateUi("缩放", "Zoom")}
                         </span>
                         <output
+                          ref={zoomOutputRef}
                           aria-live="polite"
                           className="min-w-10 text-right text-[10px] tabular-nums text-muted-foreground"
                         >
-                          {Math.round(zoom * 100)}%
+                          {Math.round(zoomRef.current * 100)}%
                         </output>
                       </div>
                       <div className="flex items-center gap-1 px-1.5 pb-1">
@@ -1793,6 +1898,36 @@ export function KnowledgeGraph({
                       <DropdownMenuSeparator />
                     </>
                   ) : null}
+                  {view !== "tree" ? (
+                    <>
+                      <DropdownMenuLabel>{translateUi("拖动模式", "Drag mode")}</DropdownMenuLabel>
+                      <DropdownMenuItem
+                        className="gap-2"
+                        onClick={() => setDragMode("pan")}
+                      >
+                        <span className="flex size-4 items-center justify-center">
+                          {dragMode === "pan" && <Check className="size-3.5" />}
+                        </span>
+                        {translateUi("抓手浏览（拖动画布）", "Hand browse (pan canvas)")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        className="gap-2"
+                        onClick={() => setDragMode("edit")}
+                      >
+                        <span className="flex size-4 items-center justify-center">
+                          {dragMode === "edit" && <Check className="size-3.5" />}
+                        </span>
+                        {translateUi("拖动节点（编辑位置）", "Drag nodes (edit positions)")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        disabled={!hasPositionOverrides && !flowInstance}
+                        onClick={resetNodePositions}
+                      >
+                        {translateUi("重置节点排版", "Reset node layout")}
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                    </>
+                  ) : null}
                   {hasCrossRelations ? (
                     <>
                       <DropdownMenuItem
@@ -1842,10 +1977,11 @@ export function KnowledgeGraph({
                     <ZoomOut />
                   </Button>
                   <output
+                    ref={zoomOutputRef}
                     aria-live="polite"
                     className="min-w-10 text-center text-[10px] tabular-nums text-muted-foreground"
                   >
-                    {Math.round(zoom * 100)}%
+                    {Math.round(zoomRef.current * 100)}%
                   </output>
                   <Button
                     aria-label={translateUi("放大图谱", "Zoom in graph")}
@@ -1887,6 +2023,47 @@ export function KnowledgeGraph({
                     variant={view === "flat" ? "secondary" : "ghost"}
                   >
                     <LayoutDashboard />
+                  </Button>
+                </>
+              ) : null}
+              {view !== "tree" ? (
+                <>
+                  <Button
+                    aria-label={
+                      dragMode === "edit"
+                        ? translateUi("切换为抓手浏览", "Switch to hand browse")
+                        : translateUi("切换为拖动节点", "Switch to drag nodes")
+                    }
+                    aria-pressed={dragMode === "edit"}
+                    onClick={() =>
+                      setDragMode((current) => (current === "pan" ? "edit" : "pan"))
+                    }
+                    size="sm"
+                    title={
+                      dragMode === "edit"
+                        ? translateUi("当前：拖动节点；点击切回抓手浏览", "Current: drag nodes; click for hand browse")
+                        : translateUi("当前：抓手浏览（按住卡片可拖动画布）；点击切换为拖动节点", "Current: hand browse (drag cards to pan); click to drag nodes")
+                    }
+                    variant={dragMode === "edit" ? "secondary" : "ghost"}
+                  >
+                    {dragMode === "edit" ? <Move className="size-3.5" /> : <Hand className="size-3.5" />}
+                    <span className="text-[11px]">
+                      {dragMode === "edit"
+                        ? translateUi("拖动节点", "Drag nodes")
+                        : translateUi("抓手浏览", "Hand browse")}
+                    </span>
+                  </Button>
+                  <Button
+                    aria-label={translateUi("重置节点排版", "Reset node layout")}
+                    disabled={!flowInstance && !hasPositionOverrides}
+                    onClick={resetNodePositions}
+                    size="sm"
+                    title={translateUi("清空手动拖拽偏移并重新适应画布", "Clear manual node offsets and refit canvas")}
+                    variant="ghost"
+                  >
+                    <span className="text-[11px]">
+                      {translateUi("重置节点排版", "Reset layout")}
+                    </span>
                   </Button>
                 </>
               ) : null}
@@ -1953,16 +2130,16 @@ export function KnowledgeGraph({
         }}
         maxZoom={maximumZoom}
         minZoom={minimumZoom}
+        nodeClickDistance={6}
+        nodeDragThreshold={5}
         nodes={renderedNodes}
         nodesConnectable={false}
-        nodesDraggable={interactive && view !== "tree"}
+        nodesDraggable={nodesCanDrag}
         nodeTypes={nodeTypes}
         onInit={setFlowInstance}
-        onMove={(event, viewport) => {
-          if (event) userInteracted.current = true;
-          const quantized = Math.round(viewport.zoom * 100) / 100;
-          setZoom(current => Math.round(current * 100) === Math.round(quantized * 100) ? current : quantized);
-        }}
+        onMove={handleMove}
+        onMoveEnd={handleMoveEnd}
+        onMoveStart={handleMoveStart}
         onNodeClick={handleNodeClick}
         onNodeDragStart={() => { userInteracted.current = true; }}
         onNodeDragStop={(_, node) =>
@@ -1972,14 +2149,19 @@ export function KnowledgeGraph({
           }))
         }
         onNodesChange={handleNodesChange}
+        onlyRenderVisibleElements={renderedNodes.length > 24}
+        paneClickDistance={6}
         panOnDrag={interactive}
-        // Wheel pans the canvas (map-like). Hold Ctrl/⌘ to zoom; buttons/± still zoom.
-        panOnScroll={false}
+        // Trackpad two-finger swipe pans freely like Figma / Freeform; pinch or Ctrl/⌘ + wheel zooms.
+        panOnScroll={interactive}
+        panOnScrollMode={PAN_ON_SCROLL_FREE}
+        panOnScrollSpeed={1.15}
         preventScrolling={interactive}
         proOptions={{ hideAttribution: true }}
+        zoomActivationKeyCode={ZOOM_ACTIVATION_KEYS}
         zoomOnDoubleClick={interactive}
         zoomOnPinch={interactive}
-        zoomOnScroll={interactive}
+        zoomOnScroll={false}
       >
         <Background
           // Larger, more spaced dots remain readable around 90% zoom.
@@ -1991,14 +2173,13 @@ export function KnowledgeGraph({
         {interactive && !showZoomControls && (
           <Controls position="bottom-left" showInteractive={false} />
         )}
-        {!compact && interactive && view !== "tree" && (
+        {!compact && interactive && (
           <MiniMap
             pannable
+            zoomable
             className="!rounded-xl !border !bg-card"
             maskColor="rgba(251,251,250,.72)"
-            nodeColor={(node) =>
-              internalSelectedIds.includes(node.id) ? "#111111" : "#9a9a9a"
-            }
+            nodeColor={minimapNodeColor}
           />
         )}
       </ReactFlow>

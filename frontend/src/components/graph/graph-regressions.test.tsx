@@ -4,12 +4,23 @@ import { buildKnowledgeTreeHierarchy, buildKnowledgeTreeLayout, buildSpatialLayo
 import { KnowledgeGraph, type KnowledgeNode } from './knowledge-graph'
 import type { Edge } from '@xyflow/react'
 
-const capture = vi.hoisted(() => ({props: null as any}))
+const capture = vi.hoisted(() => ({props: null as any, renderCount: 0, minimapProps: null as any}))
 vi.mock('@xyflow/react', () => ({
-  ReactFlow: (props: any) => {capture.props = props; return <div data-testid="flow" />},
-  Background: () => null, Controls: () => null, MiniMap: () => null, Handle: () => null, BaseEdge: () => null,
+  ReactFlow: (props: any) => {
+    capture.props = props
+    capture.renderCount += 1
+    capture.minimapProps = null
+    return <div data-testid="flow">{props.children}</div>
+  },
+  Background: () => null,
+  Controls: () => null,
+  MiniMap: (props: any) => { capture.minimapProps = props; return <div data-testid="minimap" /> },
+  Handle: () => null,
+  BaseEdge: () => null,
   Position: {Top: 'top', Bottom: 'bottom', Left: 'left', Right: 'right'},
-  BackgroundVariant: {Dots: 'dots'}, applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
+  PanOnScrollMode: {Free: 'free', Vertical: 'vertical', Horizontal: 'horizontal'},
+  BackgroundVariant: {Dots: 'dots'},
+  applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
 }))
 function graph(count: number, chain = false) {
   const nodes = Array.from({length: count}, (_, index) => ({id: String(index), type: 'knowledge', position: {x: 0, y: 0}, data: {label: `节点${index}`, root: index === 0}})) as KnowledgeNode[]
@@ -237,5 +248,103 @@ describe('graph rendering regression', () => {
     await waitFor(() => expect(capture.props.edges.some((edge: Edge) => edge.type === 'crossRelation')).toBe(false))
     fireEvent.click(ui.getByRole('button', { name: '显示全部跨节点关联' }))
     await waitFor(() => expect(capture.props.edges.some((edge: Edge) => edge.type === 'crossRelation')).toBe(true))
+  })
+
+  it('configures Figma-like trackpad pan/pinch, click thresholds, minZoom <= 0.1, desktop tree MiniMap, and Safari gesture guard', () => {
+    const g = graph(30)
+    const ui = render(<KnowledgeGraph {...g} layout="tree" interactive showZoomControls />)
+    expect(capture.props.panOnScroll).toBe(true)
+    expect(capture.props.panOnScrollMode).toBe('free')
+    expect(capture.props.panOnScrollSpeed).toBe(1.15)
+    expect(capture.props.zoomOnScroll).toBe(false)
+    expect(capture.props.zoomOnPinch).toBe(true)
+    expect(capture.props.zoomActivationKeyCode).toEqual(['Control', 'Meta'])
+    expect(capture.props.paneClickDistance).toBe(6)
+    expect(capture.props.nodeClickDistance).toBe(6)
+    expect(capture.props.nodeDragThreshold).toBe(5)
+    expect(capture.props.minZoom).toBeLessThanOrEqual(0.1)
+    expect(capture.props.onlyRenderVisibleElements).toBe(true)
+    expect(capture.minimapProps).toMatchObject({ pannable: true, zoomable: true })
+
+    const canvas = ui.container.querySelector('.graph-canvas')!
+    const gestureStart = new Event('gesturestart', { cancelable: true })
+    const gestureChange = new Event('gesturechange', { cancelable: true })
+    canvas.dispatchEvent(gestureStart)
+    canvas.dispatchEvent(gestureChange)
+    expect(gestureStart.defaultPrevented).toBe(true)
+    expect(gestureChange.defaultPrevented).toBe(true)
+  })
+
+  it('updates zoom output onMove without per-frame React re-renders and toggles data-panning', () => {
+    const g = graph(4)
+    const ui = render(<KnowledgeGraph {...g} layout="tree" interactive initialFit="focus" showZoomControls />)
+    const canvas = ui.container.querySelector('.graph-canvas')!
+    const rendersBeforeMove = capture.renderCount
+
+    act(() => {
+      capture.props.onMoveStart({ type: 'pointerdown' })
+    })
+    expect(canvas).toHaveAttribute('data-panning', 'true')
+
+    act(() => {
+      capture.props.onMove({ type: 'wheel' }, { x: 10, y: 20, zoom: 1.05 })
+      capture.props.onMove({ type: 'wheel' }, { x: 20, y: 40, zoom: 1.18 })
+      capture.props.onMove({ type: 'wheel' }, { x: 30, y: 60, zoom: 1.32 })
+    })
+    expect(capture.renderCount).toBe(rendersBeforeMove)
+    expect(ui.container.textContent).toContain('132%')
+
+    act(() => {
+      capture.props.onMoveEnd({ type: 'pointerup' }, { x: 30, y: 60, zoom: 1.32 })
+    })
+    expect(canvas).not.toHaveAttribute('data-panning')
+  })
+
+  it('keeps cached node references stable when parent passes fresh inline callbacks', async () => {
+    const g = graph(5)
+    const ui = render(
+      <KnowledgeGraph
+        {...g}
+        layout="tree"
+        interactive
+        onSelect={() => {}}
+        onOpenExplore={() => {}}
+        onStudy={() => {}}
+      />,
+    )
+    const initialNode = capture.props.nodes.find((node: KnowledgeNode) => node.id === '3')
+    ui.rerender(
+      <KnowledgeGraph
+        {...g}
+        layout="tree"
+        interactive
+        onSelect={() => {}}
+        onOpenExplore={() => {}}
+        onStudy={() => {}}
+      />,
+    )
+    await waitFor(() => expect(capture.props.nodes.find((node: KnowledgeNode) => node.id === '3')).toBe(initialNode))
+  })
+
+  it('defaults free layouts to hand-browse mode, toggles node drag mode, and resets manual layout', () => {
+    const g = graph(4)
+    const flow = { getZoom: () => 1, getNodes: () => capture.props.nodes, fitView: vi.fn(), setCenter: vi.fn(), fitBounds: vi.fn() }
+    const ui = render(<KnowledgeGraph {...g} layout="spatial" interactive showZoomControls />)
+    act(() => capture.props.onInit(flow))
+    const canvas = ui.container.querySelector('.graph-canvas')!
+    expect(canvas).toHaveAttribute('data-drag-mode', 'pan')
+    expect(capture.props.nodesDraggable).toBe(false)
+    expect(capture.props.nodes.every((node: KnowledgeNode) => node.draggable === false)).toBe(true)
+
+    fireEvent.click(ui.getByRole('button', { name: '切换为拖动节点' }))
+    expect(canvas).toHaveAttribute('data-drag-mode', 'edit')
+    expect(capture.props.nodesDraggable).toBe(true)
+
+    const beforePos = capture.props.nodes.find((node: KnowledgeNode) => node.id === '1')?.position
+    act(() => capture.props.onNodeDragStop({}, { ...capture.props.nodes[1], id: '1', position: { x: 777, y: 888 } }))
+    expect(capture.props.nodes.find((node: KnowledgeNode) => node.id === '1')?.position).toEqual({ x: 777, y: 888 })
+
+    fireEvent.click(ui.getByRole('button', { name: '重置节点排版' }))
+    expect(capture.props.nodes.find((node: KnowledgeNode) => node.id === '1')?.position).toEqual(beforePos)
   })
 })

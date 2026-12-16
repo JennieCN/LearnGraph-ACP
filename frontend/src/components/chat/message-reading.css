@@ -62,6 +62,12 @@
 .is-assistant [data-message-content] .answer-flow .rich-doc__layout > .rich-doc__section-title {
   margin-block: 0;
 }
+/* Skip offscreen layout/paint for settled long-answer markdown blocks (e.g.
+   dense KaTeX paragraphs/tables). Never apply while a message is streaming. */
+.is-assistant:not([data-streaming="true"]) [data-message-content] .answer-markdown-flow > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
 .is-assistant [data-message-content] .answer-flow :is(
   .answer-markdown-flow > :is(h1,h2,h3,h4):not(:first-child),
   [data-message-selectable-text] > .answer-markdown-flow:has(> :is(h1,h2,h3,h4):first-child):not(:first-child),

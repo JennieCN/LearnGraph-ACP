@@ -1,6 +1,6 @@
 import { tx as translateUi, useI18n as useUiLocale } from '@/lib/i18n'
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Background, BackgroundVariant, MiniMap, ReactFlow, ViewportPortal, type Edge, type NodeProps, type ReactFlowInstance, type Viewport } from "@xyflow/react";
+import { Background, BackgroundVariant, MiniMap, PanOnScrollMode, ReactFlow, ViewportPortal, type Edge, type NodeProps, type ReactFlowInstance, type Viewport } from "@xyflow/react";
 import { Box, Download, GitFork, LayoutDashboard, Lock, Maximize2, Minus, Plus, RotateCcw, Sparkles, ZoomIn, ZoomOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useContextMenu } from "@/components/shared/context-menu";
@@ -41,6 +41,9 @@ const MIN_ZOOM = WORKBENCH_MIN_ZOOM;
 const MODES = [{ id: "route", label: "学习路线", icon: GitFork }, { id: "relations", label: "知识关系", icon: Box }, { id: "catalog", label: "节点总览", icon: LayoutDashboard }] as const;
 const EMPTY_EDGES: Edge[] = [];
 const INITIAL_VIEWPORT = { x: 0, y: 0, zoom: 1 };
+const ZOOM_ACTIVATION_KEYS = ["Control", "Meta"];
+const PAN_ON_SCROLL_FREE: PanOnScrollMode =
+  PanOnScrollMode?.Free ?? ("free" as PanOnScrollMode);
 
 type CardLod = "far" | "compact" | "normal";
 type CardProps = {
@@ -745,6 +748,20 @@ export function WorkbenchGraph({ nodes: sourceNodes, edges = EMPTY_EDGES, planEd
   const handlePaneClick = useCallback(() => {
     setSelectedEdgeId(null);
   }, []);
+
+  useEffect(() => {
+    const element = frame.current;
+    if (!element) return;
+    const preventSafariGesture = (event: Event) => {
+      event.preventDefault();
+    };
+    element.addEventListener("gesturestart", preventSafariGesture, { passive: false });
+    element.addEventListener("gesturechange", preventSafariGesture, { passive: false });
+    return () => {
+      element.removeEventListener("gesturestart", preventSafariGesture);
+      element.removeEventListener("gesturechange", preventSafariGesture);
+    };
+  }, []);
   const zoomBy = (difference: number) => {
     if (!flow) return;
     void flow.zoomTo(Math.min(2, Math.max(MIN_ZOOM, flow.getZoom() * difference)));
@@ -801,7 +818,7 @@ export function WorkbenchGraph({ nodes: sourceNodes, edges = EMPTY_EDGES, planEd
       </div></section>)}
     </div> : <>
       {!legend && <aside className="wb-graph__legend"><GraphLegend defaultCollapsed {...legendCounts} /></aside>}
-      <ReactFlow<KnowledgeNode> className="wb-flow" nodes={renderedNodes} nodeTypes={nodeTypes} onInit={setFlow} minZoom={MIN_ZOOM} maxZoom={2} nodesDraggable nodesConnectable={false} elementsSelectable={false} panOnDrag onNodeClick={handleNodeClick} onNodeDragStart={() => setDragging(true)} onNodeDrag={handleNodeDrag} onNodeDragStop={handleNodeDragStop} onNodeMouseEnter={handleNodeMouseEnter} onNodeMouseLeave={handleNodeMouseLeave} onMove={handleMove} onMoveEnd={handleMoveEnd} onPaneClick={handlePaneClick} defaultViewport={INITIAL_VIEWPORT} proOptions={{ hideAttribution: true }}>
+      <ReactFlow<KnowledgeNode> className="wb-flow" nodes={renderedNodes} nodeTypes={nodeTypes} onInit={setFlow} minZoom={MIN_ZOOM} maxZoom={2} nodesDraggable nodesConnectable={false} elementsSelectable={false} panOnDrag panOnScroll panOnScrollMode={PAN_ON_SCROLL_FREE} panOnScrollSpeed={1.15} zoomOnScroll={false} zoomOnPinch zoomActivationKeyCode={ZOOM_ACTIVATION_KEYS} paneClickDistance={6} nodeClickDistance={6} nodeDragThreshold={5} onNodeClick={handleNodeClick} onNodeDragStart={() => setDragging(true)} onNodeDrag={handleNodeDrag} onNodeDragStop={handleNodeDragStop} onNodeMouseEnter={handleNodeMouseEnter} onNodeMouseLeave={handleNodeMouseLeave} onMove={handleMove} onMoveEnd={handleMoveEnd} onPaneClick={handlePaneClick} defaultViewport={INITIAL_VIEWPORT} proOptions={{ hideAttribution: true }}>
         <Background color="var(--wb-dot)" gap={30} size={1.4} variant={BackgroundVariant.Dots} />
         <WorkbenchViewportLayer activeFocusIds={activeFocusIds} alignmentGuides={alignmentGuides} headings={layout.headings} hoveredEdgeId={hoveredEdgeId} junctions={junctions} lod={lod} markerId={markerId} onEdgeHover={setHoveredEdgeId} onEdgeSelect={id => setSelectedEdgeId(current => (current === id ? null : id))} planEdgeIds={planEdgeIds} regions={layout.regions} routes={routes} selectedEdgeId={selectedEdgeId} />
         {clipped && <MiniMap pannable zoomable className="wb-graph__minimap" maskColor="var(--wb-minimap-mask)" nodeColor={minimapNodeColor} />}

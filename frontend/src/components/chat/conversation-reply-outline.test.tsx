@@ -134,4 +134,62 @@ describe("ConversationReplyOutline", () => {
     fireEvent.scroll(scroll);
     expect(await screen.findByRole("button", { name: "目录" })).toBe(trigger);
   });
+
+  it("never writes CSS custom properties during scroll and skips sub-0.5px resize writes", async () => {
+    let position = 0;
+    let toolbarHeight = 36;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      switch (this.dataset.testid) {
+        case "scroll": return rect(0, 610);
+        case "toolbar": return rect(0, toolbarHeight);
+        case "composer": return rect(540, 70);
+        case "甲": return rect(10 - position, 390);
+        case "乙": return rect(428 - position, 432);
+        case "短回复": return rect(888 - position, 60);
+      }
+      if (this.tagName === "H2") {
+        const first = this.textContent?.startsWith("甲");
+        const chapter = Number(this.textContent?.match(/\d/)?.[0]);
+        return rect((first ? 26 : 444) + 100 * (chapter - 1) - position, 30);
+      }
+      return rect(0, 610);
+    });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-conversation-scroll") ? 610 : 0;
+    });
+    const setPropertySpy = vi.spyOn(CSSStyleDeclaration.prototype, "setProperty");
+    render(<Chat />);
+    const scroll = screen.getByTestId("scroll");
+    Object.defineProperty(scroll, "scrollTop", { get: () => position });
+
+    // Initial mount sets both CSS vars once.
+    setPropertySpy.mockClear();
+
+    // Scroll frames must be pure reads: zero setProperty calls.
+    await act(async () => {
+      position = 80;
+      fireEvent.scroll(scroll);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      position = 360;
+      fireEvent.scroll(scroll);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    expect(setPropertySpy).not.toHaveBeenCalled();
+
+    // Sub-0.5px resize delta is ignored.
+    await act(async () => {
+      toolbarHeight = 36.3;
+      fireEvent.resize(window);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    expect(setPropertySpy).not.toHaveBeenCalled();
+
+    // Meaningful resize (> 0.5px) updates the CSS custom properties.
+    await act(async () => {
+      toolbarHeight = 44;
+      fireEvent.resize(window);
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    expect(setPropertySpy).toHaveBeenCalledWith("--outline-toolbar-bottom", "44px");
+  });
 });

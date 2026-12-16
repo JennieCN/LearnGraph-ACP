@@ -23,6 +23,8 @@ const MAX_CACHE_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_CACHE_CHARS = 2_000_000;
 const MAX_QUERY_CHARS = 1_500_000;
 const WRITE_DELAY_MS = 650;
+const IDLE_TIMEOUT_MS = 2_000;
+const FALLBACK_WRITE_DELAY_MS = 1_200;
 const SENSITIVE_KEY_PARTS =
   /(?:settings?|provider|token|secret|password|credential|authorization|api[-_]?key|private[-_]?key)/iu;
 
@@ -79,6 +81,35 @@ function storageKey(scope: string): string {
   return `${STORAGE_PREFIX}${scope}`;
 }
 
+function isPersistableQueryKey(
+  queryKey: readonly unknown[],
+  scope: CacheScope,
+): boolean {
+  const namespace = queryKey[0];
+  // Live stream overlays and paper-search UI belong only to this runtime.
+  // Durable history has its own cache; temporary drafts must not reach disk.
+  if (queryKey[2] === "live-chat-messages" || queryKey[2] === "paper-search-ui") {
+    return false;
+  }
+  if (namespace !== "workspace" && namespace !== "identity") return false;
+  if (namespace === "workspace" && queryKey[1] !== scope.workspaceId) {
+    return false;
+  }
+  if (
+    namespace === "identity" &&
+    queryKey[1] !== scope.identity &&
+    queryKey[1] !== "anonymous"
+  ) {
+    return false;
+  }
+  // Query keys are intentionally cheap to inspect here. Avoid putting a
+  // future credential-bearing endpoint into localStorage just because it was
+  // added under the normal workspace namespace.
+  return !queryKey.some(
+    (part) => typeof part === "string" && SENSITIVE_KEY_PARTS.test(part),
+  );
+}
+
 function isPersistableQuery(
   query: {
     queryKey: readonly unknown[];
@@ -89,50 +120,46 @@ function isPersistableQuery(
   if (query.state.status !== "success" || query.state.data === undefined) {
     return false;
   }
-  const namespace = query.queryKey[0];
-  // Live stream overlays and paper-search UI belong only to this runtime.
-  // Durable history has its own cache; temporary drafts must not reach disk.
-  if (query.queryKey[2] === "live-chat-messages" || query.queryKey[2] === "paper-search-ui") return false;
-  if (namespace !== "workspace" && namespace !== "identity") return false;
-  if (namespace === "workspace" && query.queryKey[1] !== scope.workspaceId) {
-    return false;
-  }
-  if (
-    namespace === "identity" &&
-    query.queryKey[1] !== scope.identity &&
-    query.queryKey[1] !== "anonymous"
-  ) {
-    return false;
-  }
-  // Query keys are intentionally cheap to inspect here. Avoid putting a
-  // future credential-bearing endpoint into localStorage just because it was
-  // added under the normal workspace namespace.
-  return !query.queryKey.some(
-    (part) => typeof part === "string" && SENSITIVE_KEY_PARTS.test(part),
-  );
+  return isPersistableQueryKey(query.queryKey, scope);
 }
 
-function trimState(state: DehydratedState): DehydratedState {
-  const queries = [...state.queries].sort(
-    (left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt,
-  );
-  const kept = [] as DehydratedState["queries"];
-  let totalChars = 64;
+type SerializedQueryCacheEntry = {
+  dataUpdatedAt: number;
+  data: unknown;
+  status: string;
+  fetchStatus: string;
+  json: string | null;
+};
 
-  for (const query of queries) {
-    let queryChars = 0;
-    try {
-      queryChars = JSON.stringify(query).length;
-    } catch {
-      continue;
-    }
-    if (queryChars > MAX_QUERY_CHARS) continue;
-    if (totalChars + queryChars > MAX_CACHE_CHARS) continue;
-    kept.push(query);
-    totalChars += queryChars;
+type PersistedSnapshotTracker = {
+  generation: number;
+  storageScope: string;
+  dataByHash: Map<string, unknown>;
+};
+
+let clearGeneration = 0;
+const serializedQueriesByClient = new WeakMap<
+  QueryClient,
+  Map<string, SerializedQueryCacheEntry>
+>();
+const persistedSnapshotsByClient = new WeakMap<
+  QueryClient,
+  PersistedSnapshotTracker
+>();
+
+function getPersistedDataMap(
+  queryClient: QueryClient,
+  scope: CacheScope,
+): Map<string, unknown> | null {
+  const tracker = persistedSnapshotsByClient.get(queryClient);
+  if (
+    !tracker ||
+    tracker.generation !== clearGeneration ||
+    tracker.storageScope !== scope.storageScope
+  ) {
+    return null;
   }
-
-  return { mutations: [], queries: kept };
+  return tracker.dataByHash;
 }
 
 const pausedPersistenceClients = new WeakSet<QueryClient>();
@@ -164,19 +191,64 @@ function persistQueryCache(queryClient: QueryClient): void {
   if (!scope || !storage) return;
 
   try {
-    const state = trimState(
-      dehydrate(queryClient, {
-        shouldDehydrateQuery: (query) => isPersistableQuery(query, scope),
-      }),
+    const dehydrated = dehydrate(queryClient, {
+      shouldDehydrateQuery: (query) => isPersistableQuery(query, scope),
+    });
+    const queries = [...dehydrated.queries].sort(
+      (left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt,
     );
-    const envelope: PersistedEnvelope = {
-      version: CACHE_VERSION,
-      savedAt: Date.now(),
-      state,
-    };
-    const serialized = JSON.stringify(envelope);
+    const previousSerialized = serializedQueriesByClient.get(queryClient);
+    const nextSerialized = new Map<string, SerializedQueryCacheEntry>();
+    const keptDataByHash = new Map<string, unknown>();
+    const keptJson: string[] = [];
+
+    const prefix = `{"version":${CACHE_VERSION},"savedAt":${Date.now()},"state":{"mutations":[],"queries":[`;
+    const suffix = `]}}`;
+    let totalChars = prefix.length + suffix.length;
+
+    for (const query of queries) {
+      const cached = previousSerialized?.get(query.queryHash);
+      let json: string | null;
+      if (
+        cached &&
+        cached.dataUpdatedAt === query.state.dataUpdatedAt &&
+        Object.is(cached.data, query.state.data) &&
+        cached.status === query.state.status &&
+        cached.fetchStatus === query.state.fetchStatus
+      ) {
+        json = cached.json;
+      } else {
+        try {
+          const encoded = JSON.stringify(query);
+          json = encoded.length <= MAX_QUERY_CHARS ? encoded : null;
+        } catch {
+          json = null;
+        }
+      }
+      nextSerialized.set(query.queryHash, {
+        dataUpdatedAt: query.state.dataUpdatedAt,
+        data: query.state.data,
+        status: query.state.status,
+        fetchStatus: query.state.fetchStatus,
+        json,
+      });
+      if (json === null) continue;
+      const addedChars = keptJson.length > 0 ? json.length + 1 : json.length;
+      if (totalChars + addedChars > MAX_CACHE_CHARS) continue;
+      keptJson.push(json);
+      keptDataByHash.set(query.queryHash, query.state.data);
+      totalChars += addedChars;
+    }
+
+    serializedQueriesByClient.set(queryClient, nextSerialized);
+    const serialized = `${prefix}${keptJson.join(",")}${suffix}`;
     if (serialized.length > MAX_CACHE_CHARS) return;
     storage.setItem(storageKey(scope.storageScope), serialized);
+    persistedSnapshotsByClient.set(queryClient, {
+      generation: clearGeneration,
+      storageScope: scope.storageScope,
+      dataByHash: keptDataByHash,
+    });
   } catch {
     // Quota errors, circular application data, and private browsing policies
     // must never make the live query client unusable.
@@ -266,6 +338,19 @@ export function hydratePersistedQueryCache(queryClient: QueryClient): void {
   }
   try {
     hydrate(queryClient, envelope.state);
+    const hydratedDataByHash = new Map<string, unknown>();
+    const cache = queryClient.getQueryCache();
+    for (const query of envelope.state.queries) {
+      const liveQuery = cache.get(query.queryHash);
+      if (liveQuery && liveQuery.state.status === "success") {
+        hydratedDataByHash.set(query.queryHash, liveQuery.state.data);
+      }
+    }
+    persistedSnapshotsByClient.set(queryClient, {
+      generation: clearGeneration,
+      storageScope: scope.storageScope,
+      dataByHash: hydratedDataByHash,
+    });
   } catch {
     // A stale schema or malformed cached value should fall back to the API.
     try {
@@ -305,39 +390,100 @@ export function startPersistedQueryCache(queryClient: QueryClient): () => void {
   if (typeof window === "undefined") return () => undefined;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let idleHandle: number | null = null;
   let stopped = false;
+  const scheduledDataByHash = new Map<string, unknown>();
 
-  const flush = () => {
+  const cancelScheduled = () => {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
+    if (
+      idleHandle !== null &&
+      typeof window.cancelIdleCallback === "function"
+    ) {
+      window.cancelIdleCallback(idleHandle);
+      idleHandle = null;
+    }
+  };
+
+  const runPersist = () => {
+    scheduledDataByHash.clear();
     if (!stopped && !pausedPersistenceClients.has(queryClient)) {
       persistQueryCache(queryClient);
     }
   };
+
+  const flush = () => {
+    cancelScheduled();
+    runPersist();
+  };
+
   const schedule = () => {
     if (stopped || pausedPersistenceClients.has(queryClient)) return;
-    if (timer !== null) clearTimeout(timer);
+    cancelScheduled();
+    if (typeof window.requestIdleCallback === "function") {
+      timer = setTimeout(() => {
+        timer = null;
+        if (stopped || pausedPersistenceClients.has(queryClient)) return;
+        idleHandle = window.requestIdleCallback(
+          () => {
+            idleHandle = null;
+            runPersist();
+          },
+          { timeout: IDLE_TIMEOUT_MS },
+        );
+      }, WRITE_DELAY_MS);
+      return;
+    }
     timer = setTimeout(() => {
       timer = null;
-      if (!pausedPersistenceClients.has(queryClient)) {
-        persistQueryCache(queryClient);
-      }
-    }, WRITE_DELAY_MS);
+      runPersist();
+    }, FALLBACK_WRITE_DELAY_MS);
   };
 
   activeFlushers.set(queryClient, flush);
   lastStartedQueryClient = queryClient;
 
   const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
-    if (event.query.queryKey[2] === "paper-search-ui") return;
-    if (
-      event.type === "added" ||
-      event.type === "updated"
-    ) {
+    if (stopped || pausedPersistenceClients.has(queryClient)) return;
+    const scope = activeScope();
+    if (!scope) return;
+
+    if (event.type === "removed") {
+      if (!isPersistableQueryKey(event.query.queryKey, scope)) return;
+      const persisted = getPersistedDataMap(queryClient, scope);
+      const hadPending = scheduledDataByHash.delete(event.query.queryHash);
+      if (persisted && !persisted.has(event.query.queryHash) && !hadPending) {
+        return;
+      }
       schedule();
+      return;
     }
+
+    if (event.type !== "updated" || event.action?.type !== "success") return;
+    if (!isPersistableQuery(event.query, scope)) return;
+
+    const hash = event.query.queryHash;
+    const nextData = event.query.state.data;
+    const persisted = getPersistedDataMap(queryClient, scope);
+    if (
+      persisted &&
+      persisted.has(hash) &&
+      Object.is(persisted.get(hash), nextData)
+    ) {
+      return;
+    }
+    if (
+      (timer !== null || idleHandle !== null) &&
+      scheduledDataByHash.has(hash) &&
+      Object.is(scheduledDataByHash.get(hash), nextData)
+    ) {
+      return;
+    }
+    scheduledDataByHash.set(hash, nextData);
+    schedule();
   });
   window.addEventListener("pagehide", flush);
   window.addEventListener("beforeunload", flush);
@@ -354,8 +500,8 @@ export function startPersistedQueryCache(queryClient: QueryClient): () => void {
     unsubscribe();
     window.removeEventListener("pagehide", flush);
     window.removeEventListener("beforeunload", flush);
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
+    cancelScheduled();
+    scheduledDataByHash.clear();
   };
 }
 
@@ -364,6 +510,7 @@ export function clearPersistedQueryCache(options?: {
   workspaceId?: string;
   all?: boolean;
 }): void {
+  clearGeneration += 1;
   const storage = getStorage();
   if (!storage) return;
 

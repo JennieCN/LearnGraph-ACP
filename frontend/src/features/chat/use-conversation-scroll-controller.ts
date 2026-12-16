@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -135,6 +136,7 @@ export function useConversationScrollController(): ConversationScrollController 
   const lastAnchorOffsetRef = useRef<number | null>(null);
   const tailSpaceRef = useRef(0);
   const layoutFrameRef = useRef<number | null>(null);
+  const adoptRafRef = useRef<number | null>(null);
   const ignoreManualUntilRef = useRef(0);
   const expectedProgrammaticTopRef = useRef<number | null>(null);
   const userTurnRef = useRef<{ messageId: string; element?: HTMLElement } | null>(null);
@@ -506,13 +508,21 @@ export function useConversationScrollController(): ConversationScrollController 
     });
   }, [updateReadingAnchor]);
 
+  const scheduleAdoptManualAnchor = useCallback(() => {
+    if (adoptRafRef.current !== null) return;
+    adoptRafRef.current = window.requestAnimationFrame(() => {
+      adoptRafRef.current = null;
+      adoptManualAnchor();
+    });
+  }, [adoptManualAnchor]);
+
   const enterManualReading = useCallback(() => {
     if (modeRef.current !== "MANUAL_READING") {
       setMode("MANUAL_READING");
       setHasNewContent(false);
     }
-    window.requestAnimationFrame(adoptManualAnchor);
-  }, [adoptManualAnchor, setMode]);
+    scheduleAdoptManualAnchor();
+  }, [scheduleAdoptManualAnchor, setMode]);
 
   const handleScroll = useCallback(() => {
     const element = scrollElementRef.current;
@@ -553,13 +563,15 @@ export function useConversationScrollController(): ConversationScrollController 
       return;
     }
     if (decision.adoptManualAnchor) {
-      window.requestAnimationFrame(adoptManualAnchor);
+      scheduleAdoptManualAnchor();
     }
-  }, [adoptManualAnchor, enterManualReading, setIsAtBottom]);
+  }, [enterManualReading, scheduleAdoptManualAnchor, setIsAtBottom]);
 
   const handleWheel = useCallback(
     (event: ReactWheelEvent<HTMLDivElement>) => {
-      if (event.deltaY < 0) enterManualReading();
+      if (event.deltaY < 0 && modeRef.current !== "MANUAL_READING") {
+        enterManualReading();
+      }
     },
     [enterManualReading],
   );
@@ -630,6 +642,10 @@ export function useConversationScrollController(): ConversationScrollController 
   );
 
   const resetConversation = useCallback(() => {
+    if (adoptRafRef.current !== null) {
+      window.cancelAnimationFrame(adoptRafRef.current);
+      adoptRafRef.current = null;
+    }
     clearTurnFloor();
     resetTailSpace();
     updateReadingAnchor(null);
@@ -642,6 +658,10 @@ export function useConversationScrollController(): ConversationScrollController 
   }, [clearTurnFloor, resetTailSpace, scheduleLayoutDecision, setIsAtBottom, setMode, updateReadingAnchor]);
 
   const returnToLatest = useCallback(() => {
+    if (adoptRafRef.current !== null) {
+      window.cancelAnimationFrame(adoptRafRef.current);
+      adoptRafRef.current = null;
+    }
     clearTurnFloor();
     // The learner asked for the true bottom: drop the reserved tail so the last
     // message sits directly above the composer again.
@@ -803,32 +823,61 @@ export function useConversationScrollController(): ConversationScrollController 
       if (layoutFrameRef.current !== null) {
         window.cancelAnimationFrame(layoutFrameRef.current);
       }
+      if (adoptRafRef.current !== null) {
+        window.cancelAnimationFrame(adoptRafRef.current);
+      }
     },
     [],
   );
 
-  return {
-    captureScrollSnapshot,
-    contentRef,
-    handleKeyDown,
-    handlePointerDown,
-    handleScroll,
-    handleTouchEnd,
-    handleTouchStart,
-    handleWheel,
-    hasCommittedAnswer,
-    hasNewContent,
-    isAtBottom,
-    mode,
-    notifyActivityUpdated,
-    notifyCommittedAnswerStarted,
-    notifyLayoutChanged,
-    notifyUserTurnStarted,
-    returnToLatest,
-    restoreScrollSnapshot,
-    scrollMessageIntoView,
-    scrollRef,
-    resetConversation,
-    tailSpace,
-  };
+  return useMemo(
+    () => ({
+      captureScrollSnapshot,
+      contentRef,
+      handleKeyDown,
+      handlePointerDown,
+      handleScroll,
+      handleTouchEnd,
+      handleTouchStart,
+      handleWheel,
+      hasCommittedAnswer,
+      hasNewContent,
+      isAtBottom,
+      mode,
+      notifyActivityUpdated,
+      notifyCommittedAnswerStarted,
+      notifyLayoutChanged,
+      notifyUserTurnStarted,
+      returnToLatest,
+      restoreScrollSnapshot,
+      scrollMessageIntoView,
+      scrollRef,
+      resetConversation,
+      tailSpace,
+    }),
+    [
+      captureScrollSnapshot,
+      contentRef,
+      handleKeyDown,
+      handlePointerDown,
+      handleScroll,
+      handleTouchEnd,
+      handleTouchStart,
+      handleWheel,
+      hasCommittedAnswer,
+      hasNewContent,
+      isAtBottom,
+      mode,
+      notifyActivityUpdated,
+      notifyCommittedAnswerStarted,
+      notifyLayoutChanged,
+      notifyUserTurnStarted,
+      returnToLatest,
+      restoreScrollSnapshot,
+      scrollMessageIntoView,
+      scrollRef,
+      resetConversation,
+      tailSpace,
+    ],
+  );
 }

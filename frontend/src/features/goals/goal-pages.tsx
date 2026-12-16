@@ -759,6 +759,7 @@ export function GraphReviewPage() {
                   compact
                   edges={reviewGraph.edges}
                   layout="tree"
+                  minimumZoom={0.1}
                   nodes={reviewGraph.nodes}
                   onSelect={(node) => setSelected(node.id)}
                   rootEmphasis

@@ -93,4 +93,50 @@ describe('learner-controlled streaming viewport', () => {
     expect(hook.result.current.hasNewContent).toBe(true)
     expect(scroller.scrollTop).toBe(300)
   })
+  it('memoizes the returned controller object and keeps scrollRef stable across state changes', () => {
+    const { hook, flush } = setup()
+    const firstController = hook.result.current
+    const firstScrollRef = firstController.scrollRef
+
+    // Re-rendering without scroll state changes returns the exact same object.
+    hook.rerender()
+    expect(hook.result.current).toBe(firstController)
+
+    // Transitioning mode changes the memoized controller object, but scrollRef stays identical.
+    act(() => { hook.result.current.handleWheel({ deltaY: -100 } as WheelEvent<HTMLDivElement>) })
+    flush()
+    expect(hook.result.current.mode).toBe('MANUAL_READING')
+    expect(hook.result.current.scrollRef).toBe(firstScrollRef)
+  })
+  it('deduplicates adoptManualAnchor to one rAF and skips wheel re-entry in MANUAL_READING', () => {
+    const { hook, scroller, flush } = setup()
+    const rafSpy = vi.mocked(window.requestAnimationFrame)
+
+    // Enter MANUAL_READING via upward wheel.
+    rafSpy.mockClear()
+    act(() => { hook.result.current.handleWheel({ deltaY: -80 } as WheelEvent<HTMLDivElement>) })
+    expect(hook.result.current.mode).toBe('MANUAL_READING')
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+
+    // Additional upward wheel ticks while already in MANUAL_READING must not schedule extra rAFs.
+    act(() => {
+      hook.result.current.handleWheel({ deltaY: -80 } as WheelEvent<HTMLDivElement>)
+      hook.result.current.handleWheel({ deltaY: -80 } as WheelEvent<HTMLDivElement>)
+    })
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+    flush()
+
+    // Multiple scroll events within the same frame coalesce adoptManualAnchor into one rAF.
+    rafSpy.mockClear()
+    act(() => {
+      scroller.scrollTop = 1200
+      hook.result.current.handleScroll()
+      scroller.scrollTop = 1100
+      hook.result.current.handleScroll()
+      scroller.scrollTop = 1000
+      hook.result.current.handleScroll()
+    })
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+    flush()
+  })
 })

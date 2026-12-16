@@ -71,6 +71,14 @@ html.is-native-app .chat-canvas-page {
   box-sizing: border-box;
 }
 
+/* Isolate layout and paint of settled offscreen messages so browsers (including
+   Safari 18+) skip thousands of offscreen KaTeX/Markdown nodes during scroll
+   and composer typing. Active streaming/editing rows stay uncontained. */
+.chat-canvas-page .chat-messages-content > .chat-message-mount[data-settled="true"] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
 /* User message bubbles stay content-sized and right-aligned to the rail edge;
    only edit mode expands to fill the rail. */
 .chat-canvas-page .chat-messages-content .is-user > [data-message-content] {

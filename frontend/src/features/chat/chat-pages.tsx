@@ -39,7 +39,7 @@ import { ChatGoalPanel, chatGoalIsActive, chatGoalKey, useChatGoal } from "./cha
 import { useMobileChatViewport } from "./use-mobile-chat-viewport";
 import "./mobile-chat-layout.css";
 import { useLiveChatMessages } from "./use-live-chat-messages";
-import { useComposerField, promoteComposerScope } from "./composer-session-state";
+import { flushComposerState, useComposerField, promoteComposerScope } from "./composer-session-state";
 import {
   syncComposerTextareaHeight,
   type ComposerCollapsedMetrics,
@@ -2172,12 +2172,15 @@ function LazyMessageMount({
   eager = false,
   messageId,
   minHeight = 96,
+  settled = true,
 }: {
   children: ReactNode;
   eager?: boolean;
   /** 稳定行标识：懒挂载卸载子内容后，宿主仍留在 DOM 中，可继续充当阅读锚点。 */
   messageId?: string;
   minHeight?: number;
+  /** 已完成的静态消息启用 content-visibility: auto 隔离屏外布局与绘制；流式/编辑态不启用。 */
+  settled?: boolean;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(eager);
@@ -2230,6 +2233,7 @@ function LazyMessageMount({
       ref={hostRef}
       className="chat-message-mount"
       data-message-mount-id={messageId}
+      data-settled={settled ? "true" : undefined}
       style={
         visible
           ? undefined
@@ -2354,12 +2358,24 @@ function AssistantMessageInner({
   // With the final-answer boundary we cut exactly once: everything before it
   // stays inside the chain in raw stream order, the final answer renders
   // outside. While streaming without a boundary everything lives in the chain.
-  const displaySegments = groupPartsForDisplay(shown.parts, {
-    boundary: finalAnswerStarted,
-    live: shown.status === "streaming",
-  });
+  const isMessageStreaming = shown.status === "streaming";
+  const displaySegments = useMemo(
+    () =>
+      groupPartsForDisplay(shown.parts, {
+        boundary: finalAnswerStarted,
+        live: isMessageStreaming,
+      }),
+    [shown.parts, finalAnswerStarted, isMessageStreaming],
+  );
   // Budget approval needs a clickable card outside the collapsed thinking fold.
-  const fullText = messageCopyText(shown.parts, shown.content);
+  const fullText = useMemo(
+    () => messageCopyText(shown.parts, shown.content),
+    [shown.parts, shown.content],
+  );
+  const totalToolCallCount = useMemo(
+    () => toolCallCount(orderedParts),
+    [orderedParts],
+  );
     const renderPart = (part: MessagePart) => {
     const rendered = (
     <ChatStreamPartRenderer
@@ -2570,7 +2586,7 @@ function AssistantMessageInner({
                     : shown.created_at
                 }
                 thinkingDurationMs={finalAnswerStarted?.thinkingDurationMs}
-                toolCallCount={toolCallCount(orderedParts)}
+                toolCallCount={totalToolCallCount}
               />
             </div>
           ))}
@@ -4907,7 +4923,7 @@ export function ChatCanvasPage() {
     activeCommittedAnswerTurnId,
     notifyCommittedAnswerStarted,
   ]);
-  const conversationJumpItems = useMemo(() => {
+  const conversationJumpBaseItems = useMemo(() => {
     const activeSession = (sessions.data ?? []).find(
       (session) => session.id === sessionId,
     );
@@ -4934,19 +4950,39 @@ export function ChatCanvasPage() {
           branchSourceIds.has(message.id) ||
           (Boolean(activeSession?.parent_session_id) &&
             message.id === firstLocalUserId),
-        active: message.id === activeConversationQuestionId,
       }));
-  }, [activeConversationQuestionId, messages, sessionId, sessions.data, uiLocale()]);
+  }, [messages, sessionId, sessions.data, uiLocale()]);
+  const conversationJumpItems = useMemo(
+    () =>
+      conversationJumpBaseItems.map((item) => ({
+        ...item,
+        active: item.id === activeConversationQuestionId,
+      })),
+    [activeConversationQuestionId, conversationJumpBaseItems],
+  );
+  const activeConversationQuestionIdRef = useRef<string | null>(
+    activeConversationQuestionId,
+  );
+  activeConversationQuestionIdRef.current = activeConversationQuestionId;
   useEffect(() => {
-    if (!conversationJumpItems.length) {
-      setActiveConversationQuestionId(null);
+    if (!conversationJumpBaseItems.length) {
+      if (activeConversationQuestionIdRef.current !== null) {
+        activeConversationQuestionIdRef.current = null;
+        setActiveConversationQuestionId(null);
+      }
       return;
     }
+    const scroller =
+      chatCanvasRef.current?.querySelector<HTMLElement>(
+        "[data-conversation-scroll]",
+      ) ?? null;
+    let rafId = 0;
     const updateActiveQuestion = () => {
+      rafId = 0;
       const anchor = Math.min(window.innerHeight * 0.42, 320);
-      let closest = conversationJumpItems[0]!;
+      let closest = conversationJumpBaseItems[0]!;
       let closestDistance = Number.POSITIVE_INFINITY;
-      for (const item of conversationJumpItems) {
+      for (const item of conversationJumpBaseItems) {
         const element = document.getElementById(`conversation-jump-${item.id}`);
         if (!element) continue;
         const distance = Math.abs(element.getBoundingClientRect().top - anchor);
@@ -4955,18 +4991,24 @@ export function ChatCanvasPage() {
           closestDistance = distance;
         }
       }
-      setActiveConversationQuestionId((current) =>
-        current === closest.id ? current : closest.id,
-      );
+      if (activeConversationQuestionIdRef.current !== closest.id) {
+        activeConversationQuestionIdRef.current = closest.id;
+        setActiveConversationQuestionId(closest.id);
+      }
+    };
+    const scheduleUpdate = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(updateActiveQuestion);
     };
     updateActiveQuestion();
-    window.addEventListener("scroll", updateActiveQuestion, true);
-    window.addEventListener("resize", updateActiveQuestion);
+    scroller?.addEventListener("scroll", scheduleUpdate, { passive: true });
+    window.addEventListener("resize", scheduleUpdate, { passive: true });
     return () => {
-      window.removeEventListener("scroll", updateActiveQuestion, true);
-      window.removeEventListener("resize", updateActiveQuestion);
+      scroller?.removeEventListener("scroll", scheduleUpdate);
+      window.removeEventListener("resize", scheduleUpdate);
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
     };
-  }, [conversationJumpItems]);
+  }, [conversationJumpBaseItems, sessionId]);
 
   useEffect(() => {
     // Promote sandbox_auth_required status parts into an authorization dialog.
@@ -6425,6 +6467,7 @@ export function ChatCanvasPage() {
         setLocalMessages([]);
         setPendingFiles([]);
         setComposerText("");
+        flushComposerState(conversationResetKey);
         // Goal published: this session's setup is done, so it must not
         // auto-restore goal mode or its capture draft on later visits.
         clearSessionGoalMode(workspaceId, sessionId);
@@ -6448,6 +6491,7 @@ export function ChatCanvasPage() {
       rememberCreatedSession,
       sessionId,
       workspaceId,
+      conversationResetKey,
      setPendingFiles, setComposerText, uiLocale()],
   );
   const goalFlow = useGoalSetupFlow({
@@ -8026,6 +8070,7 @@ export function ChatCanvasPage() {
         });
         setLongPaste(current => current === effectiveLongPaste ? null : current);
         setGenerationMode(current => current === effectiveGenerationMode ? "text" : current);
+        flushComposerState(conversationResetKey);
         if (clearedText) {
           if (goalMode) clearSessionGoalDraft(workspaceId, sessionId);
           if (submittedTrimmed.length > 0) {
@@ -11167,22 +11212,75 @@ ${detail.text!.trim()}` : detail.text!.trim(),
     setRetryHistoricalConfig(null);
     retry.mutate(variables);
   };
-  const handleComposerModeChange = (mode: ResponseMode) => {
-    setGenerationMode("text");
-    setResponseMode(mode);
-    if (mode === "fast") {
-      setThinkingMode("off");
-    } else {
-      setThinkingMode((current) =>
-        current !== "off" && thinkingModes.includes(current)
-          ? current
-          : thinkingModes.includes("medium") ? "medium" : thinkingModes[0] ?? "off",
-      );
-      if (hasAuthorizedAgentSearchProvider) {
-        setSearchRoute((current) => (current === "disabled" ? "auto" : current));
+  const handleComposerModeChange = useCallback(
+    (mode: ResponseMode) => {
+      setGenerationMode("text");
+      setResponseMode(mode);
+      if (mode === "fast") {
+        setThinkingMode("off");
+      } else {
+        setThinkingMode((current) =>
+          current !== "off" && thinkingModes.includes(current)
+            ? current
+            : thinkingModes.includes("medium")
+              ? "medium"
+              : thinkingModes[0] ?? "off",
+        );
+        if (hasAuthorizedAgentSearchProvider) {
+          setSearchRoute((current) =>
+            current === "disabled" ? "auto" : current,
+          );
+        }
       }
-    }
-  };
+    },
+    [hasAuthorizedAgentSearchProvider, setGenerationMode, thinkingModes],
+  );
+  const discoveredModelsRef = useRef(discoveredModels);
+  discoveredModelsRef.current = discoveredModels;
+  const activeModelProviderId = activeModelProvider?.id ?? "";
+  const discoveredModelsError = Boolean(discoveredModels?.isError);
+  const nativeModelSettingsValue = useMemo(
+    () => ({
+      groups: textModelGroups,
+      providerId: activeModelProviderId,
+      modelId: selectedModelId,
+      responseMode,
+      thinkingMode: effectiveThinkingMode,
+      thinkingModes,
+      supportsAgent: supportsAgentMode,
+      thinkingRequired,
+      modelError: discoveredModelsError,
+      onModelChange: (providerId: string, modelId: string) => {
+        setGenerationMode("text");
+        setSelectedProviderId(providerId);
+        setSelectedModelId(modelId);
+        syncImChannelModel(providerId, modelId);
+      },
+      onModeChange: handleComposerModeChange,
+      onThinkingChange: (mode: ThinkingMode) => {
+        setGenerationMode("text");
+        setThinkingMode(mode);
+      },
+      onManageModels: () => navigate(`/w/${workspaceId}/settings/providers`),
+      onRefreshModels: () => void discoveredModelsRef.current?.refetch(),
+    }),
+    [
+      activeModelProviderId,
+      discoveredModelsError,
+      effectiveThinkingMode,
+      handleComposerModeChange,
+      navigate,
+      responseMode,
+      selectedModelId,
+      setGenerationMode,
+      supportsAgentMode,
+      syncImChannelModel,
+      textModelGroups,
+      thinkingModes,
+      thinkingRequired,
+      workspaceId,
+    ],
+  );
   const submitDirectRetry = () => {
     if (!retryHistoricalConfig) return;
     submitRetryWithConfig(retryHistoricalConfig);
@@ -11281,27 +11379,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
           sessionId={sessionId}
           workspaceId={workspaceId}
         >
-        <NativeModelSettingsContext.Provider value={{
-          groups: textModelGroups,
-          providerId: activeModelProvider?.id ?? "",
-          modelId: selectedModelId,
-          responseMode,
-          thinkingMode: effectiveThinkingMode,
-          thinkingModes,
-          supportsAgent: supportsAgentMode,
-          thinkingRequired,
-          modelError: Boolean(discoveredModels?.isError),
-          onModelChange: (providerId, modelId) => {
-            setGenerationMode("text");
-            setSelectedProviderId(providerId);
-            setSelectedModelId(modelId);
-            syncImChannelModel(providerId, modelId);
-          },
-          onModeChange: handleComposerModeChange,
-          onThinkingChange: (mode) => { setGenerationMode("text"); setThinkingMode(mode); },
-          onManageModels: () => navigate(`/w/${workspaceId}/settings/providers`),
-          onRefreshModels: () => void discoveredModels?.refetch(),
-        }}>
+        <NativeModelSettingsContext.Provider value={nativeModelSettingsValue}>
         <ConversationContent
           className="chat-messages-content chat-outline-lane gap-7 px-0 py-6 sm:py-7"
           onMouseUp={() => {
@@ -11413,15 +11491,20 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 const imageAnswer = message.parts.some(
                   (part) => part.type === "image",
                 );
-                // Always mount the latest few turns (composer context) and the
-                // in-flight answer; older history mounts only near the viewport.
+                // Keep the latest 16 messages mounted and let `content-visibility: auto`
+                // isolate offscreen KaTeX/Markdown layout & paint instead of tearing
+                // down and synchronously re-parsing recent review turns on scroll.
                 // User messages stay eager so conversation-jump anchors remain
                 // addressable for the left question rail.
+                const isMessageInFlight =
+                  message.status === "streaming" ||
+                  message.status === "pending";
+                const isMessageSettled =
+                  !isMessageInFlight && editingMessageId !== message.id;
                 const eagerMount =
                   message.role === "user" ||
-                  messageIndex >= visibleMessages.length - 6 ||
-                  message.status === "streaming" ||
-                  message.status === "pending" ||
+                  messageIndex >= visibleRows.length - 16 ||
+                  isMessageInFlight ||
                   row.tasks.some(task => Boolean(task.focusId) || task.playbackStatus === "speaking") ||
                   editingMessageId === message.id;
                 if (message.role === "user")
@@ -11431,6 +11514,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                       key={rowKey}
                       messageId={message.id}
                       minHeight={72}
+                      settled={isMessageSettled}
                     >
                       <UserMessage
                         disabled={
@@ -11488,6 +11572,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                     key={rowKey}
                     messageId={message.id}
                     minHeight={140}
+                    settled={isMessageSettled}
                   >
                     <AssistantMessage
                       thinkingChainDefaultOpen={thinkingChainDefaultOpen}

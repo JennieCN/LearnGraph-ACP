@@ -2735,6 +2735,7 @@ export function GraphWorkspacePage() {
                     initialFocusId={openingNodeId}
                     layout="tree"
                     matchIds={searchMatchIds}
+                    minimumZoom={0.1}
                     multiple={multiSelect}
                     nodes={filteredWorkbenchGraph.nodes}
                     maxDepth={effectiveDepthLimit}
@@ -4070,7 +4071,7 @@ export function CapabilityGraphPage() {
           layout="tree"
           maxDepth={depthLimit}
           maximumZoom={3}
-          minimumZoom={0.2}
+          minimumZoom={0.1}
           nodes={capabilityNodes}
           onSelect={(node) => setSelectedId(node.id)}
           rootEmphasis

@@ -28,6 +28,7 @@ vi.mock("@xyflow/react", () => ({
   </div>,
   Background: () => null, Controls: () => null, MiniMap: () => null, Handle: () => null, BaseEdge: () => null,
   Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" }, BackgroundVariant: { Dots: "dots" },
+  PanOnScrollMode: { Free: "free", Vertical: "vertical", Horizontal: "horizontal" },
   applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
 }));
 

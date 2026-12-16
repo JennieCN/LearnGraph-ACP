@@ -1,8 +1,19 @@
 import { act, renderHook } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
-import { promoteComposerScope, readComposerField, useComposerField, writeComposerField } from './composer-session-state'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  COMPOSER_PERSIST_DEBOUNCE_MS,
+  flushComposerState,
+  promoteComposerScope,
+  readComposerField,
+  useComposerField,
+  writeComposerField,
+} from './composer-session-state'
 
 const scope = () => `draft-test:${crypto.randomUUID()}`
+afterEach(() => {
+  flushComposerState()
+  vi.useRealTimers()
+})
 describe('session-owned composer state', () => {
   it.each([
     ['files', null, []],
@@ -43,16 +54,61 @@ describe('session-owned composer state', () => {
     expect(readComposerField(owner, 'text', '')).toBe('旧版有效草稿')
     expect(readComposerField(owner, 'files', [])).toEqual([])
   })
-  it('saves the very last keystroke synchronously before switching sessions', () => {
+  it('updates memory synchronously on keystrokes, debounces disk writes, and flushes immediately on demand or pagehide', () => {
+    vi.useFakeTimers()
     const a = scope(), b = scope()
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
     const hook = renderHook(({ owner }) => useComposerField(owner, 'text', ''), { initialProps: { owner: a } })
+
+    act(() => hook.result.current[1]('第'))
+    act(() => hook.result.current[1]('第一'))
     act(() => hook.result.current[1]('最后一个字'))
-    expect(JSON.parse(localStorage.getItem('lg:composer-state:v2:' + a)!).fields.text).toBe('最后一个字')
+
+    // In-memory state is updated synchronously (0ms UI latency) without blocking typing on localStorage.
+    expect(hook.result.current[0]).toBe('最后一个字')
+    expect(setItemSpy).not.toHaveBeenCalled()
+
+    // Switching sessions preserves the in-memory draft immediately.
     hook.rerender({ owner: b })
     expect(hook.result.current[0]).toBe('')
     act(() => hook.result.current[1]('B 草稿'))
     hook.rerender({ owner: a })
     expect(hook.result.current[0]).toBe('最后一个字')
+
+    // After debounce elapses, each scope coalesced all keystrokes into a single write.
+    vi.advanceTimersByTime(COMPOSER_PERSIST_DEBOUNCE_MS)
+    expect(JSON.parse(localStorage.getItem('lg:composer-state:v2:' + a)!).fields.text).toBe('最后一个字')
+    expect(JSON.parse(localStorage.getItem('lg:composer-state:v2:' + b)!).fields.text).toBe('B 草稿')
+    expect(setItemSpy).toHaveBeenCalledTimes(2)
+
+    // Explicit flush writes synchronously before debounce and cancels the timer.
+    setItemSpy.mockClear()
+    act(() => hook.result.current[1](''))
+    expect(setItemSpy).not.toHaveBeenCalled()
+    flushComposerState(a)
+    expect(setItemSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(localStorage.getItem('lg:composer-state:v2:' + a)!).fields.text).toBe('')
+    vi.advanceTimersByTime(COMPOSER_PERSIST_DEBOUNCE_MS * 2)
+    expect(setItemSpy).toHaveBeenCalledTimes(1)
+
+    // pagehide and visibilitychange=hidden flush pending drafts immediately.
+    setItemSpy.mockClear()
+    act(() => hook.result.current[1]('切后台前草稿'))
+    expect(setItemSpy).not.toHaveBeenCalled()
+    window.dispatchEvent(new Event('pagehide'))
+    expect(setItemSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(localStorage.getItem('lg:composer-state:v2:' + a)!).fields.text).toBe('切后台前草稿')
+
+    setItemSpy.mockClear()
+    act(() => hook.result.current[1]('隐藏标签页草稿'))
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    try {
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(setItemSpy).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(localStorage.getItem('lg:composer-state:v2:' + a)!).fields.text).toBe('隐藏标签页草稿')
+    } finally {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    }
   })
   it('binds delayed setters to their immutable owner', () => {
     const a = scope(), b = scope()
@@ -68,6 +124,7 @@ describe('session-owned composer state', () => {
     const owner = scope()
     const old = renderHook(() => useComposerField<string[]>(owner, 'stickers', []))
     act(() => old.result.current[1](['old sticker']))
+    flushComposerState(owner)
     const delayedOldSetter = old.result.current[1]
     old.unmount()
     localStorage.removeItem('lg:composer-state:v2:' + owner)

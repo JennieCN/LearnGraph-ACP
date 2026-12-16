@@ -7,6 +7,30 @@ const records = new Map<string, DraftRecord>()
 const listeners = new Map<string, Set<() => void>>()
 let database: Promise<IDBDatabase | null> | undefined
 const STORAGE_PREFIX = 'lg:composer-state:v2:'
+export const COMPOSER_PERSIST_DEBOUNCE_MS = 350
+const pendingPersistTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const pendingPersistRecords = new Map<string, DraftRecord>()
+let lifecycleFlushInstalled = false
+
+function cancelPendingPersist(scope: string): void {
+  const timer = pendingPersistTimers.get(scope)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    pendingPersistTimers.delete(scope)
+  }
+  pendingPersistRecords.delete(scope)
+}
+
+function ensureLifecycleFlushListeners(): void {
+  if (lifecycleFlushInstalled || typeof window === 'undefined') return
+  lifecycleFlushInstalled = true
+  window.addEventListener('pagehide', () => flushComposerState())
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushComposerState()
+    })
+  }
+}
 
 function isFieldRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -92,6 +116,7 @@ function getRecord(scope: string): DraftRecord {
     let removed = false
     try { removed = existing.persisted && localStorage.getItem(STORAGE_PREFIX + scope) === null } catch { /* private mode */ }
     if (!removed) return existing
+    cancelPendingPersist(scope)
     revokeRemovedBlobUrls(existing.fields, undefined)
     records.delete(scope)
   }
@@ -171,6 +196,41 @@ function persist(scope: string, record: DraftRecord) {
   })
 }
 
+function schedulePersist(scope: string, record: DraftRecord): void {
+  ensureLifecycleFlushListeners()
+  const existingTimer = pendingPersistTimers.get(scope)
+  if (existingTimer !== undefined) clearTimeout(existingTimer)
+  pendingPersistRecords.set(scope, record)
+  const timer = setTimeout(() => {
+    pendingPersistTimers.delete(scope)
+    const pending = pendingPersistRecords.get(scope)
+    pendingPersistRecords.delete(scope)
+    if (pending && records.get(scope) === pending) {
+      persist(scope, pending)
+    }
+  }, COMPOSER_PERSIST_DEBOUNCE_MS)
+  pendingPersistTimers.set(scope, timer)
+}
+
+/** Flush any debounced composer draft writes synchronously (e.g. on pagehide or submit clear). */
+export function flushComposerState(scope?: string): void {
+  if (scope !== undefined) {
+    const pending = pendingPersistRecords.get(scope)
+    cancelPendingPersist(scope)
+    if (pending && records.get(scope) === pending) {
+      persist(scope, pending)
+    }
+    return
+  }
+  const entries = Array.from(pendingPersistRecords.entries())
+  for (const [pendingScope, pendingRecord] of entries) {
+    cancelPendingPersist(pendingScope)
+    if (records.get(pendingScope) === pendingRecord) {
+      persist(pendingScope, pendingRecord)
+    }
+  }
+}
+
 export function readComposerField<T>(scope: string, field: string, initial: T): T {
   const record = getRecord(scope)
   if (!Object.hasOwn(record.fields, field) || !matchesFieldShape(field, record.fields[field], initial)) {
@@ -190,7 +250,7 @@ export function writeComposerField<T>(scope: string, field: string, update: SetS
   record.fields = { ...record.fields, [field]: next }
   record.changed.add(field)
   record.updatedAt = Math.max(Date.now(), record.updatedAt + 1)
-  persist(scope, record)
+  schedulePersist(scope, record)
   emit(scope)
 }
 
@@ -224,10 +284,10 @@ export function promoteComposerScope(from: string, to: string, sessionId: string
   for (const key of Object.keys(promotedFields)) {
     target.changed.add(key)
   }
-  target.updatedAt = Math.max(Date.now(), target.updatedAt + 1); persist(to, target); emit(to)
+  target.updatedAt = Math.max(Date.now(), target.updatedAt + 1); cancelPendingPersist(to); persist(to, target); emit(to)
   source.fields = {}
   for (const key of ['text', 'files', 'pendingFiles', 'stickers', 'longPaste', 'queue']) {
     source.changed.add(key)
   }
-  source.updatedAt = Math.max(Date.now(), source.updatedAt + 1); persist(from, source); emit(from)
+  source.updatedAt = Math.max(Date.now(), source.updatedAt + 1); cancelPendingPersist(from); persist(from, source); emit(from)
 }

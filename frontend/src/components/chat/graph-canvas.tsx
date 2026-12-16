@@ -1,6 +1,7 @@
 import { useI18n as useUiLocale } from '@/lib/i18n'
 import { tx as translateUi } from '@/lib/i18n'
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import { Hand, Maximize2, Move, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { UISnapshot } from "@/lib/stream-ui";
@@ -25,6 +26,8 @@ export function GraphCanvas({ snapshot: s, selected, onSelect, expanded = false 
   const [, setCustomized] = useStreamUIState<boolean>("canvas_customized", false);
   const mode = layoutChoice ?? s.props.graph_layout ?? "flow";
   const [frozenBounds, setFrozenBounds] = useState<Bounds | null>(null);
+  const frozenBoundsRef = useRef<Bounds | null>(null);
+  const [dragMode, setDragMode] = useState<"pan" | "edit">("pan");
   const container = useRef<HTMLDivElement>(null);
   const [direction, setDirection] = useState<"LR" | "TB">("LR");
   const [width, setWidth] = useState(0);
@@ -39,7 +42,7 @@ export function GraphCanvas({ snapshot: s, selected, onSelect, expanded = false 
     return () => observer.disconnect();
   }, [expanded]);
   useEffect(() => {
-    if (!width || expanded || frozenBounds) return;
+    if (!width || expanded || frozenBounds || frozenBoundsRef.current) return;
     const points = s.nodes.map(n => horizontal.positions[n.id].x);
     const span = Math.max(0, ...points) - Math.min(0, ...points) + GRAPH_NODE_WIDTH;
     setDirection(width < Math.min(620, span * (mode === "mindmap" ? .63 : .55)) ? "TB" : "LR");
@@ -66,7 +69,7 @@ export function GraphCanvas({ snapshot: s, selected, onSelect, expanded = false 
   const previousGeometry = useRef(`${direction}:${mode}`);
   camera.current = { zoom, pan };
   const active = useRef(new Map<number, Point>());
-  const drag = useRef<{ node: string | null; start: Point; position: Point; moved: boolean } | null>(null);
+  const drag = useRef<{ node: string | null; clickedNode: string | null; start: Point; position: Point; moved: boolean } | null>(null);
   const marker = useId().replace(/:/g, "");
   useEffect(() => () => {
     if (dragFrameRef.current) cancelAnimationFrame(dragFrameRef.current);
@@ -90,28 +93,59 @@ export function GraphCanvas({ snapshot: s, selected, onSelect, expanded = false 
     const geometry = `${direction}:${mode}`;
     if (previousGeometry.current === geometry) return;
     previousGeometry.current = geometry;
+    frozenBoundsRef.current = null;
     setPositions({}); setFrozenBounds(null); updateCamera(1, {x: 0, y: 0});
     // A new orientation has a new coordinate system. Reset only its geometry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [direction, mode]);
+  const freezeBounds = () => {
+    const next = frozenBoundsRef.current ?? bounds;
+    frozenBoundsRef.current = next;
+    setFrozenBounds((current) => current ?? next);
+  };
   const zoomAt = (next: number, anchor: Point) => {
     const current = camera.current, z = clampZoom(next), ratio = z / current.zoom;
+    const nextPan = {x: anchor.x - (anchor.x - current.pan.x) * ratio, y: anchor.y - (anchor.y - current.pan.y) * ratio};
     setCustomized(true);
-    updateCamera(z, {x: anchor.x - (anchor.x - current.pan.x) * ratio, y: anchor.y - (anchor.y - current.pan.y) * ratio});
+    applyCameraDom(z, nextPan);
+    updateCamera(z, nextPan);
   };
-  // Zoom on trackpad pinch / Ctrl+wheel, or any wheel in fullscreen; leave
-  // ordinary inline scrolling to the surrounding conversation scroller.
+  // Trackpad pinch / Ctrl+⌘ wheel zooms; in fullscreen, plain two-finger scroll pans freely;
+  // inline plain wheel continues scrolling the surrounding conversation.
   const wheelHandler = useRef<(e: WheelEvent) => void>(() => {});
   wheelHandler.current = event => {
-    if (!expanded && !event.ctrlKey && !event.metaKey) return;
-    event.preventDefault(); setFrozenBounds(bounds);
-    zoomAt(camera.current.zoom * Math.exp(-Math.max(-100, Math.min(100, event.deltaY)) * .004), screenPoint(event.clientX, event.clientY));
+    const isZoomGesture = event.ctrlKey || event.metaKey;
+    if (!expanded && !isZoomGesture) return;
+    event.preventDefault();
+    freezeBounds();
+    if (isZoomGesture) {
+      zoomAt(camera.current.zoom * Math.exp(-Math.max(-100, Math.min(100, event.deltaY)) * .004), screenPoint(event.clientX, event.clientY));
+      return;
+    }
+    const origin = screenPoint(event.clientX, event.clientY);
+    const shifted = screenPoint(event.clientX - event.deltaX, event.clientY - event.deltaY);
+    const nextPan = {
+      x: camera.current.pan.x + (shifted.x - origin.x),
+      y: camera.current.pan.y + (shifted.y - origin.y),
+    };
+    setCustomized(true);
+    applyCameraDom(camera.current.zoom, nextPan);
+    updateCamera(camera.current.zoom, nextPan);
   };
   useEffect(() => {
     const element = svg.current;
     const wheel = (event: WheelEvent) => wheelHandler.current(event);
+    const preventSafariGesture = (event: Event) => {
+      event.preventDefault();
+    };
     element?.addEventListener("wheel", wheel, {passive: false});
-    return () => element?.removeEventListener("wheel", wheel);
+    element?.addEventListener("gesturestart", preventSafariGesture, {passive: false});
+    element?.addEventListener("gesturechange", preventSafariGesture, {passive: false});
+    return () => {
+      element?.removeEventListener("wheel", wheel);
+      element?.removeEventListener("gesturestart", preventSafariGesture);
+      element?.removeEventListener("gesturechange", preventSafariGesture);
+    };
   }, []);
   function down(event: PointerEvent<SVGSVGElement>) {
     if (event.button !== 0) return;
@@ -120,10 +154,14 @@ export function GraphCanvas({ snapshot: s, selected, onSelect, expanded = false 
         ? svg.current.getScreenCTM()?.inverse() ?? null
         : null;
     const p = screenPoint(event.clientX, event.clientY, true);
-    active.current.set(event.pointerId, p); setFrozenBounds(bounds);
+    active.current.set(event.pointerId, p);
+    // Freeze bounds in a ref rather than calling setState on pointerdown so
+    // an asynchronous re-render cannot overwrite imperative DOM camera transforms.
+    if (!frozenBoundsRef.current) frozenBoundsRef.current = bounds;
     event.currentTarget.setPointerCapture(event.pointerId);
-    const id = (event.target as Element).closest("[data-graph-node]")?.getAttribute("data-graph-node") ?? null;
-    drag.current = active.current.size === 1 ? { node: id, start: p, position: id ? positions[id] ?? layout.positions[id] : camera.current.pan, moved: false } : null;
+    const clickedNode = (event.target as Element).closest("[data-graph-node]")?.getAttribute("data-graph-node") ?? null;
+    const dragNode = dragMode === "edit" ? clickedNode : null;
+    drag.current = active.current.size === 1 ? { node: dragNode, clickedNode, start: p, position: dragNode ? positions[dragNode] ?? layout.positions[dragNode] : camera.current.pan, moved: false } : null;
   }
   function move(event: PointerEvent<SVGSVGElement>) {
     if (!active.current.has(event.pointerId)) return;
@@ -174,41 +212,96 @@ export function GraphCanvas({ snapshot: s, selected, onSelect, expanded = false 
       setPositions(current => ({...current, [pending.id]: pending.point}));
     }
     if (!cancelled && d && !d.moved && active.current.size === 1) {
-      if (d.node) onSelect(selected === d.node ? null : d.node);
+      if (d.clickedNode) onSelect(selected === d.clickedNode ? null : d.clickedNode);
       else onSelect(null);
     } else if (d?.moved || active.current.size >= 2) {
+      if (frozenBoundsRef.current && !frozenBounds) {
+        setFrozenBounds(frozenBoundsRef.current);
+      }
       setCustomized(true);
       updateCamera(camera.current.zoom, camera.current.pan);
     }
     active.current.delete(event.pointerId); drag.current = null;
     if (active.current.size === 0) cachedCtmRef.current = null;
     // After a pinch, the remaining finger continues panning without a jump.
-    if (active.current.size === 1) drag.current = {node: null, start: [...active.current.values()][0], position: camera.current.pan, moved: true};
+    if (active.current.size === 1) drag.current = {node: null, clickedNode: null, start: [...active.current.values()][0], position: camera.current.pan, moved: true};
   }
   const tone = background ?? s.props.background ?? "auto";
-  const fit = (next: number) => { setFrozenBounds(bounds); zoomAt(next, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }); };
+  const fit = (next: number) => { freezeBounds(); zoomAt(next, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }); };
+  const resetCanvas = () => {
+    frozenBoundsRef.current = null;
+    setPositions({});
+    updateCamera(1, {x: 0, y: 0});
+    setQuery("");
+    setFrozenBounds(null);
+  };
+  const openFullscreen = () => {
+    const frame = container.current?.closest(".visualization-frame");
+    const expandButton =
+      frame?.querySelector<HTMLButtonElement>('button[aria-label^="放大预览"]') ??
+      frame?.querySelector<HTMLButtonElement>('button[title="放大预览"], button[title="Expand preview"]');
+    expandButton?.click();
+  };
   const graphHeight = Math.max(72, Math.min(360, bounds.height * Math.min(1, (width || bounds.width) / bounds.width)));
-  return <div ref={container} className="stream-ui__graph" data-expanded={expanded || undefined} data-background={tone} data-direction={direction} data-layout={mode} style={{"--graph-height": `${graphHeight}px`} as CSSProperties}>
+  return <div ref={container} className="stream-ui__graph" data-expanded={expanded || undefined} data-background={tone} data-direction={direction} data-drag-mode={dragMode} data-layout={mode} style={{"--graph-height": `${graphHeight}px`} as CSSProperties}>
     {expanded && <div className="stream-ui__toolbar">
       <Input className="stream-ui__search" aria-label={translateUi("查找节点", "Find node")} placeholder={translateUi("查找节点…", "Find node…")} maxLength={500} value={query} onChange={e => setQuery(e.target.value)} />
       <label>{translateUi("底色", "Background")}<select aria-label={translateUi("画布底色", "Canvas background")} value={tone} onChange={e => { setCustomized(true); setBackground(e.target.value as Background); }}>{Object.entries(backgrounds).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label>
       <label>{translateUi("布局", "Layout")}<select aria-label={translateUi("画布布局", "Canvas layout")} value={mode} onChange={e => { setCustomized(true); setLayoutChoice(e.target.value as "flow" | "mindmap"); }}><option value="flow">{translateUi("关系图", "Relationship graph")}</option><option value="mindmap">{translateUi("思维导图", "Mind map")}</option></select></label>
       <label>{translateUi("缩放", "Zoom")}<input aria-label={translateUi("图谱缩放", "Graph zoom")} type="range" min="0.2" max="4" step="0.05" value={zoom} onChange={e => fit(Number(e.target.value))} /><output>{Math.round(zoom * 100)}%</output></label>
-      <Button size="sm" variant="outline" type="button" onClick={() => {setPositions({}); updateCamera(1, {x: 0, y: 0}); setQuery(""); setFrozenBounds(null);}}>{translateUi("自动布局 / 适应画布", "Auto-layout / fit canvas")}</Button>
+      <Button
+        size="sm"
+        variant={dragMode === "edit" ? "secondary" : "outline"}
+        type="button"
+        aria-pressed={dragMode === "edit"}
+        onClick={() => setDragMode(current => (current === "pan" ? "edit" : "pan"))}
+        title={dragMode === "edit" ? translateUi("当前：编辑节点位置；点击切回浏览抓手", "Current: edit node positions; click for hand pan") : translateUi("当前：浏览抓手（拖卡片平移画布）；点击切换为编辑位置", "Current: hand pan (drag cards to pan); click to edit positions")}
+      >
+        {dragMode === "edit" ? <Move className="size-3.5" /> : <Hand className="size-3.5" />}
+        {dragMode === "edit" ? translateUi("编辑位置", "Edit positions") : translateUi("浏览抓手", "Hand browse")}
+      </Button>
+      <Button size="sm" variant="outline" type="button" onClick={resetCanvas}>{translateUi("自动布局 / 适应画布", "Auto-layout / fit canvas")}</Button>
     </div>}
-    <div className="stream-ui__graph-scroll" data-ios-scroll-guard="ignore">
+    <div className="stream-ui__graph-scroll" data-ios-scroll-guard="ignore" data-drawer-swipe="ignore">
+      {!expanded && (
+        <div
+          className="stream-ui__graph-quick-actions"
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <Button
+            aria-label={translateUi("适应画布", "Fit canvas")}
+            size="icon-xs"
+            title={translateUi("适应画布", "Fit canvas")}
+            type="button"
+            variant="ghost"
+            onClick={resetCanvas}
+          >
+            <RotateCcw className="size-3.5" />
+          </Button>
+          <Button
+            aria-label={translateUi("全屏查看", "Fullscreen view")}
+            size="icon-xs"
+            title={translateUi("全屏查看", "Fullscreen view")}
+            type="button"
+            variant="ghost"
+            onClick={openFullscreen}
+          >
+            <Maximize2 className="size-3.5" />
+          </Button>
+        </div>
+      )}
       <svg ref={svg} viewBox={`${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`} role="group" aria-label={s.props.title} tabIndex={0}
         onPointerDown={down} onPointerMove={move} onPointerUp={e => up(e)} onPointerCancel={e => up(e, true)} onLostPointerCapture={e => up(e, true)}
         onDoubleClick={event => {
           if ((event.target as Element).closest("[data-graph-node]")) return;
-          event.preventDefault(); setFrozenBounds(bounds);
+          event.preventDefault(); freezeBounds();
           zoomAt(camera.current.zoom * 1.4, screenPoint(event.clientX, event.clientY));
         }}
         onKeyDown={event => {
           if (event.target !== event.currentTarget) return;
           if (event.key === "Escape") { onSelect(null); return; }
           const delta = {ArrowLeft: [30, 0], ArrowRight: [-30, 0], ArrowUp: [0, 30], ArrowDown: [0, -30]}[event.key];
-          if (delta) {event.preventDefault(); setFrozenBounds(bounds); setCustomized(true); updateCamera(zoom, {x: pan.x + delta[0], y: pan.y + delta[1]});}
+          if (delta) {event.preventDefault(); freezeBounds(); setCustomized(true); updateCamera(zoom, {x: pan.x + delta[0], y: pan.y + delta[1]});}
         }}>
         <defs><marker id={marker} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="var(--graph-edge)" /></marker></defs>
         <g data-graph-camera="" ref={cameraGroup} transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>

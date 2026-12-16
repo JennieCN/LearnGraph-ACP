@@ -160,14 +160,27 @@ export function useContextMenu() {
         doc.removeEventListener("pointerup", cancel, true);
         doc.removeEventListener("pointercancel", cancel, true);
         doc.removeEventListener("scroll", cancel, true);
+        doc.removeEventListener("wheel", cancel, true);
         doc.removeEventListener("dragstart", cancel, true);
         cancelRef.current = undefined;
       }
+      function isCanvasPanning() {
+        return Boolean(
+          origin.closest('[data-panning="true"], .react-flow__pane.dragging, .dragging'),
+        );
+      }
       function move(next: globalThis.PointerEvent) {
-        if (next.pointerId === pointerId && Math.hypot(next.clientX - x, next.clientY - y) > 8) cancel();
+        if (
+          isCanvasPanning() ||
+          (next.pointerId === pointerId && Math.hypot(next.clientX - x, next.clientY - y) > 5)
+        ) {
+          cancel();
+        }
       }
       const timer = window.setTimeout(() => {
+        const panning = isCanvasPanning();
         cancel();
+        if (panning) return;
         if (!open(target, origin, { x, y }, { touch: true, focus })) return;
         const clear = () => {
           window.clearTimeout(expiry);
@@ -190,6 +203,7 @@ export function useContextMenu() {
       doc.addEventListener("pointerup", cancel, true);
       doc.addEventListener("pointercancel", cancel, true);
       doc.addEventListener("scroll", cancel, true);
+      doc.addEventListener("wheel", cancel, true);
       doc.addEventListener("dragstart", cancel, true);
     },
   };

@@ -184,7 +184,7 @@ describe("mobile-background-retention", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     const freshKey = ["workspace", "ws-retention", "graphs", "g-fresh"];
     queryClient.setQueryData(freshKey, { nodes: [9] });
-    vi.advanceTimersByTime(1_000);
+    vi.advanceTimersByTime(1_300);
     const hydratedAfterVisible = new QueryClient();
     hydratePersistedQueryCache(hydratedAfterVisible);
     expect(hydratedAfterVisible.getQueryData(freshKey)).toEqual({ nodes: [9] });

@@ -44,6 +44,7 @@ import {
   Home,
   LoaderCircle,
   LogOut,
+  Maximize2,
   Menu,
   MessageSquareText,
   MessagesSquare,
@@ -3628,6 +3629,7 @@ const initialGoalGraphPreview: GoalGraphPreview = {
 
 function GoalGraphPreviewRail({ preview }: { preview: GoalGraphPreview }) {
   useUiLocale();
+  const [expandedOpen, setExpandedOpen] = useState(false);
 
   const graph = useMemo(() => {
     return {
@@ -3664,27 +3666,72 @@ function GoalGraphPreviewRail({ preview }: { preview: GoalGraphPreview }) {
           ? translateUi("{v0}/{v1} 项已确认", "{v0}/{v1} items confirmed", { v0: String(preview.answers.length), v1: String(preview.questionCount) })
           : translateUi("正在澄清学习目标", "Clarifying learning goal")
         : undefined;
+  const graphTitle = preview.title || translateUi("当前目标图谱", "Current goal graph");
   return (
     <div className="chat-graph-rail goal-graph-rail">
-      <div className="goal-graph-rail__header">
-        <div>
+      <div className="goal-graph-rail__header flex items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
           <p>{translateUi("目标图谱预览", "Goal graph preview")}</p>
           {phaseLabel ? <span role="status">{phaseLabel}</span> : null}
         </div>
+        {graph.nodes.length ? (
+          <Button
+            aria-label={translateUi("全屏查看目标图谱", "View goal graph fullscreen")}
+            className="shrink-0"
+            onClick={() => setExpandedOpen(true)}
+            size="icon-sm"
+            title={translateUi("全屏放大查看完整目标图谱", "Open fullscreen goal graph view")}
+            type="button"
+            variant="ghost"
+          >
+            <Maximize2 className="size-3.5" />
+          </Button>
+        ) : null}
       </div>
       {graph.nodes.length ? (
-        <Suspense fallback={<div className="grid min-h-48 place-items-center text-xs text-muted-foreground" role="status">{translateUi("正在加载目标图谱…", "Loading goal graph…")}</div>}><KnowledgeGraph
-          className="chat-graph-rail__canvas"
-          compact
-          edges={graph.edges}
-          interactive
-          layout="tree"
-          maximumZoom={2.4}
-          minimumZoom={0.15}
-          nodes={graph.nodes}
-          showZoomControls
-          title={translateUi("当前目标图谱", "Current goal graph")}
-        /></Suspense>
+        <>
+          <Suspense fallback={<div className="grid min-h-48 place-items-center text-xs text-muted-foreground" role="status">{translateUi("正在加载目标图谱…", "Loading goal graph…")}</div>}><KnowledgeGraph
+            className="chat-graph-rail__canvas"
+            compact
+            edges={graph.edges}
+            interactive
+            layout="tree"
+            maximumZoom={2.4}
+            minimumZoom={0.1}
+            nodes={graph.nodes}
+            showHeading={false}
+            showZoomControls
+            title={graphTitle}
+            toolbarMode="minimal"
+          /></Suspense>
+          <Dialog open={expandedOpen} onOpenChange={setExpandedOpen}>
+            <DialogContent className="flex h-[88vh] w-[94vw] max-w-[1400px] flex-col gap-3 p-4 sm:max-w-[1400px]">
+              <DialogHeader className="shrink-0">
+                <DialogTitle>{graphTitle}</DialogTitle>
+                <DialogDescription>
+                  {phaseLabel ?? translateUi("双指滑动自由平移，双指捏合或按住 ⌘/Ctrl 滚轮缩放。", "Two-finger swipe to pan, pinch or ⌘/Ctrl + wheel to zoom.")}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="min-h-0 flex-1 overflow-hidden rounded-xl border">
+                <Suspense fallback={<div className="grid h-full place-items-center text-xs text-muted-foreground" role="status">{translateUi("正在加载目标图谱…", "Loading goal graph…")}</div>}>
+                  <KnowledgeGraph
+                    className="h-full min-h-0"
+                    edges={graph.edges}
+                    interactive
+                    layout="tree"
+                    maximumZoom={2.4}
+                    minimumZoom={0.1}
+                    nodes={graph.nodes}
+                    showHeading={false}
+                    showZoomControls
+                    title={graphTitle}
+                    toolbarMode="full"
+                  />
+                </Suspense>
+              </div>
+            </DialogContent>
+          </Dialog>
+        </>
       ) : null}
     </div>
   );
@@ -3958,7 +4005,7 @@ function WorkspaceShellContent() {
       while (node && node !== main && node !== document.documentElement) {
         if (
           node.matches(
-            '.react-flow, textarea, input, select, [contenteditable="true"], [contenteditable=""]',
+            '.react-flow, .stream-ui__graph, textarea, input, select, [contenteditable="true"], [contenteditable=""]',
           )
         ) {
           return true;

@@ -8,24 +8,23 @@ import type { KnowledgeNode } from "./knowledge-graph";
 import { graphLayoutFixture } from "./workbench-layout-fixture";
 import { WorkbenchGraph } from "./workbench-graph";
 
+const capturedFlowProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 vi.mock("@xyflow/react", () => ({
   Background: () => null,
   BackgroundVariant: { Dots: "dots" },
   MiniMap: () => <div data-testid="minimap" />,
+  PanOnScrollMode: { Free: "free", Vertical: "vertical", Horizontal: "horizontal" },
   ViewportPortal: ({ children }: { children: ReactNode }) => children,
-  ReactFlow: ({
-    nodes,
-    nodeTypes,
-    nodesDraggable,
-    onNodeDragStop,
-    children,
-  }: {
+  ReactFlow: (props: {
     nodes: KnowledgeNode[];
     nodeTypes?: Record<string, ComponentType<{ id: string; data: KnowledgeNode["data"]; selected?: boolean }>>;
     nodesDraggable?: boolean;
     onNodeDragStop?: (event: unknown, node: KnowledgeNode) => void;
     children: ReactNode;
+    [key: string]: unknown;
   }) => {
+    capturedFlowProps.current = props;
+    const { nodes, nodeTypes, nodesDraggable, onNodeDragStop, children } = props;
     const Card = nodeTypes?.knowledge;
     return (
     <div data-testid="canvas" data-draggable={String(Boolean(nodesDraggable))}>
@@ -174,5 +173,15 @@ describe("workbench modes", () => {
     expect(canvasPositions()).toHaveLength(7);
     // Level badges and summary remain visible on rendered cards
     expect(container.querySelectorAll(".wb-card__level").length).toBeGreaterThan(0);
+    // Trackpad free pan + pinch/Ctrl-Meta zoom + click thresholds
+    expect(capturedFlowProps.current?.panOnScroll).toBe(true);
+    expect(capturedFlowProps.current?.panOnScrollMode).toBe("free");
+    expect(capturedFlowProps.current?.panOnScrollSpeed).toBe(1.15);
+    expect(capturedFlowProps.current?.zoomOnScroll).toBe(false);
+    expect(capturedFlowProps.current?.zoomOnPinch).toBe(true);
+    expect(capturedFlowProps.current?.zoomActivationKeyCode).toEqual(["Control", "Meta"]);
+    expect(capturedFlowProps.current?.paneClickDistance).toBe(6);
+    expect(capturedFlowProps.current?.nodeClickDistance).toBe(6);
+    expect(capturedFlowProps.current?.nodeDragThreshold).toBe(5);
   });
 });
