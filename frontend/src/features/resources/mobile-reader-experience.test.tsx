@@ -246,6 +246,8 @@ describe("Phase 2C mobile document reader & unified Sources routing", () => {
     const fileBtn = fileLabel.closest("button")!;
     // Phone Sources header should not show the legacy hamburger nav button.
     expect(screen.queryByRole("button", { name: "打开导航菜单" })).not.toBeInTheDocument();
+    // Primary scrollable container is marked for mobile tab scroll restoration.
+    expect(document.querySelector('[data-mobile-primary-scroll="sources"]')).toHaveClass("file-library-results");
 
     fireEvent.click(fileBtn);
 
@@ -421,6 +423,73 @@ describe("Phase 2C mobile document reader & unified Sources routing", () => {
       text: "Attention is all you need",
       page: 1,
     });
+  });
+
+  it("keeps bottom selection bar mounted and executes action when touchstart triggers iOS selectionchange clear before click", async () => {
+    vi.mocked(listFileChunks).mockResolvedValue(sampleChunks);
+    vi.mocked(listDocumentRevisions).mockResolvedValue([
+      {
+        id: "rev-1",
+        file_id: "file-raw-1",
+        revision_no: 1,
+        parser_name: "text",
+        parser_version: "1",
+        source_sha256: "def456",
+        created_at: new Date().toISOString(),
+      },
+    ]);
+
+    renderWithProviders(
+      <Routes>
+        <Route element={<DocumentLearningPage />} path="/w/:workspaceId/documents/:fileId" />
+      </Routes>,
+      { initialEntries: ["/w/ws-1/documents/file-raw-1"] },
+    );
+
+    const chunkTextNode = (
+      await screen.findByText(/Self-attention relates different positions/i)
+    ).firstChild!;
+
+    vi.useFakeTimers();
+
+    const range = document.createRange();
+    range.setStart(chunkTextNode, 0);
+    range.setEnd(chunkTextNode, 14); // "Self-attention"
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    act(() => {
+      document.dispatchEvent(new Event("selectionchange"));
+      vi.advanceTimersByTime(MOBILE_SELECTION_DEBOUNCE_MS + 10);
+    });
+
+    const bar = document.querySelector<HTMLElement>('[data-mobile-selection-bar="true"]');
+    expect(bar).toBeInTheDocument();
+    const explainButton = within(bar!).getByRole("button", { name: "解释" });
+
+    // Simulate iOS WebKit: finger touches button -> selection is immediately cleared ->
+    // selectionchange fires and debounce elapses BEFORE touchend/click fires.
+    act(() => {
+      fireEvent.touchStart(explainButton);
+      fireEvent.pointerDown(explainButton);
+      selection.removeAllRanges();
+      document.dispatchEvent(new Event("selectionchange"));
+      vi.advanceTimersByTime(MOBILE_SELECTION_DEBOUNCE_MS + 80);
+    });
+
+    // Bar must still be mounted (protected by 400ms clear guard) so click succeeds.
+    expect(document.querySelector('[data-mobile-selection-bar="true"]')).toBeInTheDocument();
+
+    fireEvent.click(explainButton);
+    vi.useRealTimers();
+
+    const aiDialog = await screen.findByRole("dialog", { name: "AI 伴读" });
+    expect(within(aiDialog).getByTestId("document-chat")).toHaveAttribute(
+      "data-selection-text",
+      "Self-attention",
+    );
+    expect(within(aiDialog).getByTestId("question-seed").textContent).toContain("解释");
   });
 
   it("keeps desktop floating toolbar and layout intact at >= 768px", async () => {

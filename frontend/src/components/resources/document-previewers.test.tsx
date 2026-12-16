@@ -27,6 +27,9 @@ const rangeCapture = vi.hoisted(() => ({
 const pdfRenderMock = vi.hoisted(() => ({
   enabled: false,
   numPages: 3,
+  pageWidth: 400,
+  pageHeight: 600,
+  populateTextLayer: false,
   renderCalls: [] as Array<{
     pageNumber: number;
     canvas: HTMLCanvasElement;
@@ -68,8 +71,8 @@ vi.mock("pdfjs-dist", () => {
           }
           return {
             getViewport: ({ scale }: { scale: number }) => ({
-              width: 400 * scale,
-              height: 600 * scale,
+              width: pdfRenderMock.pageWidth * scale,
+              height: pdfRenderMock.pageHeight * scale,
               scale,
             }),
             render: (params: {
@@ -110,7 +113,17 @@ vi.mock("pdfjs-dist", () => {
       return task;
     },
     TextLayer: class {
+      private container?: HTMLElement;
+      constructor(params?: { container?: HTMLElement }) {
+        this.container = params?.container;
+      }
       render() {
+        if (pdfRenderMock.populateTextLayer && this.container) {
+          const span = document.createElement("span");
+          span.setAttribute("role", "presentation");
+          span.textContent = "Transformer attention mechanism";
+          this.container.appendChild(span);
+        }
         return Promise.resolve();
       }
       cancel() {}
@@ -389,6 +402,9 @@ describe("PdfPage GPU memory cap, cleanup & background release", () => {
   beforeEach(() => {
     pdfRenderMock.enabled = true;
     pdfRenderMock.numPages = 6;
+    pdfRenderMock.pageWidth = 400;
+    pdfRenderMock.pageHeight = 600;
+    pdfRenderMock.populateTextLayer = false;
     pdfRenderMock.renderCalls = [];
     pdfRenderMock.cleanups = [];
     setDocumentHidden(false);
@@ -533,5 +549,189 @@ describe("PdfPage GPU memory cap, cleanup & background release", () => {
     expect(screen.getByLabelText("PDF 第 2 页")).toBeInTheDocument();
     expect(screen.getByLabelText("PDF 第 4 页")).toBeInTheDocument();
     desktopView.unmount();
+  });
+
+  it("sets data-pdf-page on PdfPage and suppresses internal selectionchange listener on phone viewports", async () => {
+    pdfRenderMock.populateTextLayer = true;
+    const onTextSelection = vi.fn();
+
+    // Phone viewport: data-pdf-page is present, and internal selectionchange does NOT fire onTextSelection.
+    setPhoneViewport(true);
+    const phoneView = render(
+      <PdfDocumentViewer
+        blob={pdfBlob()}
+        onTextSelection={onTextSelection}
+        pageNumber={4}
+        scale={1}
+        theme="paper"
+      />,
+    );
+    const phonePage = await screen.findByLabelText("PDF 第 4 页");
+    expect(phonePage).toHaveAttribute("data-pdf-page", "4");
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(1));
+
+    const phoneSpan = phonePage.querySelector<HTMLElement>(".document-pdf-text-layer span")!;
+    expect(phoneSpan).toBeTruthy();
+    const phoneRange = document.createRange();
+    phoneRange.selectNodeContents(phoneSpan.firstChild!);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(phoneRange);
+
+    await act(async () => {
+      document.dispatchEvent(new Event("selectionchange"));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(onTextSelection).not.toHaveBeenCalled();
+    phoneView.unmount();
+    selection.removeAllRanges();
+
+    // Desktop viewport: internal selectionchange fires onTextSelection with page number.
+    pdfRenderMock.renderCalls = [];
+    setPhoneViewport(false);
+    const desktopView = render(
+      <PdfDocumentViewer
+        blob={pdfBlob()}
+        onTextSelection={onTextSelection}
+        pageNumber={4}
+        scale={1}
+        theme="paper"
+      />,
+    );
+    const desktopPage = await screen.findByLabelText("PDF 第 4 页");
+    expect(desktopPage).toHaveAttribute("data-pdf-page", "4");
+    await waitFor(() => expect(pdfRenderMock.renderCalls).toHaveLength(1));
+
+    const desktopSpan = desktopPage.querySelector<HTMLElement>(".document-pdf-text-layer span")!;
+    const desktopRange = document.createRange();
+    desktopRange.selectNodeContents(desktopSpan.firstChild!);
+    selection.removeAllRanges();
+    selection.addRange(desktopRange);
+
+    await act(async () => {
+      document.dispatchEvent(new Event("selectionchange"));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(onTextSelection).toHaveBeenCalledWith(
+      "Transformer attention mechanism",
+      expect.objectContaining({ page: 4 }),
+      undefined,
+    );
+    desktopView.unmount();
+    selection.removeAllRanges();
+  });
+
+  it("never snaps scrollTop back to 0 or calls onVisiblePageChange(1) when offsets change after scrolling to page 5 or returning from background", async () => {
+    pdfRenderMock.numPages = 8;
+    pdfRenderMock.pageHeight = 600;
+    setPhoneViewport(true);
+    const onVisiblePageChange = vi.fn();
+    const blob = pdfBlob();
+
+    const view = render(
+      <PdfDocumentViewer
+        blob={blob}
+        continuous
+        fitToWidth
+        onVisiblePageChange={onVisiblePageChange}
+        pageNumber={1}
+        scale={1}
+        theme="paper"
+      />,
+    );
+
+    const surface = (await screen.findByLabelText("PDF 阅读区")) as HTMLDivElement;
+    // Wait for initial page 1 render (onPageSize sets height=600 -> each page offset step is 620px).
+    await waitFor(() => expect(pdfRenderMock.renderCalls.length).toBeGreaterThanOrEqual(1));
+
+    // Scroll to page 5 at 35% of page height: offset[4] = 4 * 620 = 2480; 0.35 * 600 = 210 -> 2690.
+    // Intentionally trigger an offsets change (scale change / fitToWidth / onPageSize) immediately
+    // even before any deferred rAF setScrollTop runs, verifying no stale scrollTop=0 closure snaps back.
+    const page5Offset = 4 * 620;
+    const expectedFraction = 0.35;
+    const targetTop = page5Offset + expectedFraction * 600;
+    onVisiblePageChange.mockClear();
+
+    act(() => {
+      surface.scrollTop = targetTop;
+      fireEvent.scroll(surface);
+    });
+    expect(onVisiblePageChange).toHaveBeenCalledWith(5, expect.closeTo(expectedFraction, 2));
+    onVisiblePageChange.mockClear();
+
+    // Simulate scale/fitToWidth layout shift changing offsets while still on page 5.
+    view.rerender(
+      <PdfDocumentViewer
+        blob={blob}
+        continuous
+        fitToWidth
+        onVisiblePageChange={onVisiblePageChange}
+        pageNumber={5}
+        scale={1.5}
+        theme="paper"
+      />,
+    );
+
+    // At scale=1.5, each page step is 600*1.5 + 20 = 920px; page 5 top = 4*920 = 3680; 0.35*900 = 315 -> 3995.
+    expect(surface.scrollTop).toBeGreaterThan(3600);
+    expect(surface.scrollTop).toBeCloseTo(4 * 920 + expectedFraction * 900, 0);
+    expect(onVisiblePageChange).not.toHaveBeenCalledWith(1, expect.anything());
+    expect(onVisiblePageChange).not.toHaveBeenCalledWith(1);
+
+    // Simulate background -> foreground redraw where WebKit fires a spurious scrollTop=0 event.
+    act(() => {
+      setDocumentHidden(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    act(() => {
+      setDocumentHidden(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      surface.scrollTop = 0;
+      fireEvent.scroll(surface);
+    });
+
+    // Must restore page 5 position and never overwrite visible page with 1.
+    expect(surface.scrollTop).toBeGreaterThan(3600);
+    expect(onVisiblePageChange).not.toHaveBeenCalledWith(1, expect.anything());
+    expect(onVisiblePageChange).not.toHaveBeenCalledWith(1);
+    view.unmount();
+  });
+
+  it("restores cold-start pageNumber and initialPageFraction accurately across initial offsets changes", async () => {
+    pdfRenderMock.numPages = 8;
+    pdfRenderMock.pageHeight = 600;
+    setPhoneViewport(true);
+    const onVisiblePageChange = vi.fn();
+
+    const view = render(
+      <PdfDocumentViewer
+        blob={pdfBlob()}
+        continuous
+        fitToWidth
+        initialPageFraction={0.4}
+        onVisiblePageChange={onVisiblePageChange}
+        pageNumber={5}
+        scale={1}
+        theme="paper"
+      />,
+    );
+
+    const surface = (await screen.findByLabelText("PDF 阅读区")) as HTMLDivElement;
+    // Wait for page 5 to render and trigger onPageSize (changing heights from default 820 -> 600).
+    await waitFor(() => {
+      expect(screen.getByLabelText("PDF 第 5 页")).toHaveAttribute("data-pdf-page", "5");
+    });
+    await waitFor(() => {
+      expect(pdfRenderMock.renderCalls.some((call) => call.pageNumber === 5)).toBe(true);
+    });
+
+    // Even after heights update from 820 -> 600 (offsets change), scrollTop must stay on page 5 at 40%
+    // (offset[4] = 4 * 840 = 3360 before page 1 height is known, or exact fraction of page 5 height).
+    expect(surface.scrollTop).toBeGreaterThan(2000);
+    expect(surface.dataset.pdfPage).toBe("5");
+    expect(Number(surface.dataset.pdfPageFraction)).toBeCloseTo(0.4, 2);
+    expect(onVisiblePageChange).not.toHaveBeenCalledWith(1, expect.anything());
+    expect(onVisiblePageChange).not.toHaveBeenCalledWith(1);
+    view.unmount();
   });
 });

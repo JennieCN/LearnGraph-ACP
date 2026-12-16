@@ -236,4 +236,71 @@ describe("route motion transitions (phone < 768px Paradigm A)", () => {
     expect(motionEl).toHaveAttribute("data-route-transition", "none");
     expect(motionEl).not.toHaveAttribute("data-route-animate");
   });
+
+  it("preserves and restores /sources scrollTop from .file-library-results instead of overflow-hidden .workspace-main", async () => {
+    mockPhone(true);
+    function SourcesPage() {
+      return (
+        <div className="file-library-results" data-testid="sources-results">
+          <input aria-label="sources-draft" defaultValue="files" />
+        </div>
+      );
+    }
+    function SimplePage() {
+      return <input aria-label="other-draft" defaultValue="other" />;
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          path: "/w/:workspaceId",
+          element: (
+            <main className="workspace-main" data-testid="workspace-main">
+              <RouteMotion>
+                <Outlet />
+              </RouteMotion>
+            </main>
+          ),
+          children: [
+            { path: "sources", element: <SourcesPage /> },
+            { path: "graphs", element: <SimplePage /> },
+          ],
+        },
+      ],
+      { initialEntries: ["/w/one/sources"] },
+    );
+    render(<RouterProvider router={router} />);
+
+    const main = screen.getByTestId("workspace-main");
+    const results = screen.getByTestId("sources-results");
+    main.scrollTop = 0;
+    results.scrollTop = 530;
+    results.dispatchEvent(new Event("scroll", { bubbles: false }));
+
+    await act(async () => {
+      await router.navigate("/w/one/graphs");
+    });
+    expect(readPrimaryTabScrollTop("/w/one/sources")).toBe(530);
+
+    await act(async () => {
+      await router.navigate("/w/one/sources");
+    });
+    expect(screen.getByTestId("sources-results").scrollTop).toBe(530);
+    expect(main.scrollTop).toBe(0);
+  });
+
+  it("keeps chat mounted without triggering route animation on ?mode=goal replace navigation", async () => {
+    mockPhone(true);
+    const { router, mounted, unmounted } = fixture("/w/one/chat/sess-goal");
+    const input = screen.getByRole("textbox");
+
+    await act(async () => {
+      await router.navigate("/w/one/chat/sess-goal?mode=goal", { replace: true });
+    });
+
+    expect(screen.getByRole("textbox")).toBe(input);
+    expect(input.closest(".workspace-route-motion")).not.toHaveAttribute("data-route-animate");
+    expect(mounted).toHaveBeenCalledTimes(1);
+    expect(unmounted).not.toHaveBeenCalled();
+  });
 });

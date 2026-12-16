@@ -1458,7 +1458,11 @@ function SourcesPageContent() {
         data-workspace-open={workspaceActive}
         ref={bodyRef}
       >
-        <div className="file-library-results file-library-scroll min-w-0" ref={resultsScrollRef}>
+        <div
+          className="file-library-results file-library-scroll min-w-0"
+          data-mobile-primary-scroll="sources"
+          ref={resultsScrollRef}
+        >
           <div className="file-library-results__inner">
             {/* 文件来源：横向可滑动，不强制换行，豁免侧栏手势避免冲突。 */}
             <nav aria-label="文件来源" className="file-library-origin" data-drawer-swipe="ignore">

@@ -183,10 +183,18 @@ async function readPdfOutline(pdf: PDFDocumentProxy, signal: AbortSignal) {
 }
 
 
+export const PDF_POSITION_CHANGE_EVENT = "learngraph:pdf-position-change";
+
+function clampPdfPageFraction(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(0.9999, value));
+}
+
 export interface PdfDocumentViewerProps {
   blob?: Blob;
   source?: SeekableFile;
   pageNumber: number;
+  initialPageFraction?: number;
   scale: number;
   fitToWidth?: boolean;
   onEffectiveScaleChange?: (effectiveScale: number) => void;
@@ -194,13 +202,14 @@ export interface PdfDocumentViewerProps {
   highlights?: readonly PdfPageRect[];
   continuous?: boolean;
   highlightsByPage?: Readonly<Record<number, readonly PdfPageRect[]>>;
-  onVisiblePageChange?: (page: number) => void;
-  jumpTo?: { rect?: PdfPageRect };
+  onVisiblePageChange?: (page: number, pageFraction?: number) => void;
+  jumpTo?: { rect?: PdfPageRect; fraction?: number };
   onDocument?: (pages: number) => void;
   onOutline?: (entries: PdfOutlineEntry[]) => void;
   thumbnailHost?: HTMLElement | null;
   onThumbnailSelect?: (page: number) => void;
   onTextSelection?: TextSelectionHandler;
+  disableInternalSelectionChange?: boolean;
   ink?: PdfInkController;
 }
 
@@ -246,7 +255,9 @@ function reportSelection(
   if (!text) return;
   const selection = window.getSelection();
   const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
-  const rects = range ? Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0) : [];
+  const rects = range?.getClientRects
+    ? Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0)
+    : [];
   const firstLineRect = rects[0];
   if (typeof locatorHint?.page === "number" && firstLineRect) {
     const page = container.getBoundingClientRect();
@@ -289,6 +300,7 @@ export const PdfDocumentViewer = memo(function PdfDocumentViewer({
   blob,
   source,
   pageNumber,
+  initialPageFraction,
   scale,
   fitToWidth = false,
   onEffectiveScaleChange,
@@ -303,6 +315,7 @@ export const PdfDocumentViewer = memo(function PdfDocumentViewer({
   thumbnailHost,
   onThumbnailSelect,
   onTextSelection,
+  disableInternalSelectionChange,
   ink,
 }: PdfDocumentViewerProps) {
   useUiLocale();
@@ -422,9 +435,10 @@ export const PdfDocumentViewer = memo(function PdfDocumentViewer({
   const page = Math.min(pdf.numPages, Math.max(1, pageNumber));
   if (continuous) {
     return <>
-      <ContinuousPdfPages pdf={pdf} pageNumber={page} scale={scale} fitToWidth={fitToWidth}
+      <ContinuousPdfPages pdf={pdf} pageNumber={page} initialPageFraction={initialPageFraction} scale={scale} fitToWidth={fitToWidth}
         onEffectiveScaleChange={onEffectiveScaleChange} theme={theme} highlightsByPage={highlightsByPage}
-        jumpTo={jumpTo} onVisiblePageChange={onVisiblePageChange} onTextSelection={onTextSelection} ink={ink} />
+        jumpTo={jumpTo} onVisiblePageChange={onVisiblePageChange} onTextSelection={onTextSelection}
+        disableInternalSelectionChange={disableInternalSelectionChange} ink={ink} />
       {thumbnailHost && onThumbnailSelect ? createPortal(
         <nav aria-label={translateUi("PDF 页面缩略图", "PDF page thumbnails")} className="grid grid-cols-2 gap-2 py-2">
           {Array.from({ length: pdf.numPages }, (_, index) => (
@@ -436,7 +450,7 @@ export const PdfDocumentViewer = memo(function PdfDocumentViewer({
   }
   return (
     <div className="document-pdf-surface" data-theme={theme}>
-      <PdfPage pdf={pdf} pageNumber={page} scale={scale} highlights={highlightsByPage?.[page] ?? highlights} jumpTo={jumpTo} onTextSelection={onTextSelection} ink={ink} />
+      <PdfPage pdf={pdf} pageNumber={page} scale={scale} highlights={highlightsByPage?.[page] ?? highlights} jumpTo={jumpTo} onTextSelection={onTextSelection} disableInternalSelectionChange={disableInternalSelectionChange} ink={ink} />
     </div>
   );
 });
@@ -519,7 +533,35 @@ const PdfThumbnail = memo(function PdfThumbnail({ pdf, page, current, onSelect }
   </button>;
 });
 
-function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveScaleChange, theme, highlightsByPage, jumpTo, onVisiblePageChange, onTextSelection, ink }: Pick<PdfDocumentViewerProps, "pageNumber" | "scale" | "fitToWidth" | "onEffectiveScaleChange" | "theme" | "highlightsByPage" | "jumpTo" | "onVisiblePageChange" | "onTextSelection" | "ink"> & { pdf: PDFDocumentProxy }) {
+function ContinuousPdfPages({
+  pdf,
+  pageNumber,
+  initialPageFraction,
+  scale,
+  fitToWidth,
+  onEffectiveScaleChange,
+  theme,
+  highlightsByPage,
+  jumpTo,
+  onVisiblePageChange,
+  onTextSelection,
+  disableInternalSelectionChange,
+  ink,
+}: Pick<
+  PdfDocumentViewerProps,
+  | "pageNumber"
+  | "initialPageFraction"
+  | "scale"
+  | "fitToWidth"
+  | "onEffectiveScaleChange"
+  | "theme"
+  | "highlightsByPage"
+  | "jumpTo"
+  | "onVisiblePageChange"
+  | "onTextSelection"
+  | "disableInternalSelectionChange"
+  | "ink"
+> & { pdf: PDFDocumentProxy }) {
   useUiLocale();
   const isPhone = useIsPhoneViewport();
   const surface = useRef<HTMLDivElement>(null);
@@ -531,9 +573,23 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
   const pan = useRef<{ pointer: number; x: number; y: number; left: number; top: number } | undefined>(undefined);
   const [internalJump, setInternalJump] = useState<{ page: number }>();
   const lastInternalJump = useRef<typeof internalJump>(undefined);
+  const initialFraction = clampPdfPageFraction(initialPageFraction ?? (jumpTo?.rect ? undefined : jumpTo?.fraction));
   const visiblePage = useRef(pageNumber);
+  const visibleFractionRef = useRef(initialFraction);
+  const scrollTopRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const scrollDirectionRef = useRef<1 | -1>(1);
+  const hasUserScrolledRef = useRef(false);
+  const pendingRestoreRef = useRef<{ page: number; fraction: number } | null>({
+    page: pageNumber,
+    fraction: initialFraction,
+  });
+  const programmaticTargetTopRef = useRef<number | null>(null);
+  const isHiddenRef = useRef(
+    typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden"),
+  );
+  const backgroundAnchorRef = useRef<{ page: number; fraction: number } | null>(null);
+  const foregroundSuppressUntilRef = useRef(0);
   const previous = useRef<{ offsets: number[]; page: number; jump: typeof jumpTo }>(undefined);
   useEffect(() => {
     if (!fitToWidth) {
@@ -564,6 +620,8 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
     }
     return positions;
   }, [pdf, heights, effectiveScale]);
+  const offsetsRef = useRef(offsets);
+  offsetsRef.current = offsets;
   const pageAt = (position: number, positions = offsets) => {
     let left = 0;
     let right = positions.length - 1;
@@ -574,6 +632,106 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
     }
     return left + 1;
   };
+  const pageSpanAt = (positions: number[], page: number) => {
+    const clampedPage = Math.min(positions.length - 1, Math.max(1, page));
+    return Math.max(1, (positions[clampedPage] ?? 0) - (positions[clampedPage - 1] ?? 0) - 20);
+  };
+  const scrollTopFor = (positions: number[], page: number, fraction: number) => {
+    const clampedPage = Math.min(positions.length - 1, Math.max(1, page));
+    return (positions[clampedPage - 1] ?? 0) + clampPdfPageFraction(fraction) * pageSpanAt(positions, clampedPage);
+  };
+  const positionFromTop = (top: number, positions: number[]) => {
+    const safeTop = Math.max(0, top);
+    const page = pageAt(safeTop, positions);
+    const span = pageSpanAt(positions, page);
+    const fraction = clampPdfPageFraction((safeTop - (positions[page - 1] ?? 0)) / span);
+    return { page, fraction };
+  };
+  const syncDomPosition = useCallback(
+    (element: HTMLDivElement, page: number, fraction: number, emitEvent = false, flush = false) => {
+      const normalized = clampPdfPageFraction(fraction);
+      element.dataset.pdfPage = String(page);
+      element.dataset.pdfPageFraction = String(normalized);
+      if (emitEvent) {
+        element.dispatchEvent(
+          new CustomEvent(PDF_POSITION_CHANGE_EVENT, {
+            bubbles: true,
+            detail: { page, fraction: normalized, flush },
+          }),
+        );
+      }
+    },
+    [],
+  );
+  useEffect(() => {
+    let restoreFrame = 0;
+    const captureBackgroundAnchor = () => {
+      isHiddenRef.current = true;
+      const element = surface.current;
+      let anchor = {
+        page: visiblePage.current,
+        fraction: visibleFractionRef.current,
+      };
+      if (element) {
+        if (!hasUserScrolledRef.current && pendingRestoreRef.current) {
+          anchor = pendingRestoreRef.current;
+        } else if (element.scrollTop > 0 || visiblePage.current === 1) {
+          anchor = positionFromTop(element.scrollTop, offsetsRef.current);
+        }
+        visiblePage.current = anchor.page;
+        visibleFractionRef.current = anchor.fraction;
+        syncDomPosition(element, anchor.page, anchor.fraction, true, true);
+      }
+      backgroundAnchorRef.current = anchor;
+    };
+    const restoreForegroundAnchor = () => {
+      isHiddenRef.current = false;
+      foregroundSuppressUntilRef.current = Date.now() + 250;
+      const anchor = backgroundAnchorRef.current;
+      const element = surface.current;
+      if (!anchor || !element) return;
+      const applyAnchor = () => {
+        const currentElement = surface.current;
+        const currentAnchor = backgroundAnchorRef.current;
+        if (!currentElement || !currentAnchor || isHiddenRef.current) return;
+        const expectedTop = scrollTopFor(offsetsRef.current, currentAnchor.page, currentAnchor.fraction);
+        if (Math.abs(currentElement.scrollTop - expectedTop) > 2) {
+          programmaticTargetTopRef.current = expectedTop;
+          currentElement.scrollTop = expectedTop;
+          scrollTopRef.current = expectedTop;
+          setScrollTop(expectedTop);
+        }
+        syncDomPosition(currentElement, currentAnchor.page, currentAnchor.fraction, false);
+      };
+      applyAnchor();
+      cancelAnimationFrame(restoreFrame);
+      restoreFrame = requestAnimationFrame(applyAnchor);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === "hidden") {
+        captureBackgroundAnchor();
+      } else {
+        restoreForegroundAnchor();
+      }
+    };
+    const onPageHide = () => {
+      captureBackgroundAnchor();
+    };
+    const onPageShow = () => {
+      if (!document.hidden && document.visibilityState !== "hidden") {
+        restoreForegroundAnchor();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      cancelAnimationFrame(restoreFrame);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [syncDomPosition]);
   useLayoutEffect(() => {
     const element = surface.current;
     if (!element) return;
@@ -592,23 +750,79 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
     if (!element) return;
     const last = previous.current;
     previous.current = { offsets, page: pageNumber, jump: jumpTo };
-    const explicitJump = jumpTo && jumpTo !== last?.jump;
+    const hasNewJump = Boolean(jumpTo && jumpTo !== last?.jump);
+    const explicitJump =
+      hasNewJump &&
+      (jumpTo?.rect !== undefined ||
+        (jumpTo?.fraction !== undefined && !hasUserScrolledRef.current));
     const linkedPage = internalJump !== lastInternalJump.current ? internalJump?.page : undefined;
     lastInternalJump.current = internalJump;
-    const requested = !last || (pageNumber !== last.page && pageNumber !== visiblePage.current) || explicitJump || linkedPage;
+    const pageChangedExternally = Boolean(
+      last && pageNumber !== last.page && pageNumber !== visiblePage.current,
+    );
+    const requested = !last || pageChangedExternally || explicitJump || Boolean(linkedPage);
     if (requested) {
       const target = linkedPage ?? pageNumber;
-      const targetY = explicitJump ? jumpTo.rect?.y ?? 0 : 0;
-      element.scrollTop = offsets[target - 1] + targetY * (offsets[target] - offsets[target - 1] - 20);
+      const targetFraction = linkedPage
+        ? 0
+        : explicitJump && jumpTo?.rect !== undefined
+          ? clampPdfPageFraction(jumpTo.rect.y)
+          : !last || (hasNewJump && jumpTo?.fraction !== undefined)
+            ? clampPdfPageFraction(jumpTo?.fraction ?? initialPageFraction ?? 0)
+            : 0;
+      const nextTop = scrollTopFor(offsets, target, targetFraction);
+      programmaticTargetTopRef.current = nextTop;
+      element.scrollTop = nextTop;
+      scrollTopRef.current = nextTop;
+      lastScrollTopRef.current = nextTop;
       visiblePage.current = target;
-      if (linkedPage) onVisiblePageChange?.(target);
+      visibleFractionRef.current = targetFraction;
+      if (!last || (!hasUserScrolledRef.current && (pageChangedExternally || explicitJump))) {
+        pendingRestoreRef.current = { page: target, fraction: targetFraction };
+      } else {
+        pendingRestoreRef.current = null;
+      }
+      backgroundAnchorRef.current = null;
+      syncDomPosition(element, target, targetFraction, false);
+      if (linkedPage) onVisiblePageChange?.(target, 0);
+      setScrollTop(nextTop);
     } else if (offsets !== last.offsets) {
-      const page = pageAt(scrollTop, last.offsets);
-      const fraction = (scrollTop - last.offsets[page - 1]) / (last.offsets[page] - last.offsets[page - 1]);
-      element.scrollTop = offsets[page - 1] + fraction * (offsets[page] - offsets[page - 1]);
+      let anchor: { page: number; fraction: number };
+      if (!hasUserScrolledRef.current && pendingRestoreRef.current) {
+        anchor = pendingRestoreRef.current;
+      } else if (
+        backgroundAnchorRef.current &&
+        (isHiddenRef.current ||
+          (element.scrollTop === 0 && backgroundAnchorRef.current.page > 1))
+      ) {
+        anchor = backgroundAnchorRef.current;
+      } else {
+        const liveTop = element.scrollTop;
+        if (
+          liveTop === 0 &&
+          scrollTopRef.current > 0 &&
+          visiblePage.current > 1 &&
+          (isHiddenRef.current || Date.now() < foregroundSuppressUntilRef.current)
+        ) {
+          anchor = {
+            page: visiblePage.current,
+            fraction: visibleFractionRef.current,
+          };
+        } else {
+          anchor = positionFromTop(liveTop, last.offsets);
+        }
+      }
+      const nextTop = scrollTopFor(offsets, anchor.page, anchor.fraction);
+      programmaticTargetTopRef.current = nextTop;
+      element.scrollTop = nextTop;
+      scrollTopRef.current = nextTop;
+      lastScrollTopRef.current = nextTop;
+      visiblePage.current = anchor.page;
+      visibleFractionRef.current = anchor.fraction;
+      syncDomPosition(element, anchor.page, anchor.fraction, false);
+      setScrollTop(nextTop);
     }
-    setScrollTop(element.scrollTop);
-  }, [offsets, pageNumber, jumpTo, internalJump, onVisiblePageChange]);
+  }, [offsets, pageNumber, initialPageFraction, jumpTo, internalJump, onVisiblePageChange, syncDomPosition]);
   const followLink = useCallback((page: number) => setInternalJump({ page }), []);
   const onPageSize = useCallback((page: number, naturalHeight: number) => {
     setHeights((current) => current[page] === naturalHeight ? current : { ...current, [page]: naturalHeight });
@@ -653,19 +867,73 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
       onLostPointerCapture={event => { pan.current = undefined; delete event.currentTarget.dataset.panning; }}
       onPointerCancel={event => { pan.current = undefined; delete event.currentTarget.dataset.panning; }}
       tabIndex={0} aria-label={translateUi("PDF 阅读区", "PDF reader")} onScroll={(event) => {
-        const top = event.currentTarget.scrollTop;
+        const element = event.currentTarget;
+        const top = element.scrollTop;
+        const hiddenNow =
+          isHiddenRef.current ||
+          (typeof document !== "undefined" &&
+            (document.hidden || document.visibilityState === "hidden"));
+        if (hiddenNow) return;
+        if (programmaticTargetTopRef.current !== null) {
+          if (Math.abs(top - programmaticTargetTopRef.current) <= 2) {
+            programmaticTargetTopRef.current = null;
+            return;
+          }
+          programmaticTargetTopRef.current = null;
+        }
+        if (Date.now() < foregroundSuppressUntilRef.current && top === 0 && visiblePage.current > 1) {
+          const anchor = backgroundAnchorRef.current ?? {
+            page: visiblePage.current,
+            fraction: visibleFractionRef.current,
+          };
+          const restoredTop = scrollTopFor(offsets, anchor.page, anchor.fraction);
+          programmaticTargetTopRef.current = restoredTop;
+          element.scrollTop = restoredTop;
+          scrollTopRef.current = restoredTop;
+          return;
+        }
+        if (
+          !hasUserScrolledRef.current &&
+          pendingRestoreRef.current &&
+          pendingRestoreRef.current.page > 1 &&
+          top === 0
+        ) {
+          const restoredTop = scrollTopFor(
+            offsets,
+            pendingRestoreRef.current.page,
+            pendingRestoreRef.current.fraction,
+          );
+          programmaticTargetTopRef.current = restoredTop;
+          element.scrollTop = restoredTop;
+          scrollTopRef.current = restoredTop;
+          return;
+        }
+        hasUserScrolledRef.current = true;
+        pendingRestoreRef.current = null;
+        backgroundAnchorRef.current = null;
         if (top !== lastScrollTopRef.current) {
           scrollDirectionRef.current = top >= lastScrollTopRef.current ? 1 : -1;
           lastScrollTopRef.current = top;
         }
-        const page = pageAt(top + Math.min(48, height / 4));
-        if (page !== visiblePage.current) {
-          visiblePage.current = page;
-          onVisiblePageChange?.(page);
+        scrollTopRef.current = top;
+        const raw = positionFromTop(top, offsets);
+        const displayPage = pageAt(top + Math.min(48, height / 4));
+        const displayFraction = displayPage === raw.page ? raw.fraction : 0;
+        visibleFractionRef.current = displayFraction;
+        const pageChanged = displayPage !== visiblePage.current;
+        if (pageChanged) {
+          visiblePage.current = displayPage;
+        }
+        syncDomPosition(element, displayPage, displayFraction, pageChanged);
+        if (pageChanged) {
+          onVisiblePageChange?.(displayPage, displayFraction);
         }
         cancelAnimationFrame(scrollFrameRef.current);
         scrollFrameRef.current = requestAnimationFrame(() => {
           setScrollTop(top);
+          if (surface.current) {
+            syncDomPosition(surface.current, visiblePage.current, visibleFractionRef.current, true);
+          }
         });
       }}>
       <div className="relative min-w-full" style={{ height: offsets[pdf.numPages] + Math.max(0, height - 48) }}>
@@ -673,7 +941,7 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
           const page = first + index;
           return (
             <div key={page} className="absolute inset-x-0" style={{ top: offsets[page - 1] }}>
-              <PdfPage pdf={pdf} pageNumber={page} scale={effectiveScale} highlights={highlightsByPage?.[page]} onPageSize={onPageSize} onTextSelection={onTextSelection} onFollowLink={followLink} ink={ink} />
+              <PdfPage pdf={pdf} pageNumber={page} scale={effectiveScale} highlights={highlightsByPage?.[page]} onPageSize={onPageSize} onTextSelection={onTextSelection} disableInternalSelectionChange={disableInternalSelectionChange} onFollowLink={followLink} ink={ink} />
             </div>
           );
         })}
@@ -682,18 +950,21 @@ function ContinuousPdfPages({ pdf, pageNumber, scale, fitToWidth, onEffectiveSca
   );
 }
 
-const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jumpTo, onTextSelection, onPageSize, onFollowLink, ink }: {
+const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jumpTo, onTextSelection, disableInternalSelectionChange, onPageSize, onFollowLink, ink }: {
   pdf: PDFDocumentProxy;
   pageNumber: number;
   scale: number;
   highlights?: PdfDocumentViewerProps["highlights"];
   jumpTo?: PdfDocumentViewerProps["jumpTo"];
   onTextSelection?: TextSelectionHandler;
+  disableInternalSelectionChange?: boolean;
   onPageSize?: (page: number, height: number) => void;
   onFollowLink?: (page: number) => void;
   ink?: PdfInkController;
 }) {
   useUiLocale();
+  const isPhone = useIsPhoneViewport();
+  const skipInternalSelection = disableInternalSelectionChange ?? isPhone;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
@@ -758,7 +1029,7 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
   useEffect(() => {
     const layer = textLayerRef.current;
     const page = pageRef.current;
-    if (!layer || !page || !rendered || !onTextSelection) return;
+    if (!layer || !page || !rendered || !onTextSelection || skipInternalSelection) return;
 
     let pointerDown = false;
     let frame = 0;
@@ -803,7 +1074,7 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
       window.removeEventListener("blur", finish);
       document.removeEventListener("selectionchange", report);
     };
-  }, [onTextSelection, pageNumber, rendered]);
+  }, [onTextSelection, pageNumber, rendered, skipInternalSelection]);
 
   const hasFollowLink = Boolean(onFollowLink);
 
@@ -971,6 +1242,7 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
       <div
         aria-label={`PDF 第 ${pageNumber} 页`}
         className="document-pdf-page"
+        data-pdf-page={pageNumber}
         ref={pageRef}
       >
         <canvas aria-hidden="true" ref={canvasRef} />
@@ -978,18 +1250,36 @@ const PdfPage = memo(function PdfPage({ pdf, pageNumber, scale, highlights, jump
           {highlights?.map((rect, index) => (
             <div key={index} className="absolute bg-amber-400/35" style={{ left: rect.x * 100 + "%", top: rect.y * 100 + "%", width: rect.width * 100 + "%", height: rect.height * 100 + "%" }} />
           ))}
-          {jumpTo ? <div data-pdf-jump className="absolute" style={{ left: (jumpTo.rect?.x ?? 0) * 100 + "%", top: (jumpTo.rect?.y ?? 0) * 100 + "%" }} /> : null}
+          {jumpTo ? <div data-pdf-jump className="absolute" style={{ left: (jumpTo.rect?.x ?? 0) * 100 + "%", top: (jumpTo.rect?.y ?? jumpTo.fraction ?? 0) * 100 + "%" }} /> : null}
         </div>
         <div className="document-pdf-text-layer" ref={textLayerRef} />
         {ink && !rendering && !pageError ? <PdfInkLayer key={`${ink.tool}:${scale}`} ink={ink} page={pageNumber} scale={scale} /> : null}
-        {onFollowLink && !rendering && links.map(({ id, destination, rect }) => (
-          <button key={id} type="button" aria-label={translateUi("跳转到文内引用", "Go to document reference")} title={translateUi("跳转到文内引用", "Go to document reference")}
-            className="absolute z-[2] cursor-pointer hover:bg-primary/10 focus-visible:outline focus-visible:outline-primary"
-            style={{ left: rect.x * 100 + "%", top: rect.y * 100 + "%", width: rect.width * 100 + "%", height: rect.height * 100 + "%" }}
-            onClick={() => void resolvePdfPage(pdf, destination).then((page) => {
-              if (page !== undefined) onFollowLink(page);
-            }).catch(() => undefined)} />
-        ))}
+        {onFollowLink && !rendering && links.map(({ id, destination, rect }) => {
+          const isOversizedOnPhone =
+            isPhone &&
+            (rect.width * rect.height > 0.06 || rect.height > 0.08 || rect.width > 0.45);
+          if (isOversizedOnPhone) return null;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-label={translateUi("跳转到文内引用", "Go to document reference")}
+              title={translateUi("跳转到文内引用", "Go to document reference")}
+              className="document-pdf-link-hotspot absolute z-[2] cursor-pointer select-text hover:bg-primary/10 focus-visible:outline focus-visible:outline-primary"
+              style={{
+                left: rect.x * 100 + "%",
+                top: rect.y * 100 + "%",
+                width: rect.width * 100 + "%",
+                height: rect.height * 100 + "%",
+                userSelect: "text",
+                WebkitUserSelect: "text",
+              }}
+              onClick={() => void resolvePdfPage(pdf, destination).then((page) => {
+                if (page !== undefined) onFollowLink(page);
+              }).catch(() => undefined)}
+            />
+          );
+        })}
         {rendering && !pageError ? (
           <div className="document-pdf-loading" role="status">
             <LoaderCircle className="size-4 animate-spin" />

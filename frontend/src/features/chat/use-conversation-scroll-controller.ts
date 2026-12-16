@@ -32,6 +32,192 @@ export interface ConversationScrollSnapshot {
   scrollTop: number;
 }
 
+export const CHAT_SCROLL_ANCHOR_STORAGE_KEY = "learngraph:chat-scroll-anchors:v1";
+export const CHAT_SCROLL_ANCHOR_MAX_ENTRIES = 40;
+export const CHAT_SCROLL_ANCHOR_BOTTOM_THRESHOLD_PX = 48;
+
+export interface ChatScrollAnchorRecord {
+  anchorMessageId: string;
+  offsetTopRatio: number;
+  offsetPx: number;
+  atBottom: boolean;
+  updatedAt: number;
+}
+
+type ChatScrollAnchorMap = Record<string, ChatScrollAnchorRecord>;
+
+function getAnchorStorage(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function chatScrollAnchorKey(workspaceId: string, sessionId: string): string {
+  return `${workspaceId}:${sessionId}`;
+}
+
+function readChatScrollAnchorMap(): ChatScrollAnchorMap {
+  const storage = getAnchorStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(CHAT_SCROLL_ANCHOR_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: ChatScrollAnchorMap = {};
+    for (const [key, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!entry || typeof entry !== "object") continue;
+      const candidate = entry as Partial<ChatScrollAnchorRecord>;
+      if (
+        typeof candidate.anchorMessageId !== "string" ||
+        typeof candidate.offsetTopRatio !== "number" ||
+        !Number.isFinite(candidate.offsetTopRatio) ||
+        typeof candidate.offsetPx !== "number" ||
+        !Number.isFinite(candidate.offsetPx) ||
+        typeof candidate.atBottom !== "boolean" ||
+        typeof candidate.updatedAt !== "number" ||
+        !Number.isFinite(candidate.updatedAt)
+      ) {
+        continue;
+      }
+      result[key] = {
+        anchorMessageId: candidate.anchorMessageId,
+        offsetTopRatio: candidate.offsetTopRatio,
+        offsetPx: candidate.offsetPx,
+        atBottom: candidate.atBottom,
+        updatedAt: candidate.updatedAt,
+      };
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function writeChatScrollAnchorMap(map: ChatScrollAnchorMap): void {
+  const storage = getAnchorStorage();
+  if (!storage) return;
+  const entries = Object.entries(map)
+    .sort((left, right) => right[1].updatedAt - left[1].updatedAt)
+    .slice(0, CHAT_SCROLL_ANCHOR_MAX_ENTRIES);
+  const bounded: ChatScrollAnchorMap = {};
+  for (const [key, value] of entries) {
+    bounded[key] = value;
+  }
+  try {
+    if (entries.length === 0) {
+      storage.removeItem(CHAT_SCROLL_ANCHOR_STORAGE_KEY);
+    } else {
+      storage.setItem(CHAT_SCROLL_ANCHOR_STORAGE_KEY, JSON.stringify(bounded));
+    }
+  } catch {
+    // Ignore quota / private browsing errors.
+  }
+}
+
+export function readChatScrollAnchor(
+  workspaceId: string,
+  sessionId: string,
+): ChatScrollAnchorRecord | null {
+  if (!workspaceId || !sessionId || sessionId === "new") return null;
+  const map = readChatScrollAnchorMap();
+  return map[chatScrollAnchorKey(workspaceId, sessionId)] ?? null;
+}
+
+export function saveChatScrollAnchor(
+  workspaceId: string,
+  sessionId: string,
+  record: Omit<ChatScrollAnchorRecord, "updatedAt"> & { updatedAt?: number },
+): void {
+  if (!workspaceId || !sessionId || sessionId === "new") return;
+  if (!record.anchorMessageId) return;
+  const map = readChatScrollAnchorMap();
+  map[chatScrollAnchorKey(workspaceId, sessionId)] = {
+    anchorMessageId: record.anchorMessageId,
+    offsetTopRatio: Number.isFinite(record.offsetTopRatio)
+      ? record.offsetTopRatio
+      : 0,
+    offsetPx: Number.isFinite(record.offsetPx) ? Math.round(record.offsetPx) : 0,
+    atBottom: Boolean(record.atBottom),
+    updatedAt: record.updatedAt ?? Date.now(),
+  };
+  writeChatScrollAnchorMap(map);
+}
+
+export function clearChatScrollAnchor(
+  workspaceId: string,
+  sessionId: string,
+): void {
+  if (!workspaceId || !sessionId || sessionId === "new") return;
+  const key = chatScrollAnchorKey(workspaceId, sessionId);
+  const map = readChatScrollAnchorMap();
+  if (!(key in map)) return;
+  delete map[key];
+  writeChatScrollAnchorMap(map);
+}
+
+/**
+ * Scan `[data-conversation-scroll]` for the visible `[data-message-id]` element
+ * closest to the top of the viewport and compute its offset relative to the
+ * scroller top plus whether the user is currently near the bottom (`<= 48px`).
+ */
+export function captureVisibleMessageAnchor(
+  scroller: HTMLElement | null,
+): Omit<ChatScrollAnchorRecord, "updatedAt"> | null {
+  if (!scroller) return null;
+  const scrollerRect = scroller.getBoundingClientRect();
+  const distanceFromBottom =
+    scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight);
+  const atBottom =
+    scroller.scrollHeight <= scroller.clientHeight ||
+    distanceFromBottom <= CHAT_SCROLL_ANCHOR_BOTTOM_THRESHOLD_PX;
+
+  const mountedNodes = scroller.querySelectorAll<HTMLElement>("[data-message-id]");
+  const candidates =
+    mountedNodes.length > 0
+      ? mountedNodes
+      : scroller.querySelectorAll<HTMLElement>("[data-message-mount-id]");
+
+  let chosen: HTMLElement | null = null;
+  let chosenRect: DOMRect | null = null;
+  for (const node of candidates) {
+    const id = node.dataset.messageId || node.dataset.messageMountId;
+    if (!id || id.startsWith("temp") || id === "welcome-local") continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.height <= 0 && rect.width <= 0) continue;
+    if (rect.bottom <= scrollerRect.top + 4) continue;
+    if (rect.top >= scrollerRect.bottom - 4) {
+      if (chosen) break;
+      chosen = node;
+      chosenRect = rect;
+      break;
+    }
+    chosen = node;
+    chosenRect = rect;
+    break;
+  }
+
+  if (!chosen || !chosenRect) return null;
+  const anchorMessageId =
+    chosen.dataset.messageId || chosen.dataset.messageMountId || "";
+  if (!anchorMessageId) return null;
+  const offsetPx = Math.round(scrollerRect.top - chosenRect.top);
+  const offsetTopRatio =
+    chosenRect.height > 0
+      ? Number(clamp(offsetPx / chosenRect.height, -1, 2).toFixed(4))
+      : 0;
+  return {
+    anchorMessageId,
+    offsetTopRatio,
+    offsetPx,
+    atBottom,
+  };
+}
+
 interface ReadingAnchor {
   element: HTMLElement;
   viewportTop: number;
@@ -67,7 +253,22 @@ export interface ConversationScrollController {
   restoreScrollSnapshot: (snapshot: ConversationScrollSnapshot | null) => void;
   scrollRef: (node: HTMLDivElement | null) => void;
   /** Reset scroll state when switching to a different conversation. */
-  resetConversation: () => void;
+  resetConversation: (options?: { initialMode?: ConversationScrollMode }) => void;
+  /**
+   * Restore scroll position by message ID anchor + offsetPx once the target
+   * `[data-message-id]` has mounted with stable height, locking the controller
+   * in `MANUAL_READING` unless the user intervenes with touch/wheel.
+   */
+  restoreToMessageAnchor: (
+    anchorMessageId: string,
+    offsetPx: number,
+    options?: {
+      maxWaitMs?: number;
+      stableChecks?: number;
+      onRestored?: () => void;
+      onCancelled?: () => void;
+    },
+  ) => () => void;
   /**
    * Trailing space (px) reserved below the content so the active turn anchor is
    * actually reachable. Hosts must apply it to the content's bottom padding;
@@ -143,6 +344,9 @@ export function useConversationScrollController(): ConversationScrollController 
   const processedAnswerTurnRef = useRef<string | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const contentObserverRef = useRef<ResizeObserver | null>(null);
+  const messageAnchorRestoreActiveRef = useRef(false);
+  const messageAnchorRestoreGuardUntilRef = useRef(0);
+  const activeAnchorRestoreCancelRef = useRef<(() => void) | null>(null);
 
   const [mode, setModeState] = useState<ConversationScrollMode>(
     "FOLLOW_ACTIVITY",
@@ -641,21 +845,236 @@ export function useConversationScrollController(): ConversationScrollController 
     [enterManualReading],
   );
 
-  const resetConversation = useCallback(() => {
-    if (adoptRafRef.current !== null) {
-      window.cancelAnimationFrame(adoptRafRef.current);
-      adoptRafRef.current = null;
-    }
-    clearTurnFloor();
-    resetTailSpace();
-    updateReadingAnchor(null);
-    lastAnchorOffsetRef.current = null;
-    processedAnswerTurnRef.current = null;
-    setHasCommittedAnswer(false);
-    setMode("FOLLOW_ACTIVITY");
-    setIsAtBottom(true);
-    scheduleLayoutDecision();
-  }, [clearTurnFloor, resetTailSpace, scheduleLayoutDecision, setIsAtBottom, setMode, updateReadingAnchor]);
+  const resetConversation = useCallback(
+    (options?: { initialMode?: ConversationScrollMode }) => {
+      activeAnchorRestoreCancelRef.current?.();
+      activeAnchorRestoreCancelRef.current = null;
+      if (adoptRafRef.current !== null) {
+        window.cancelAnimationFrame(adoptRafRef.current);
+        adoptRafRef.current = null;
+      }
+      clearTurnFloor();
+      resetTailSpace();
+      updateReadingAnchor(null);
+      lastAnchorOffsetRef.current = null;
+      processedAnswerTurnRef.current = null;
+      setHasCommittedAnswer(false);
+      setHasNewContent(false);
+      if (options?.initialMode === "MANUAL_READING") {
+        // Message-ID anchor restoration owns this session mount: lock MANUAL_READING
+        // so ResizeObserver / activity-follow never slams the viewport to the bottom,
+        // and shield against stale pixel-based restore events while mounting.
+        messageAnchorRestoreGuardUntilRef.current = performance.now() + 1_500;
+        setMode("MANUAL_READING");
+        setIsAtBottom(false);
+        return;
+      }
+      messageAnchorRestoreActiveRef.current = false;
+      messageAnchorRestoreGuardUntilRef.current = 0;
+      setMode("FOLLOW_ACTIVITY");
+      setIsAtBottom(true);
+      scheduleLayoutDecision();
+    },
+    [
+      clearTurnFloor,
+      resetTailSpace,
+      scheduleLayoutDecision,
+      setIsAtBottom,
+      setMode,
+      updateReadingAnchor,
+    ],
+  );
+
+  const restoreToMessageAnchor = useCallback(
+    (
+      anchorMessageId: string,
+      offsetPx: number,
+      options?: {
+        maxWaitMs?: number;
+        stableChecks?: number;
+        onRestored?: () => void;
+        onCancelled?: () => void;
+      },
+    ) => {
+      activeAnchorRestoreCancelRef.current?.();
+      activeAnchorRestoreCancelRef.current = null;
+
+      if (!anchorMessageId || typeof window === "undefined" || typeof document === "undefined") {
+        return () => undefined;
+      }
+
+      const maxWaitMs = options?.maxWaitMs ?? 2_500;
+      const requiredStableChecks = options?.stableChecks ?? 2;
+      const startedAt = Date.now();
+      let finished = false;
+      let rafId: number | null = null;
+      let pollTimer: ReturnType<typeof setTimeout> | null = null;
+      let positionedOnce = false;
+      let lastTargetHeight = -1;
+      let lastScrollHeight = -1;
+      let stableCount = 0;
+
+      // Immediately lock into MANUAL_READING so layout growth / activity-follow
+      // cannot yank the viewport to the bottom while messages hydrate.
+      setMode("MANUAL_READING");
+      setIsAtBottom(false);
+      setHasNewContent(false);
+      messageAnchorRestoreActiveRef.current = true;
+      messageAnchorRestoreGuardUntilRef.current = performance.now() + maxWaitMs + 600;
+
+      const cleanup = () => {
+        if (rafId !== null && typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        document.removeEventListener("touchstart", onUserInput, true);
+        document.removeEventListener("wheel", onUserInput, true);
+      };
+
+      const cancel = (userTriggered = false) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        messageAnchorRestoreActiveRef.current = false;
+        if (userTriggered) {
+          messageAnchorRestoreGuardUntilRef.current = 0;
+        }
+        if (activeAnchorRestoreCancelRef.current === cancelRefFn) {
+          activeAnchorRestoreCancelRef.current = null;
+        }
+        if (userTriggered) {
+          options?.onCancelled?.();
+        }
+      };
+
+      const cancelRefFn = () => cancel(false);
+      const onUserInput = () => cancel(true);
+
+      const finishRestored = (scroller: HTMLElement, targetEl: HTMLElement) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        messageAnchorRestoreActiveRef.current = false;
+        messageAnchorRestoreGuardUntilRef.current = performance.now() + 600;
+        if (activeAnchorRestoreCancelRef.current === cancelRefFn) {
+          activeAnchorRestoreCancelRef.current = null;
+        }
+        updateReadingAnchor({
+          element: targetEl,
+          viewportTop: targetEl.getBoundingClientRect().top,
+          resolve: () =>
+            scroller.querySelector<HTMLElement>(
+              `[data-message-id="${CSS.escape(anchorMessageId)}"]`,
+            ) ?? findMessageAnchor(anchorMessageId),
+        });
+        lastScrollTopRef.current = scroller.scrollTop;
+        lastContentHeightRef.current = scroller.scrollHeight;
+        refreshAtBottom();
+        options?.onRestored?.();
+      };
+
+      const scheduleNext = () => {
+        if (finished) return;
+        pollTimer = setTimeout(() => {
+          pollTimer = null;
+          if (finished) return;
+          if (typeof window.requestAnimationFrame === "function") {
+            rafId = window.requestAnimationFrame(() => {
+              rafId = null;
+              attempt();
+            });
+          } else {
+            attempt();
+          }
+        }, 40);
+      };
+
+      const attempt = () => {
+        if (finished) return;
+        const scroller = scrollElementRef.current;
+        const elapsed = Date.now() - startedAt;
+
+        if (scroller) {
+          const targetEl = scroller.querySelector<HTMLElement>(
+            `[data-message-id="${CSS.escape(anchorMessageId)}"]`,
+          );
+          if (targetEl && isAnchorAttached(targetEl, scroller)) {
+            const scrollerRect = scroller.getBoundingClientRect();
+            const targetRect = targetEl.getBoundingClientRect();
+            if (targetRect.height > 0 || elapsed >= maxWaitMs) {
+              const targetTop = clamp(
+                scroller.scrollTop + (targetRect.top - scrollerRect.top) + offsetPx,
+                0,
+                maxScrollTop(scroller),
+              );
+              setScrollTop(targetTop, "message-jump");
+              positionedOnce = true;
+
+              const currentHeight = Math.round(targetRect.height);
+              const currentScrollHeight = Math.round(scroller.scrollHeight);
+              if (
+                currentHeight === lastTargetHeight &&
+                currentScrollHeight === lastScrollHeight
+              ) {
+                stableCount += 1;
+              } else {
+                lastTargetHeight = currentHeight;
+                lastScrollHeight = currentScrollHeight;
+                stableCount = 1;
+              }
+
+              const afterRect = targetEl.getBoundingClientRect();
+              const aligned =
+                Math.abs(afterRect.top - (scrollerRect.top - offsetPx)) <= 2 ||
+                targetTop === 0 ||
+                targetTop >= maxScrollTop(scroller) - 1;
+
+              if ((stableCount >= requiredStableChecks && aligned) || elapsed >= maxWaitMs) {
+                finishRestored(scroller, targetEl);
+                return;
+              }
+            }
+          }
+        }
+
+        if (elapsed >= maxWaitMs) {
+          if (positionedOnce && scroller) {
+            const targetEl = scroller.querySelector<HTMLElement>(
+              `[data-message-id="${CSS.escape(anchorMessageId)}"]`,
+            );
+            if (targetEl && isAnchorAttached(targetEl, scroller)) {
+              finishRestored(scroller, targetEl);
+              return;
+            }
+          }
+          cancel(false);
+          return;
+        }
+
+        scheduleNext();
+      };
+
+      activeAnchorRestoreCancelRef.current = cancelRefFn;
+      document.addEventListener("touchstart", onUserInput, { capture: true, passive: true });
+      document.addEventListener("wheel", onUserInput, { capture: true, passive: true });
+
+      if (typeof window.requestAnimationFrame === "function") {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          attempt();
+        });
+      } else {
+        attempt();
+      }
+
+      return cancelRefFn;
+    },
+    [refreshAtBottom, setIsAtBottom, setMode, setScrollTop, updateReadingAnchor],
+  );
 
   const returnToLatest = useCallback(() => {
     if (adoptRafRef.current !== null) {
@@ -761,6 +1180,14 @@ export function useConversationScrollController(): ConversationScrollController 
       const element = scrollElementRef.current;
       if (!element) return;
       event.preventDefault();
+      // When message-ID anchor restoration owns this session, swallow stale
+      // pixel-based restore events so they never overwrite the anchored position.
+      if (
+        messageAnchorRestoreActiveRef.current ||
+        performance.now() < messageAnchorRestoreGuardUntilRef.current
+      ) {
+        return;
+      }
       setMode("MANUAL_READING");
       setHasNewContent(false);
       const next = clamp(top, 0, maxScrollTop(element));
@@ -819,6 +1246,8 @@ export function useConversationScrollController(): ConversationScrollController 
 
   useEffect(
     () => () => {
+      activeAnchorRestoreCancelRef.current?.();
+      activeAnchorRestoreCancelRef.current = null;
       contentObserverRef.current?.disconnect();
       if (layoutFrameRef.current !== null) {
         window.cancelAnimationFrame(layoutFrameRef.current);
@@ -850,6 +1279,7 @@ export function useConversationScrollController(): ConversationScrollController 
       notifyUserTurnStarted,
       returnToLatest,
       restoreScrollSnapshot,
+      restoreToMessageAnchor,
       scrollMessageIntoView,
       scrollRef,
       resetConversation,
@@ -874,6 +1304,7 @@ export function useConversationScrollController(): ConversationScrollController 
       notifyUserTurnStarted,
       returnToLatest,
       restoreScrollSnapshot,
+      restoreToMessageAnchor,
       scrollMessageIntoView,
       scrollRef,
       resetConversation,

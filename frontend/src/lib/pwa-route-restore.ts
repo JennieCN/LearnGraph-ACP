@@ -142,6 +142,25 @@ export function isDocumentRoutePath(routePath: string): boolean {
   return /^\/w\/[^/]+\/documents\/[^/]+(?:\/|$)/.test(pathname);
 }
 
+export function isSourcesRoutePath(routePath: string): boolean {
+  const { pathname } = splitPathnameAndSearch(routePath);
+  return /^\/w\/[^/]+\/sources\/?$/.test(pathname);
+}
+
+/**
+ * Normalizes a route key for scroll & retention tracking.
+ * Chat session routes (`/w/:wid/chat/:sessionId`) collapse temporary query
+ * rewrites such as `?mode=goal` down to their `pathname` so in-flight
+ * restoration and saved entries are never invalidated by query churn.
+ */
+export function normalizeRouteKey(route: string): string {
+  const withoutHash = stripHash(route);
+  if (isChatRoutePath(withoutHash)) {
+    return splitPathnameAndSearch(withoutHash).pathname;
+  }
+  return withoutHash;
+}
+
 /**
  * Persist the last visited valid workspace route (`pathname + search`) isolated
  * by `workspaceId`.
@@ -334,7 +353,10 @@ function readScrollMap(now: number = Date.now()): SavedScrollPositionMap {
         continue;
       }
       if (now - candidate.updatedAt > PWA_SCROLL_TTL_MS) continue;
-      result[routeKey] = {
+      const normalizedKey = normalizeRouteKey(routeKey);
+      const existing = result[normalizedKey];
+      if (existing && existing.updatedAt >= candidate.updatedAt) continue;
+      result[normalizedKey] = {
         scrollTop: Math.round(candidate.scrollTop),
         atBottom: candidate.atBottom,
         updatedAt: candidate.updatedAt,
@@ -374,7 +396,7 @@ export function saveScrollPosition(
   routeKey: string,
   position: { scrollTop: number; atBottom: boolean; updatedAt?: number },
 ): void {
-  const normalized = stripHash(routeKey);
+  const normalized = normalizeRouteKey(routeKey);
   if (!normalized.startsWith("/w/")) return;
 
   const now = position.updatedAt ?? Date.now();
@@ -391,7 +413,7 @@ export function readSavedScrollPosition(
   routeKey: string,
   now: number = Date.now(),
 ): SavedScrollPosition | null {
-  const normalized = stripHash(routeKey);
+  const normalized = normalizeRouteKey(routeKey);
   if (!normalized.startsWith("/w/")) return null;
   const map = readScrollMap(now);
   return map[normalized] ?? null;
@@ -404,7 +426,7 @@ export function readAllSavedScrollPositions(
 }
 
 export function clearSavedScrollPosition(routeKey: string): void {
-  const normalized = stripHash(routeKey);
+  const normalized = normalizeRouteKey(routeKey);
   const map = readScrollMap();
   if (!(normalized in map)) return;
   delete map[normalized];
@@ -439,7 +461,9 @@ export function clearSavedScrollPositions(workspaceId?: string): void {
 /**
  * Resolves the primary scroll container for the given workspace route:
  * - Chat pages: `[data-conversation-scroll]`
- * - Document reader pages: `.document-learning-main` (fallback `.workspace-main`)
+ * - Chats list tab: `[data-mobile-primary-scroll="chats"]` (fallback `.workspace-main`)
+ * - Sources / file library tab: `[data-mobile-primary-scroll="sources"]` -> `.file-library-results` (fallback `.workspace-main`)
+ * - Document reader pages: `.document-pdf-surface--continuous` -> `.document-learning-main` (fallback `.workspace-main`)
  * - Other workspace pages: `.workspace-main`
  */
 export function resolvePrimaryScrollContainer(routePath: string): HTMLElement | null {
@@ -453,8 +477,16 @@ export function resolvePrimaryScrollContainer(routePath: string): HTMLElement | 
       document.querySelector<HTMLElement>(".workspace-main")
     );
   }
+  if (isSourcesRoutePath(routePath)) {
+    return (
+      document.querySelector<HTMLElement>('[data-mobile-primary-scroll="sources"]') ??
+      document.querySelector<HTMLElement>(".file-library-results") ??
+      document.querySelector<HTMLElement>(".workspace-main")
+    );
+  }
   if (isDocumentRoutePath(routePath)) {
     return (
+      document.querySelector<HTMLElement>(".document-pdf-surface--continuous") ??
       document.querySelector<HTMLElement>(".document-learning-main") ??
       document.querySelector<HTMLElement>(".workspace-main")
     );
@@ -483,12 +515,12 @@ export interface RestoreScrollOptions {
  * Attempts to restore the saved scroll position for `routeKey` once the primary
  * scroll container has mounted and laid out scrollable content.
  *
- * - Chat routes with `atBottom === true` are left untouched so native
- *   stick-to-bottom behavior stays intact.
- * - Chat routes with `atBottom === false && scrollTop > 0` transition the
- *   conversation scroll controller into `MANUAL_READING` and smoothly restore
- *   to `scrollTop`.
- * - Non-chat routes restore `scrollTop` directly.
+ * - Chat routes (`/w/:wid/chat/:sessionId`) are delegated to the chat view's
+ *   `anchorMessageId` restorer so pixel-based polling never fights or overwrites
+ *   anchor restoration.
+ * - Continuous PDF document routes (`.document-pdf-surface--continuous`) are
+ *   delegated to `ContinuousPdfPages`'s `{ page, pageFraction }` restorer.
+ * - Other workspace routes restore `scrollTop` directly.
  * - Any user `touchstart` or `wheel` event immediately cancels pending
  *   restoration so the app never fights the user's scroll gesture.
  */
@@ -496,17 +528,22 @@ export function startScrollPositionRestore(
   routeKey: string,
   options: RestoreScrollOptions = {},
 ): { active: boolean; cancel: () => void } {
-  const saved = readSavedScrollPosition(routeKey);
+  const normalizedRouteKey = normalizeRouteKey(routeKey);
+  if (isChatRoutePath(normalizedRouteKey)) {
+    return { active: false, cancel: () => undefined };
+  }
+
+  const saved = readSavedScrollPosition(normalizedRouteKey);
   if (!saved || saved.scrollTop <= 0) {
     return { active: false, cancel: () => undefined };
   }
 
-  const isChat = isChatRoutePath(routeKey);
-  if (isChat && saved.atBottom) {
+  if (typeof window === "undefined" || typeof document === "undefined") {
     return { active: false, cancel: () => undefined };
   }
 
-  if (typeof window === "undefined" || typeof document === "undefined") {
+  const isDocument = isDocumentRoutePath(normalizedRouteKey);
+  if (isDocument && document.querySelector(".document-pdf-surface--continuous")) {
     return { active: false, cancel: () => undefined };
   }
 
@@ -546,31 +583,7 @@ export function startScrollPositionRestore(
   const applyRestore = (container: HTMLElement, targetTop: number) => {
     finished = true;
     cleanup();
-
-    if (isChat) {
-      const event = new CustomEvent(CONVERSATION_RESTORE_SCROLL_EVENT, {
-        cancelable: true,
-        detail: { scrollTop: targetTop, smooth: false },
-      });
-      window.dispatchEvent(event);
-      if (!event.defaultPrevented) {
-        if (typeof container.scrollTo === "function") {
-          try {
-            container.scrollTo({ top: targetTop, behavior: "auto" });
-          } catch {
-            container.scrollTop = targetTop;
-          }
-        } else {
-          container.scrollTop = targetTop;
-        }
-        if (container.scrollTop !== targetTop) {
-          container.scrollTop = targetTop;
-        }
-      }
-    } else {
-      container.scrollTop = targetTop;
-    }
-
+    container.scrollTop = targetTop;
     options.onRestored?.(targetTop);
   };
 
@@ -593,8 +606,13 @@ export function startScrollPositionRestore(
   const attempt = () => {
     if (finished) return;
 
-    const container = resolvePrimaryScrollContainer(routeKey);
+    const container = resolvePrimaryScrollContainer(normalizedRouteKey);
     const elapsed = Date.now() - startedAt;
+
+    if (isDocument && container?.classList.contains("document-pdf-surface--continuous")) {
+      cancel();
+      return;
+    }
 
     if (container) {
       const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
@@ -641,7 +659,8 @@ export function startScrollPositionRestore(
 
 /**
  * App-level mobile/PWA retention bridge:
- * - Persists the active valid workspace route (`pathname + search`) per workspace.
+ * - Persists the active valid workspace route (`pathname + search`, normalized
+ *   to `pathname` for chat sessions) per workspace.
  * - Records & restores primary scroll container positions with 250ms throttling
  *   and immediate synchronous flush on backgrounding (`hidden` / `pagehide`).
  * - Coordinates background Query Cache flushing & inactive heavy-cache trimming.
@@ -651,11 +670,11 @@ export function startScrollPositionRestore(
 export function usePwaMobileRetention(queryClient: QueryClient): void {
   const location = useLocation();
   const auth = useAuth();
-  const routeKey = `${location.pathname}${location.search}`;
+  const routeKey = normalizeRouteKey(`${location.pathname}${location.search}`);
   const fromPushNotification = Boolean(
     (location.state as { fromPushNotification?: unknown } | null)?.fromPushNotification,
   );
-  const hasHandledInitialRouteRef = useRef(false);
+  const pushNavigationKey = fromPushNotification ? location.key : "";
   const stateRef = useRef({
     authenticated: auth.authenticated,
     workspaceId: auth.workspaceId,
@@ -675,9 +694,6 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
     if (!auth.authenticated || !auth.workspaceId) return;
     if (!isValidWorkspaceRoute(auth.workspaceId, routeKey)) return;
 
-    const isColdStartRoute = !hasHandledInitialRouteRef.current;
-    hasHandledInitialRouteRef.current = true;
-
     saveLastWorkspaceRoute(auth.workspaceId, routeKey);
 
     stateRef.current.userInteracted = false;
@@ -691,9 +707,9 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
       window.dispatchEvent(new CustomEvent(CONVERSATION_SCROLL_BOTTOM_EVENT));
       return;
     }
-    if (isChat && !isColdStartRoute) {
-      // In-app session switches should land at the latest message naturally;
-      // only restore old chat scroll offsets on cold start.
+    if (isChat) {
+      // Chat reading position is restored via anchorMessageId in chat-pages.tsx;
+      // keep route memory above, but never fight it with pixel scrollTop polling.
       return;
     }
 
@@ -713,7 +729,7 @@ export function usePwaMobileRetention(queryClient: QueryClient): void {
       restore.cancel();
       stateRef.current.restorePending = false;
     };
-  }, [auth.authenticated, auth.workspaceId, fromPushNotification, location.key, routeKey]);
+  }, [auth.authenticated, auth.workspaceId, fromPushNotification, pushNavigationKey, routeKey]);
 
   // 2. Throttled scroll tracking + background flush & memory trimming.
   useEffect(() => {

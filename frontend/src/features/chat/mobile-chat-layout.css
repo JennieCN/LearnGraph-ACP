@@ -231,9 +231,25 @@
     font-size: 12.5px;
   }
 
-  /* Phone message bubbles: remove persistent user action bar; keep assistant actions quiet. */
+  /* Phone message bubbles: remove persistent desktop user action bar;
+     keep a subtle tap-only trigger outside the bubble so native iOS text selection
+     and handle dragging inside [data-message-content] are never hijacked. */
   .chat-canvas-page.is-phone-viewport .chat-message-actions--user {
     display: none !important;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-message-actions--user-phone {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    margin-top: 2px;
+    min-height: 24px;
+    opacity: 0.48;
+  }
+
+  .chat-canvas-page.is-phone-viewport .chat-message-actions--user-phone:active,
+  .chat-canvas-page.is-phone-viewport .chat-message-actions--user-phone:focus-within {
+    opacity: 1;
   }
 
   .chat-canvas-page.is-phone-viewport .chat-message-actions--phone-minimal {
@@ -245,6 +261,50 @@
   .chat-canvas-page.is-phone-viewport .chat-message-actions--phone-minimal:active,
   .chat-canvas-page.is-phone-viewport .chat-message-actions--phone-minimal:focus-within {
     opacity: 1;
+  }
+
+  /* Guarantee native iOS text selection, magnifier, and handle dragging on chat content. */
+  .chat-canvas-page.is-phone-viewport [data-message-content],
+  .chat-canvas-page.is-phone-viewport [data-message-selectable-text] {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+  }
+
+  /* Fixed bottom selection action bar above the mobile composer dock. */
+  .chat-canvas-page.is-phone-viewport .mobile-selection-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 12px 6px;
+    padding: 6px 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--background) 96%, var(--muted));
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+    flex: 0 0 auto;
+    z-index: 40;
+  }
+
+  .chat-canvas-page.is-phone-viewport .mobile-selection-bar__preview {
+    min-width: 0;
+    flex: 1 1 auto;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chat-canvas-page.is-phone-viewport .mobile-selection-bar__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
   }
 
   /* Ensure complete text rendering on narrow iOS screens: no accidental

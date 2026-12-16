@@ -297,7 +297,7 @@ describe("Phase 2A phone chat native UX (< 768px)", () => {
     }
   }, 15_000);
 
-  it("supports long-press iOS Action Sheet on user & assistant bubbles, converges assistant icons to <= 2, and hides Copy Message ID on phone (< 768px)", async () => {
+  it("keeps message text free of long-press hijack for native iOS selection while tap triggers open iOS Action Sheet without Copy Message ID (< 768px)", async () => {
     stubViewportMatchMedia(390);
     const sessionId = `sess-bubble-${crypto.randomUUID()}`;
     makeExistingSessionApis(sessionId);
@@ -320,7 +320,7 @@ describe("Phase 2A phone chat native UX (< 768px)", () => {
         expect(apiClient.get).toHaveBeenCalledWith("/providers/provider-1/models"),
       );
 
-      // User message has NO persistent bottom action bar on phone.
+      // User message has NO persistent desktop action bar on phone.
       expect(view.container.querySelector(".chat-message-actions--user")).toBeNull();
 
       // Assistant message bottom bar has at most 2 minimal icon buttons (Copy + More).
@@ -328,12 +328,24 @@ describe("Phase 2A phone chat native UX (< 768px)", () => {
       expect(assistantBar).toBeTruthy();
       expect(within(assistantBar as HTMLElement).getAllByRole("button")).toHaveLength(2);
 
-      // Long-press assistant message opens native iOS Bottom Action Sheet without developer "复制消息 ID".
+      // Message bubbles do NOT bind 500ms long-press contextMenu hijack, and message
+      // content marks data-native-context-menu="true" so iOS native text selection works.
       const assistantBubble = view.container.querySelector<HTMLElement>(
         '[data-message-id="assistant-msg-1234567890"]',
       )!;
+      const userBubble = view.container.querySelector<HTMLElement>(
+        '[data-message-id="user-msg-1"]',
+      )!;
+      expect(assistantBubble).not.toHaveAttribute("data-context-target");
+      expect(userBubble).not.toHaveAttribute("data-context-target");
+      const assistantContent = assistantBubble.querySelector<HTMLElement>("[data-message-content]")!;
+      const userContent = userBubble.querySelector<HTMLElement>("[data-message-content]")!;
+      expect(assistantContent).toHaveAttribute("data-native-context-menu", "true");
+      expect(userContent).toHaveAttribute("data-native-context-menu", "true");
+
+      // Long-pressing message text for 520ms must NOT intercept native iOS selection.
       vi.useFakeTimers();
-      fireEvent.pointerDown(assistantBubble, {
+      fireEvent.pointerDown(assistantContent, {
         isPrimary: true,
         pointerType: "touch",
         pointerId: 1,
@@ -341,10 +353,25 @@ describe("Phase 2A phone chat native UX (< 768px)", () => {
         clientX: 120,
         clientY: 220,
       });
+      fireEvent.pointerDown(userContent, {
+        isPrimary: true,
+        pointerType: "touch",
+        pointerId: 2,
+        button: 0,
+        clientX: 200,
+        clientY: 120,
+      });
       await act(async () => {
-        vi.advanceTimersByTime(520);
+        vi.advanceTimersByTime(600);
       });
       vi.useRealTimers();
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+      // Tapping assistant "更多操作" opens native iOS Bottom Action Sheet without developer "复制消息 ID".
+      const assistantMoreBtn = within(assistantBar as HTMLElement).getByRole("button", {
+        name: "更多操作",
+      });
+      fireEvent.click(assistantMoreBtn);
 
       const assistantSheet = screen.getByRole("menu", { name: "回答操作的操作" });
       expect(assistantSheet).toHaveClass("mobile-action-sheet");
@@ -358,23 +385,9 @@ describe("Phase 2A phone chat native UX (< 768px)", () => {
       fireEvent.click(within(assistantSheet).getByRole("button", { name: "取消" }));
       expect(screen.queryByRole("menu", { name: "回答操作的操作" })).not.toBeInTheDocument();
 
-      // Long-press user message opens native iOS Bottom Action Sheet with Copy & Edit.
-      const userBubble = view.container.querySelector<HTMLElement>(
-        '[data-message-id="user-msg-1"]',
-      )!;
-      vi.useFakeTimers();
-      fireEvent.pointerDown(userBubble, {
-        isPrimary: true,
-        pointerType: "touch",
-        pointerId: 2,
-        button: 0,
-        clientX: 200,
-        clientY: 120,
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(520);
-      });
-      vi.useRealTimers();
+      // Tapping user message's subtle "消息操作" trigger opens native iOS Bottom Action Sheet with Copy & Edit.
+      const userMoreBtn = within(userBubble).getByRole("button", { name: "消息操作" });
+      fireEvent.click(userMoreBtn);
 
       const userSheet = screen.getByRole("menu", { name: "消息操作的操作" });
       expect(userSheet).toHaveClass("mobile-action-sheet");

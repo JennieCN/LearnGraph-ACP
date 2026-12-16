@@ -16,7 +16,7 @@ import { englishReadingChunks, englishReadingFile, englishReadingRevision } from
 
 import { DocumentLearningPage, PDF_PAGE_STORAGE_KEY } from "./document-learning-page";
 import type { PendingDocumentSelection } from "./document-chat-panel";
-import type { TextSelectionHandler } from "@/components/resources/document-previewers";
+import { PDF_POSITION_CHANGE_EVENT, type TextSelectionHandler } from "@/components/resources/document-previewers";
 import { readerMarksKey, type ReaderMark } from "./reader-marks";
 import { readerVocabularyNotes } from "@/test/fixtures/reader-vocabulary";
 import { getGraph, listGraphs } from "@/api/graphs";
@@ -24,7 +24,7 @@ import { getMaterialReadingSummary, linkNodeResource } from "@/api/node-resource
 
 const previewCallbacks = vi.hoisted(() => ({
   pageCount: undefined as ((count: number) => void) | undefined,
-  visiblePageChange: undefined as ((page: number) => void) | undefined,
+  visiblePageChange: undefined as ((page: number, fraction?: number) => void) | undefined,
 }));
 
 vi.mock("@/api/files", async (importOriginal) => ({
@@ -56,14 +56,14 @@ vi.mock("@/components/resources/file-preview-content", () => ({
     onTextSelection?: TextSelectionHandler;
     audioDetails?: ReactNode;
     pdfPage?: number;
-    pdfJumpTo?: { rect?: { y: number } };
+    pdfJumpTo?: { rect?: { y: number }; fraction?: number };
     onPdfPageCountChange?: (count: number) => void;
-    onPdfVisiblePageChange?: (page: number) => void;
+    onPdfVisiblePageChange?: (page: number, fraction?: number) => void;
   }) => {
     previewCallbacks.pageCount = onPdfPageCountChange;
     previewCallbacks.visiblePageChange = onPdfVisiblePageChange;
     return (
-    <div data-testid="pdf-preview" data-reader-page={pdfPage} data-jump-y={pdfJumpTo?.rect?.y} onMouseUp={(event) => onTextSelection?.(event.currentTarget.dataset.selection || "Enterprise data analysis", { page: Number(event.currentTarget.dataset.page || 2), bounding_rects: [{ x: 0.1, y: 0.2, width: 0.5, height: 0.03 }] }, new DOMRect(20, 80, 120, 20))}>{audioDetails}</div>
+    <div data-testid="pdf-preview" data-reader-page={pdfPage} data-jump-y={pdfJumpTo?.rect?.y} data-jump-fraction={pdfJumpTo?.fraction} onMouseUp={(event) => onTextSelection?.(event.currentTarget.dataset.selection || "Enterprise data analysis", { page: Number(event.currentTarget.dataset.page || 2), bounding_rects: [{ x: 0.1, y: 0.2, width: 0.5, height: 0.03 }] }, new DOMRect(20, 80, 120, 20))}>{audioDetails}</div>
     );
   },
 }));
@@ -592,5 +592,81 @@ describe("document learning workbench", () => {
     expect(Object.keys(stored).length).toBeLessThanOrEqual(50);
     expect(stored[fileId]?.page).toBe(14);
     expect(stored["old-doc-1"]).toBeUndefined();
+  });
+
+  it("persists and restores { page, fraction } on cold start, scroll events, visibilitychange hidden, and supports legacy numeric entries", async () => {
+    const fileId = "fraction-pdf";
+    const localTime = Date.UTC(2026, 11, 16, 14, 0, 0);
+    localStorage.setItem(
+      PDF_PAGE_STORAGE_KEY,
+      JSON.stringify({
+        "legacy-numeric-doc": 6,
+        [fileId]: { page: 5, fraction: 0.42, updatedAt: localTime },
+      }),
+    );
+    vi.mocked(listFiles).mockResolvedValue([
+      {
+        ...imageFile,
+        id: fileId,
+        original_name: "fraction.pdf",
+        mime_type: "application/pdf",
+        parse_capability: "indexed_qa",
+      },
+    ]);
+    vi.mocked(listFileChunks).mockResolvedValue([]);
+    vi.mocked(listDocumentRevisions).mockResolvedValue([]);
+    vi.mocked(listDocumentConceptBranches).mockResolvedValue([]);
+    vi.mocked(listProviders).mockResolvedValue([]);
+
+    renderWithProviders(
+      <Routes>
+        <Route element={<DocumentLearningPage />} path="/w/:workspaceId/documents/:fileId" />
+      </Routes>,
+      { initialEntries: [`/w/ws/documents/${fileId}`] },
+    );
+
+    const preview = await screen.findByTestId("pdf-preview");
+    expect(preview).toHaveAttribute("data-reader-page", "5");
+    expect(preview).toHaveAttribute("data-jump-fraction", "0.42");
+
+    // Simulate scroll updating pageFraction within page 5 via PDF_POSITION_CHANGE_EVENT.
+    act(() => {
+      preview.dispatchEvent(
+        new CustomEvent(PDF_POSITION_CHANGE_EVENT, {
+          bubbles: true,
+          detail: { page: 5, fraction: 0.67 },
+        }),
+      );
+    });
+    const afterScroll = JSON.parse(localStorage.getItem(PDF_PAGE_STORAGE_KEY)!) as Record<
+      string,
+      { page: number; fraction?: number }
+    >;
+    expect(afterScroll[fileId]).toMatchObject({ page: 5, fraction: 0.67 });
+    // Legacy numeric entry was preserved and migrated cleanly.
+    expect(afterScroll["legacy-numeric-doc"]?.page).toBe(6);
+
+    // Flush on visibilitychange === "hidden" preserves exact { page, fraction }.
+    localStorage.removeItem(PDF_PAGE_STORAGE_KEY);
+    const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    try {
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    } finally {
+      if (originalHidden) Object.defineProperty(document, "hidden", originalHidden);
+      else Reflect.deleteProperty(document, "hidden");
+      if (originalVisibility) Object.defineProperty(document, "visibilityState", originalVisibility);
+      else Reflect.deleteProperty(document, "visibilityState");
+    }
+
+    const flushed = JSON.parse(localStorage.getItem(PDF_PAGE_STORAGE_KEY)!) as Record<
+      string,
+      { page: number; fraction?: number }
+    >;
+    expect(flushed[fileId]).toMatchObject({ page: 5, fraction: 0.67 });
   });
 });

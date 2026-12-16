@@ -17,6 +17,8 @@ function Objects({ action, primary }: { action: (kind: string) => void; primary:
       <button {...menu.trigger(target("file"))}>More</button>
       <input aria-label="editable" />
       <p data-native-context-menu>Ordinary text</p>
+      <div data-message-content><p>Assistant reply text</p></div>
+      <div className="document-pdf-text-layer"><span>PDF text layer</span></div>
     </article>
   </div>;
 }
@@ -176,5 +178,40 @@ describe("object context menu", () => {
     act(() => vi.advanceTimersByTime(600));
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     file.parentElement!.removeAttribute("data-panning");
+  });
+
+  it("cancels pending long-press menu immediately when selectionchange yields a non-collapsed selection", () => {
+    vi.useFakeTimers();
+    const { file } = fixture();
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+
+    touch(file, "pointerdown", { x: 40 });
+    act(() => vi.advanceTimersByTime(200));
+
+    // Simulate iOS native selection appearing mid-long-press
+    selection.selectAllChildren(screen.getByText("Ordinary text"));
+    try {
+      act(() => {
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      act(() => vi.advanceTimersByTime(400));
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
+
+  it("yields touch long-press and contextmenu inside [data-native-context-menu], [data-message-content], and .document-pdf-text-layer", () => {
+    vi.useFakeTimers();
+    fixture();
+
+    for (const text of ["Ordinary text", "Assistant reply text", "PDF text layer"]) {
+      const node = screen.getByText(text);
+      expect(fireEvent.contextMenu(node)).toBe(true);
+      touch(node, "pointerdown", { x: 40 });
+      act(() => vi.advanceTimersByTime(600));
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    }
   });
 });

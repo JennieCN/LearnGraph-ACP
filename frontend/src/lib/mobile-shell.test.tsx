@@ -415,6 +415,52 @@ describe("真·整页跟手左缘右滑返回", () => {
       touch("touchend", main, [], [{ identifier: 52, clientX: 14, clientY: 360 }]);
     });
   });
+
+  it("存在非折叠文本选区时，左缘 <= 28px touchstart 直接放行，不注册非被动 touchmove 也不触发右滑返回", () => {
+    mockPhoneMatchMedia(true);
+    const onEdgeBack = vi.fn();
+    const addSpy = vi.spyOn(window, "addEventListener");
+
+    function SelectionHarness() {
+      useMobileDrawerDrag({
+        leftAvailable: false,
+        rightAvailable: false,
+        onCommit: vi.fn(),
+        edgeBackEnabled: true,
+        onEdgeBack,
+      });
+      return (
+        <main className="workspace-main" data-testid="page-main">
+          <p data-testid="selectable-text">可选中的聊天正文内容</p>
+        </main>
+      );
+    }
+
+    const view = render(<SelectionHarness />);
+    const main = view.getByTestId("page-main");
+    const paragraph = view.getByTestId("selectable-text");
+    defineBox(main, { clientWidth: 390, scrollWidth: 390, width: 390 });
+
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(paragraph);
+    expect(selection.isCollapsed).toBe(false);
+
+    try {
+      act(() => {
+        touch("touchstart", paragraph, [{ identifier: 61, clientX: 10, clientY: 220 }]);
+        touch("touchmove", paragraph, [{ identifier: 61, clientX: 200, clientY: 222 }]);
+        touch("touchend", paragraph, [], [{ identifier: 61, clientX: 200, clientY: 222 }]);
+      });
+
+      // 不注册非被动 touchmove，也不平移整页或触发返回
+      expect(addSpy.mock.calls.filter(([type]) => type === "touchmove")).toHaveLength(0);
+      expect(document.documentElement.hasAttribute("data-edge-back-dragging")).toBe(false);
+      expect(main.style.transform).toBe("");
+      expect(onEdgeBack).not.toHaveBeenCalled();
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
 });
 
 describe("useMobilePullToRefresh 实体阻尼下拉刷新", () => {

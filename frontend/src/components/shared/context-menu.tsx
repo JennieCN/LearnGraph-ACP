@@ -230,7 +230,7 @@ function ContextMenu({ menu, close }: { menu: OpenMenu; close: () => void }) {
   </DropdownMenu>;
 }
 
-const nativeSelector = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [data-native-context-menu], [role="textbox"]';
+const nativeSelector = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [data-native-context-menu], [data-message-content], .document-pdf-text-layer, [role="textbox"]';
 function nativeTarget(target: EventTarget | null) {
   if (!(target instanceof Element) || target.closest(nativeSelector)) return true;
   const selection = target.ownerDocument.getSelection();
@@ -279,6 +279,10 @@ export function useContextMenu() {
       const doc = origin.ownerDocument;
       const { pointerId, clientX: x, clientY: y } = event;
       gesture.current = { origin, until: Date.now() + 1200 };
+      function hasActiveSelection() {
+        const selection = doc.getSelection();
+        return Boolean(selection && !selection.isCollapsed);
+      }
       function cancel() {
         window.clearTimeout(timer);
         doc.removeEventListener("pointerdown", cancel, true);
@@ -288,7 +292,13 @@ export function useContextMenu() {
         doc.removeEventListener("scroll", cancel, true);
         doc.removeEventListener("wheel", cancel, true);
         doc.removeEventListener("dragstart", cancel, true);
+        doc.removeEventListener("selectionchange", onSelectionChange);
         cancelRef.current = undefined;
+      }
+      function onSelectionChange() {
+        if (hasActiveSelection()) {
+          cancel();
+        }
       }
       function isCanvasPanning() {
         return Boolean(
@@ -305,8 +315,9 @@ export function useContextMenu() {
       }
       const timer = window.setTimeout(() => {
         const panning = isCanvasPanning();
+        const selecting = hasActiveSelection();
         cancel();
-        if (panning) return;
+        if (panning || selecting) return;
         if (!open(target, origin, { x, y }, { touch: true, focus })) return;
         const clear = () => {
           window.clearTimeout(expiry);
@@ -331,6 +342,7 @@ export function useContextMenu() {
       doc.addEventListener("scroll", cancel, { capture: true, passive: true });
       doc.addEventListener("wheel", cancel, { capture: true, passive: true });
       doc.addEventListener("dragstart", cancel, { capture: true, passive: true });
+      doc.addEventListener("selectionchange", onSelectionChange, { passive: true });
     },
   };
   const trigger = (target: ContextTarget) => ({

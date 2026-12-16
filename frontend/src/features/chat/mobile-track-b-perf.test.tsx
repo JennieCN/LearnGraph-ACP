@@ -311,6 +311,21 @@ describe("Track B: P1-5 mobile hot-mount window, history collapse threshold, and
         isEditing: false,
       }).backgroundTrimmed,
     ).toBe(false);
+
+    // Phone hidden + near reading anchor (±2) -> stays eagerMounted and NEVER backgroundTrimmed
+    const nearAnchor = computeLazyMessageMountPolicy({
+      isPhoneViewport: true,
+      isDocumentHidden: true,
+      messageIndex: 2,
+      totalVisibleRows: total,
+      role: "assistant",
+      isMessageInFlight: false,
+      hasActiveVoiceTask: false,
+      isEditing: false,
+      isNearReadingAnchor: true,
+    });
+    expect(nearAnchor.eagerMount).toBe(true);
+    expect(nearAnchor.backgroundTrimmed).toBe(false);
   });
 
   it("LazyMessageMount preserves measured placeholder height while backgroundTrimmed and restores immediately on visible", () => {

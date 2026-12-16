@@ -13,10 +13,12 @@ import {
   isValidWorkspaceRoute,
   MAX_SAVED_SCROLL_ROUTES,
   MobileRetentionBridge,
+  normalizeRouteKey,
   PWA_ROUTE_TTL_MS,
   readAllSavedScrollPositions,
   readLastWorkspaceRoute,
   readSavedScrollPosition,
+  resolvePrimaryScrollContainer,
   resolveRootRedirectTarget,
   saveLastWorkspaceRoute,
   saveScrollPosition,
@@ -253,7 +255,7 @@ describe("pwa-route-restore", () => {
       scroller.remove();
     });
 
-    it("restores an upward reading scrollTop immediately on chat pages when atBottom === false", () => {
+    it("delegates chat scroll restoration to anchorMessageId instead of pixel-writing scrollTop", () => {
       const scroller = document.createElement("div");
       scroller.setAttribute("data-conversation-scroll", "true");
       setScrollMetrics(scroller, { scrollTop: 0, scrollHeight: 2400, clientHeight: 800 });
@@ -266,6 +268,7 @@ describe("pwa-route-restore", () => {
       document.body.appendChild(scroller);
 
       const route = "/w/ws-1/chat/s-review";
+      saveLastWorkspaceRoute("ws-1", route);
       saveScrollPosition(route, { scrollTop: 640, atBottom: false });
 
       const events: CustomEvent[] = [];
@@ -274,21 +277,114 @@ describe("pwa-route-restore", () => {
 
       const onRestored = vi.fn();
       const handle = startScrollPositionRestore(route, { onRestored });
-      expect(handle.active).toBe(true);
+      expect(handle.active).toBe(false);
 
-      vi.advanceTimersByTime(100);
+      vi.advanceTimersByTime(200);
 
-      expect(events).toHaveLength(1);
-      expect(events[0].detail).toEqual({ scrollTop: 640, smooth: false });
-      expect(scrollToSpy).toHaveBeenCalledWith({ top: 640, behavior: "auto" });
-      expect(scroller.scrollTop).toBe(640);
-      expect(onRestored).toHaveBeenCalledWith(640);
+      expect(readLastWorkspaceRoute("ws-1")).toBe(route);
+      expect(events).toHaveLength(0);
+      expect(scrollToSpy).not.toHaveBeenCalled();
+      expect(scroller.scrollTop).toBe(0);
+      expect(onRestored).not.toHaveBeenCalled();
 
       window.removeEventListener(CONVERSATION_RESTORE_SCROLL_EVENT, onRestoreEvent);
       scroller.remove();
     });
 
-    it("restores scrollTop on non-chat .workspace-main and .document-learning-main pages", () => {
+    it("normalizes chat route keys across ?mode=goal rewrites and preserves retention without resetting", () => {
+      expect(normalizeRouteKey("/w/ws-1/chat/s-goal?mode=goal")).toBe("/w/ws-1/chat/s-goal");
+      expect(normalizeRouteKey("/w/ws-1/chat/s-goal?mode=goal#top")).toBe("/w/ws-1/chat/s-goal");
+      expect(normalizeRouteKey("/w/ws-1/documents/doc-1?page=3")).toBe("/w/ws-1/documents/doc-1?page=3");
+
+      saveScrollPosition("/w/ws-1/chat/s-goal?mode=goal", { scrollTop: 520, atBottom: false });
+      expect(readSavedScrollPosition("/w/ws-1/chat/s-goal")?.scrollTop).toBe(520);
+      expect(readSavedScrollPosition("/w/ws-1/chat/s-goal?mode=goal&from=home")?.scrollTop).toBe(520);
+
+      setMatchMedia({ "(max-width: 1023px)": true });
+      const queryClient = new QueryClient();
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <AuthContext.Provider value={makeAuthValue()}>
+            <MemoryRouter initialEntries={["/w/ws-1/chat/s-goal"]}>
+              <MobileRetentionBridge queryClient={queryClient} />
+              <div data-conversation-scroll="true" />
+            </MemoryRouter>
+          </AuthContext.Provider>
+        </QueryClientProvider>,
+      );
+
+      expect(readLastWorkspaceRoute("ws-1")).toBe("/w/ws-1/chat/s-goal");
+
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <AuthContext.Provider value={makeAuthValue()}>
+            <MemoryRouter initialEntries={["/w/ws-1/chat/s-goal?mode=goal"]}>
+              <MobileRetentionBridge queryClient={queryClient} />
+              <div data-conversation-scroll="true" />
+            </MemoryRouter>
+          </AuthContext.Provider>
+        </QueryClientProvider>,
+      );
+
+      expect(readLastWorkspaceRoute("ws-1")).toBe("/w/ws-1/chat/s-goal");
+    });
+
+    it("resolves /sources to [data-mobile-primary-scroll='sources'] or .file-library-results before .workspace-main", () => {
+      const main = document.createElement("main");
+      main.className = "workspace-main";
+      setScrollMetrics(main, { scrollTop: 0, scrollHeight: 700, clientHeight: 700 });
+
+      const results = document.createElement("div");
+      results.className = "file-library-results";
+      setScrollMetrics(results, { scrollTop: 0, scrollHeight: 2800, clientHeight: 700 });
+      main.appendChild(results);
+      document.body.appendChild(main);
+
+      expect(resolvePrimaryScrollContainer("/w/ws-1/sources")).toBe(results);
+
+      const route = "/w/ws-1/sources";
+      saveScrollPosition(route, { scrollTop: 610, atBottom: false });
+      const handle = startScrollPositionRestore(route);
+      expect(handle.active).toBe(true);
+      vi.advanceTimersByTime(100);
+      expect(results.scrollTop).toBe(610);
+      expect(main.scrollTop).toBe(0);
+
+      const explicit = document.createElement("div");
+      explicit.setAttribute("data-mobile-primary-scroll", "sources");
+      main.appendChild(explicit);
+      expect(resolvePrimaryScrollContainer("/w/ws-1/sources")).toBe(explicit);
+
+      main.remove();
+    });
+
+    it("resolves /documents/:id to .document-pdf-surface--continuous and skips pixel restore in continuous PDF mode", () => {
+      const reader = document.createElement("main");
+      reader.className = "document-learning-main";
+      setScrollMetrics(reader, { scrollTop: 0, scrollHeight: 4000, clientHeight: 700 });
+
+      const pdfSurface = document.createElement("div");
+      pdfSurface.className = "document-pdf-surface document-pdf-surface--continuous";
+      setScrollMetrics(pdfSurface, { scrollTop: 0, scrollHeight: 6000, clientHeight: 700 });
+      reader.appendChild(pdfSurface);
+      document.body.appendChild(reader);
+
+      const docRoute = "/w/ws-1/documents/pdf-continuous";
+      expect(resolvePrimaryScrollContainer(docRoute)).toBe(pdfSurface);
+
+      saveScrollPosition(docRoute, { scrollTop: 1800, atBottom: false });
+      const onRestored = vi.fn();
+      const handle = startScrollPositionRestore(docRoute, { onRestored });
+      expect(handle.active).toBe(false);
+      vi.advanceTimersByTime(200);
+      expect(pdfSurface.scrollTop).toBe(0);
+      expect(reader.scrollTop).toBe(0);
+      expect(onRestored).not.toHaveBeenCalled();
+
+      reader.remove();
+    });
+
+    it("restores scrollTop on non-chat .workspace-main and non-PDF .document-learning-main pages", () => {
       const main = document.createElement("main");
       main.className = "workspace-main";
       setScrollMetrics(main, { scrollTop: 0, scrollHeight: 3000, clientHeight: 700 });
@@ -309,7 +405,7 @@ describe("pwa-route-restore", () => {
       setScrollMetrics(reader, { scrollTop: 0, scrollHeight: 4000, clientHeight: 700 });
       document.body.appendChild(reader);
 
-      const docRoute = "/w/ws-1/documents/pdf-1";
+      const docRoute = "/w/ws-1/documents/md-1";
       saveScrollPosition(docRoute, { scrollTop: 1500, atBottom: false });
       startScrollPositionRestore(docRoute);
       vi.advanceTimersByTime(100);
@@ -321,11 +417,11 @@ describe("pwa-route-restore", () => {
     it("immediately cancels pending restoration when the user touches or wheels", () => {
       // Container starts not yet scrollable (data still loading).
       const scroller = document.createElement("div");
-      scroller.setAttribute("data-conversation-scroll", "true");
+      scroller.className = "file-library-results";
       setScrollMetrics(scroller, { scrollTop: 0, scrollHeight: 700, clientHeight: 700 });
       document.body.appendChild(scroller);
 
-      const route = "/w/ws-1/chat/s-cancel";
+      const route = "/w/ws-1/sources";
       saveScrollPosition(route, { scrollTop: 500, atBottom: false });
 
       const onCancelled = vi.fn();

@@ -23,12 +23,35 @@ export function readPrimaryTabScrollTop(pathname: string): number | undefined {
   return primaryTabScrollCache.get(pathname);
 }
 
-function resolveTabScrollElement(pathname: string): HTMLElement | null {
+function resolveTabScrollElement(
+  pathname: string,
+  allowWorkspaceMainFallback = true,
+): HTMLElement | null {
   if (typeof document === "undefined") return null;
   if (/\/chats\/?$/.test(pathname)) {
     return (
       document.querySelector<HTMLElement>('[data-mobile-primary-scroll="chats"]') ??
-      document.querySelector<HTMLElement>(".workspace-main")
+      (allowWorkspaceMainFallback
+        ? document.querySelector<HTMLElement>(".workspace-main")
+        : null)
+    );
+  }
+  if (/\/sources\/?$/.test(pathname)) {
+    return (
+      document.querySelector<HTMLElement>('[data-mobile-primary-scroll="sources"]') ??
+      document.querySelector<HTMLElement>(".file-library-results") ??
+      (allowWorkspaceMainFallback
+        ? document.querySelector<HTMLElement>(".workspace-main")
+        : null)
+    );
+  }
+  if (/\/documents\/[^/]+(?:\/|$)/.test(pathname)) {
+    return (
+      document.querySelector<HTMLElement>(".document-pdf-surface--continuous") ??
+      document.querySelector<HTMLElement>(".document-learning-main") ??
+      (allowWorkspaceMainFallback
+        ? document.querySelector<HTMLElement>(".workspace-main")
+        : null)
     );
   }
   return document.querySelector<HTMLElement>(".workspace-main");
@@ -129,7 +152,10 @@ export function RouteMotion({
     }
     const currentPath = location.pathname;
     const capture = () => {
-      const scroller = resolveTabScrollElement(currentPath);
+      // During unmount cleanup, dedicated per-tab scrollers (chats/sources)
+      // are already detached from the DOM; avoid falling back to the
+      // overflow-hidden `.workspace-main` and clobbering the cached offset with 0.
+      const scroller = resolveTabScrollElement(currentPath, false);
       if (scroller) {
         primaryTabScrollCache.set(currentPath, scroller.scrollTop);
       }

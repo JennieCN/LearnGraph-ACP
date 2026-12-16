@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { BookOpenText, FileText, Highlighter, Sparkles, X } from "lucide-react";
 import { tx as translateUi, useI18n as useUiLocale } from "@/lib/i18n";
@@ -6,11 +6,27 @@ import { Button } from "@/components/ui/button";
 import type { FileTextChunk } from "@/types/files";
 
 export const MOBILE_SELECTION_DEBOUNCE_MS = 120;
+export const MOBILE_SELECTION_CLEAR_SUSPEND_MS = 400;
+
+let activeSelectionBarGuardUntil = 0;
+
+function extendSelectionBarGuard(ms = MOBILE_SELECTION_CLEAR_SUSPEND_MS) {
+  const until = Date.now() + Math.max(0, ms);
+  if (until > activeSelectionBarGuardUntil) {
+    activeSelectionBarGuardUntil = until;
+  }
+}
 
 export interface DetectedMobileSelection {
   text: string;
   locator: Record<string, unknown>;
   knownChunk?: FileTextChunk;
+}
+
+export interface MobileReaderSelectionController {
+  suspendClear: (ms?: number) => void;
+  getSnapshot: () => DetectedMobileSelection | null;
+  clearSnapshot: () => void;
 }
 
 function asElement(node: Node | null): Element | null {
@@ -26,7 +42,7 @@ function isNodeInside(container: HTMLElement, node: Node | null): boolean {
 
 function extractNormalizedBoundingRects(range: Range, pageElement: Element) {
   const pageRect = pageElement.getBoundingClientRect();
-  if (pageRect.width <= 0 || pageRect.height <= 0) return [];
+  if (pageRect.width <= 0 || pageRect.height <= 0 || !range.getClientRects) return [];
   return Array.from(range.getClientRects())
     .filter((rect) => rect.width > 0 && rect.height > 0)
     .slice(0, 200)
@@ -56,7 +72,7 @@ export function useMobileReaderSelection({
   currentSelection: DetectedMobileSelection | null;
   onSelect: (selection: DetectedMobileSelection) => void;
   onClear: () => void;
-}): void {
+}): MobileReaderSelectionController {
   const latestRef = useRef({
     chunks,
     isPdf,
@@ -65,6 +81,16 @@ export function useMobileReaderSelection({
     onSelect,
     onClear,
   });
+  const timerRef = useRef<number | undefined>(undefined);
+  const suspendUntilRef = useRef(0);
+  const snapshotRef = useRef<DetectedMobileSelection | null>(
+    currentSelection && currentSelection.text.trim() ? currentSelection : null,
+  );
+
+  if (currentSelection && currentSelection.text.trim()) {
+    snapshotRef.current = currentSelection;
+  }
+
   useEffect(() => {
     latestRef.current = {
       chunks,
@@ -76,11 +102,29 @@ export function useMobileReaderSelection({
     };
   });
 
+  const suspendClear = useCallback((ms = MOBILE_SELECTION_CLEAR_SUSPEND_MS) => {
+    const until = Date.now() + Math.max(0, ms);
+    if (until > suspendUntilRef.current) {
+      suspendUntilRef.current = until;
+    }
+    extendSelectionBarGuard(ms);
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+  }, []);
+
+  const getSnapshot = useCallback(() => snapshotRef.current, []);
+
+  const clearSnapshot = useCallback(() => {
+    snapshotRef.current = null;
+  }, []);
+
   useEffect(() => {
     if (!enabled || typeof document === "undefined") return;
-    let timer: number | undefined;
 
     const evaluate = () => {
+      timerRef.current = undefined;
       const container = containerRef.current;
       const {
         chunks: currentChunks,
@@ -91,10 +135,23 @@ export function useMobileReaderSelection({
         onClear: emitClear,
       } = latestRef.current;
 
+      const emitClearIfAllowed = () => {
+        const now = Date.now();
+        if (now < suspendUntilRef.current || now < activeSelectionBarGuardUntil) {
+          return;
+        }
+        emitClear();
+      };
+
+      const commitSelection = (detected: DetectedMobileSelection) => {
+        snapshotRef.current = detected;
+        emitSelect(detected);
+      };
+
       if (!container) return;
       const selection = window.getSelection();
       if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
-        emitClear();
+        emitClearIfAllowed();
         return;
       }
 
@@ -103,13 +160,13 @@ export function useMobileReaderSelection({
       const focusInside = isNodeInside(container, selection.focusNode);
       const commonInside = isNodeInside(container, range.commonAncestorContainer);
       if (!commonInside && !(anchorInside && focusInside)) {
-        emitClear();
+        emitClearIfAllowed();
         return;
       }
 
       const text = selection.toString().trim();
       if (!text) {
-        emitClear();
+        emitClearIfAllowed();
         return;
       }
 
@@ -119,7 +176,7 @@ export function useMobileReaderSelection({
       if (chunkEl) {
         const chunkId = chunkEl.getAttribute("data-chunk-id");
         const matchedChunk = currentChunks.find((item) => item.id === chunkId);
-        emitSelect({
+        commitSelection({
           text,
           locator: matchedChunk?.locator_json ?? {},
           knownChunk: matchedChunk,
@@ -135,7 +192,7 @@ export function useMobileReaderSelection({
         Array.isArray(existing.locator.bounding_rects) &&
         existing.locator.bounding_rects.length > 0
       ) {
-        emitSelect(existing);
+        commitSelection(existing);
         return;
       }
 
@@ -153,7 +210,7 @@ export function useMobileReaderSelection({
         const boundingRects = pdfPageEl
           ? extractNormalizedBoundingRects(range, pdfPageEl)
           : [];
-        emitSelect({
+        commitSelection({
           text,
           locator: {
             page: resolvedPage,
@@ -165,7 +222,7 @@ export function useMobileReaderSelection({
         return;
       }
 
-      emitSelect({
+      commitSelection({
         text,
         locator: existing?.text === text ? existing.locator : {},
         knownChunk: existing?.text === text ? existing.knownChunk : undefined,
@@ -173,22 +230,33 @@ export function useMobileReaderSelection({
     };
 
     const handleSelectionChange = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(evaluate, MOBILE_SELECTION_DEBOUNCE_MS);
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(evaluate, MOBILE_SELECTION_DEBOUNCE_MS);
     };
 
     document.addEventListener("selectionchange", handleSelectionChange);
     return () => {
-      window.clearTimeout(timer);
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = undefined;
+      }
       document.removeEventListener("selectionchange", handleSelectionChange);
     };
   }, [containerRef, enabled]);
+
+  return useMemo(
+    () => ({ suspendClear, getSnapshot, clearSnapshot }),
+    [suspendClear, getSnapshot, clearSnapshot],
+  );
 }
 
 export interface MobileReaderSelectionBarProps {
   open: boolean;
   selectedText: string;
   canHighlight: boolean;
+  onActionGuard?: () => void;
   onAskAi: () => void;
   onExplain: () => void;
   onSummarize: () => void;
@@ -200,6 +268,7 @@ export function MobileReaderSelectionBar({
   open,
   selectedText,
   canHighlight,
+  onActionGuard,
   onAskAi,
   onExplain,
   onSummarize,
@@ -207,9 +276,40 @@ export function MobileReaderSelectionBar({
   onCancel,
 }: MobileReaderSelectionBarProps) {
   useUiLocale();
-  if (!open || !selectedText.trim() || typeof document === "undefined") {
+  const trimmedText = selectedText.trim();
+  const snapshotTextRef = useRef(trimmedText);
+  if (trimmedText) {
+    snapshotTextRef.current = trimmedText;
+  }
+  const displayText = trimmedText || snapshotTextRef.current;
+
+  useEffect(() => {
+    if (!open) {
+      snapshotTextRef.current = "";
+      activeSelectionBarGuardUntil = 0;
+    }
+    return () => {
+      activeSelectionBarGuardUntil = 0;
+    };
+  }, [open]);
+
+  if (!open || !displayText || typeof document === "undefined") {
     return null;
   }
+
+  const guardInteraction = () => {
+    extendSelectionBarGuard(MOBILE_SELECTION_CLEAR_SUSPEND_MS);
+    onActionGuard?.();
+  };
+
+  const buttonGuardProps = {
+    onTouchStart: guardInteraction,
+    onPointerDown: guardInteraction,
+    onMouseDown: (event: React.MouseEvent<HTMLButtonElement>) => {
+      event.preventDefault();
+      guardInteraction();
+    },
+  };
 
   return createPortal(
     <div
@@ -217,14 +317,20 @@ export function MobileReaderSelectionBar({
       className="document-mobile-selection-bar"
       data-ios-lock-touch="true"
       data-mobile-selection-bar="true"
-      onMouseDown={(event) => event.preventDefault()}
+      onMouseDown={(event) => {
+        event.preventDefault();
+        guardInteraction();
+      }}
+      onPointerDown={guardInteraction}
+      onTouchStart={guardInteraction}
       role="toolbar"
     >
       <div className="document-mobile-selection-bar__preview">
-        <span className="truncate">“{selectedText}”</span>
+        <span className="truncate">“{displayText}”</span>
       </div>
       <div className="document-mobile-selection-bar__actions">
         <Button
+          {...buttonGuardProps}
           className="shrink-0 rounded-full"
           onClick={onAskAi}
           size="sm"
@@ -235,6 +341,7 @@ export function MobileReaderSelectionBar({
           {translateUi("问 AI", "Ask AI")}
         </Button>
         <Button
+          {...buttonGuardProps}
           className="shrink-0 rounded-full"
           onClick={onExplain}
           size="sm"
@@ -245,6 +352,7 @@ export function MobileReaderSelectionBar({
           {translateUi("解释", "Explain")}
         </Button>
         <Button
+          {...buttonGuardProps}
           className="shrink-0 rounded-full"
           onClick={onSummarize}
           size="sm"
@@ -256,6 +364,7 @@ export function MobileReaderSelectionBar({
         </Button>
         {canHighlight && onHighlight ? (
           <Button
+            {...buttonGuardProps}
             className="shrink-0 rounded-full"
             onClick={onHighlight}
             size="sm"
@@ -267,6 +376,7 @@ export function MobileReaderSelectionBar({
           </Button>
         ) : null}
         <Button
+          {...buttonGuardProps}
           className="ml-auto shrink-0 rounded-full"
           onClick={onCancel}
           size="sm"

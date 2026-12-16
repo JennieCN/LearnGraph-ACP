@@ -55,7 +55,7 @@ import { createReaderVocabularyMark, readerVocabularyContext } from "./reader-vo
 import { resolveReaderMarkLink } from "./reader-mark-link";
 import { ReaderMarksPanel } from "./reader-marks-panel";
 import { ReaderNoteDialog, type ReaderNoteDraft } from "./reader-note-dialog";
-import type { PdfOutlineEntry, PdfPageRect } from "@/components/resources/document-previewers";
+import { PDF_POSITION_CHANGE_EVENT, type PdfOutlineEntry, type PdfPageRect } from "@/components/resources/document-previewers";
 import { getMaterialReadingSummary, linkNodeResource, updateMaterialReadingState } from "@/api/node-resources";
 import { getGraph, listGraphs } from "@/api/graphs";
 import { ApiError } from "@/api/client";
@@ -102,6 +102,7 @@ import {
   useIsPhoneViewport,
 } from "@/lib/mobile-shell";
 import {
+  MOBILE_SELECTION_CLEAR_SUSPEND_MS,
   MobileReaderSelectionBar,
   useMobileReaderSelection,
 } from "./mobile-reader-selection-bar";
@@ -120,8 +121,15 @@ const PDF_PAGE_STORAGE_MAX_ENTRIES = 50;
 
 type CachedPdfPageEntry = {
   page: number;
+  fraction?: number;
   updatedAt: number;
 };
+
+function normalizePdfPageFraction(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const clamped = Math.max(0, Math.min(0.9999, value));
+  return Math.round(clamped * 10_000) / 10_000;
+}
 
 function readCachedPdfPageMap(): Record<string, CachedPdfPageEntry> {
   if (typeof window === "undefined") return {};
@@ -132,10 +140,16 @@ function readCachedPdfPageMap(): Record<string, CachedPdfPageEntry> {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const result: Record<string, CachedPdfPageEntry> = {};
     for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!id || !value || typeof value !== "object") continue;
+      if (!id) continue;
+      if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+        result[id] = { page: value, updatedAt: 0 };
+        continue;
+      }
+      if (!value || typeof value !== "object") continue;
       const entry = value as Record<string, unknown>;
       const page = entry.page;
       const updatedAt = entry.updatedAt;
+      const fraction = normalizePdfPageFraction(entry.fraction);
       if (
         typeof page === "number" &&
         Number.isSafeInteger(page) &&
@@ -143,7 +157,11 @@ function readCachedPdfPageMap(): Record<string, CachedPdfPageEntry> {
         typeof updatedAt === "number" &&
         Number.isFinite(updatedAt)
       ) {
-        result[id] = { page, updatedAt };
+        result[id] = {
+          page,
+          ...(fraction !== undefined ? { fraction } : {}),
+          updatedAt,
+        };
       }
     }
     return result;
@@ -161,7 +179,7 @@ function readCachedPdfPageEntry(fileId: string): CachedPdfPageEntry | null {
 function writeCachedPdfPageEntry(
   fileId: string,
   page: number,
-  updatedAt = Date.now(),
+  options?: number | { fraction?: number; updatedAt?: number },
 ): void {
   if (
     typeof window === "undefined" ||
@@ -171,11 +189,23 @@ function writeCachedPdfPageEntry(
   ) {
     return;
   }
+  const updatedAt =
+    typeof options === "number"
+      ? options
+      : (options?.updatedAt ?? Date.now());
+  const fraction =
+    typeof options === "number"
+      ? undefined
+      : normalizePdfPageFraction(options?.fraction);
   try {
     const map = readCachedPdfPageMap();
     // Refresh LRU order by deleting and re-inserting at the end.
     delete map[fileId];
-    map[fileId] = { page, updatedAt };
+    map[fileId] = {
+      page,
+      ...(fraction !== undefined ? { fraction } : {}),
+      updatedAt,
+    };
     const keys = Object.keys(map);
     if (keys.length > PDF_PAGE_STORAGE_MAX_ENTRIES) {
       const overflow = keys.length - PDF_PAGE_STORAGE_MAX_ENTRIES;
@@ -495,6 +525,10 @@ function DocumentLearningWorkspace() {
   const chatSessionId = searchParams.get("chat") ?? "";
   // 阅读选区只是临时状态；只有用户明确点击“询问 AI”后才会成为对话引用。
   const [selected, setSelected] = useState<ReaderSelection | null>(null);
+  const selectedSnapshotRef = useRef<ReaderSelection | null>(null);
+  if (selected && selected.text.trim()) {
+    selectedSnapshotRef.current = selected;
+  }
   const [attachedSelections, setAttached] = useState<PendingDocumentSelection[]>([]);
   const [readerQuestionSeed, setReaderQuestionSeed] = useState<{ id: string; text: string; insertMode?: "append" }>();
   const [branchSelection, setBranchSelection] = useState<PendingDocumentSelection | null>(null);
@@ -506,8 +540,13 @@ function DocumentLearningWorkspace() {
   const [pageNumber, setPageNumber] = useState(() => initialCachedPageRef.current?.page ?? 1);
   const pageNumberRef = useRef(pageNumber);
   pageNumberRef.current = pageNumber;
+  const initialPageFraction = normalizePdfPageFraction(initialCachedPageRef.current?.fraction) ?? 0;
+  const pageFractionRef = useRef(initialPageFraction);
+  const [restoreJumpTo, setRestoreJumpTo] = useState<{ fraction: number } | undefined>(() =>
+    initialPageFraction > 0 ? { fraction: initialPageFraction } : undefined,
+  );
   const { marks, saveMarks, highlightsByPage, toggleBookmark, saveNote } = useReaderMarks(workspaceId, fileId);
-  const [jumpTo, setJumpTo] = useState<{ rect?: PdfPageRect }>();
+  const [jumpTo, setJumpTo] = useState<{ rect?: PdfPageRect; fraction?: number }>();
   const [noteDraft, setNoteDraft] = useState<ReaderNoteDraft>();
   const [graphMark, setGraphMark] = useState<ReaderMark>();
   const [pdfPageCount, setPdfPageCount] = useState(0);
@@ -651,6 +690,9 @@ function DocumentLearningWorkspace() {
     if (readingReady || (!readingState.isSuccess && !readingState.isError)) return;
     const state = readingState.data?.state;
     const savedPage = state?.last_location.page;
+    const savedFraction = normalizePdfPageFraction(
+      (state?.last_location as { fraction?: unknown } | undefined)?.fraction,
+    );
     const remoteUpdatedAt = state?.last_read_at ? Date.parse(state.last_read_at) : Number.NaN;
     const localCached = initialCachedPageRef.current ?? null;
     const remoteIsNewer =
@@ -666,36 +708,95 @@ function DocumentLearningWorkspace() {
       savedPage > 0
     ) {
       setPageNumber(savedPage);
-      writeCachedPdfPageEntry(
-        fileId,
-        savedPage,
-        Number.isFinite(remoteUpdatedAt) ? remoteUpdatedAt : Date.now(),
+      pageFractionRef.current = savedFraction ?? 0;
+      setRestoreJumpTo(
+        savedFraction !== undefined && savedFraction > 0
+          ? { fraction: savedFraction }
+          : undefined,
       );
+      writeCachedPdfPageEntry(fileId, savedPage, {
+        fraction: savedFraction,
+        updatedAt: Number.isFinite(remoteUpdatedAt) ? remoteUpdatedAt : Date.now(),
+      });
     }
     setVisitedPages(state?.visited_locations ?? []);
     setReadingReady(true);
   }, [readingReady, readingState.isSuccess, readingState.isError, readingState.data, activeChunkId, citationLocator, fileId]);
   const changeReaderPage = useLatestCallback((page: number) => {
     pageChosen.current = true;
+    pageFractionRef.current = 0;
+    setRestoreJumpTo(undefined);
     setPageNumber(page);
-    writeCachedPdfPageEntry(fileId, page);
+    writeCachedPdfPageEntry(fileId, page, { fraction: 0 });
+    setSelectionMenu(null);
+    setJumpTo(undefined);
+  });
+  const handleVisiblePdfPageChange = useLatestCallback((page: number, fraction?: number) => {
+    pageChosen.current = true;
+    let resolvedFraction = normalizePdfPageFraction(fraction);
+    if (resolvedFraction === undefined) {
+      const surfaceEl = readerMainRef.current?.querySelector<HTMLElement>(
+        ".document-pdf-surface--continuous",
+      );
+      if (surfaceEl && Number(surfaceEl.dataset.pdfPage) === page) {
+        resolvedFraction = normalizePdfPageFraction(Number(surfaceEl.dataset.pdfPageFraction));
+      }
+    }
+    const nextFraction = resolvedFraction ?? 0;
+    pageFractionRef.current = nextFraction;
+    setRestoreJumpTo(undefined);
+    setPageNumber(page);
+    writeCachedPdfPageEntry(fileId, page, { fraction: nextFraction });
     setSelectionMenu(null);
     setJumpTo(undefined);
   });
   useEffect(() => {
     if (!isPdf || !fileId) return;
+    const readLivePosition = () => {
+      let page = pageNumberRef.current;
+      let fraction = pageFractionRef.current;
+      const surfaceEl = readerMainRef.current?.querySelector<HTMLElement>(
+        ".document-pdf-surface--continuous",
+      );
+      if (surfaceEl) {
+        const domPage = Number(surfaceEl.dataset.pdfPage);
+        const domFraction = normalizePdfPageFraction(Number(surfaceEl.dataset.pdfPageFraction));
+        if (Number.isSafeInteger(domPage) && domPage > 0) {
+          page = domPage;
+          if (domFraction !== undefined) fraction = domFraction;
+        }
+      }
+      return { page, fraction };
+    };
     const flushPage = () => {
       if (!pageChosen.current && !readingReady && initialCachedPageRef.current === null) return;
-      writeCachedPdfPageEntry(fileId, pageNumberRef.current);
+      const { page, fraction } = readLivePosition();
+      pageFractionRef.current = fraction;
+      writeCachedPdfPageEntry(fileId, page, { fraction });
+    };
+    const onPositionChange = (event: Event) => {
+      const main = readerMainRef.current;
+      if (!main || !(event.target instanceof Node) || !main.contains(event.target)) return;
+      const detail = (event as CustomEvent<{ page?: number; fraction?: number; flush?: boolean }>).detail;
+      if (!detail || typeof detail.page !== "number" || !Number.isSafeInteger(detail.page) || detail.page <= 0) {
+        return;
+      }
+      const nextFraction = normalizePdfPageFraction(detail.fraction) ?? 0;
+      pageChosen.current = true;
+      pageFractionRef.current = nextFraction;
+      setRestoreJumpTo(undefined);
+      writeCachedPdfPageEntry(fileId, detail.page, { fraction: nextFraction });
     };
     const onVisibilityChange = () => {
       if (document.hidden || document.visibilityState === "hidden") {
         flushPage();
       }
     };
+    document.addEventListener(PDF_POSITION_CHANGE_EVENT, onPositionChange);
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pagehide", flushPage);
     return () => {
+      document.removeEventListener(PDF_POSITION_CHANGE_EVENT, onPositionChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pagehide", flushPage);
     };
@@ -726,14 +827,19 @@ function DocumentLearningWorkspace() {
     if (!isPdf || !readingReady || !pdfPageCount) return;
     if (pageNumber > pdfPageCount) {
       setPageNumber(pdfPageCount);
-      writeCachedPdfPageEntry(fileId, pdfPageCount);
+      pageFractionRef.current = 0;
+      writeCachedPdfPageEntry(fileId, pdfPageCount, { fraction: 0 });
       return;
     }
     const unit = "page:" + pageNumber;
     const timer = window.setTimeout(() => {
       setVisitedPages((current) => current.includes(unit) ? current : [...current, unit]);
       void updateMaterialReadingState("file", fileId, {
-        last_location: { page: pageNumber, total_pages: pdfPageCount },
+        last_location: {
+          page: pageNumber,
+          total_pages: pdfPageCount,
+          ...(pageFractionRef.current > 0 ? { fraction: pageFractionRef.current } : {}),
+        },
         visited_unit: unit,
         total_units: pdfPageCount,
       }).catch(() => undefined);
@@ -847,7 +953,7 @@ function DocumentLearningWorkspace() {
     setMobileSelectionActive(false);
   }, [workspaceId, fileId, job.data?.file_id, job.data?.status, jobId, queryClient]);
 
-  useMobileReaderSelection({
+  const mobileSelection = useMobileReaderSelection({
     enabled: isPhone && Boolean(file),
     containerRef: readerMainRef,
     chunks: chunks.data ?? [],
@@ -855,6 +961,7 @@ function DocumentLearningWorkspace() {
     currentPage: pageNumber,
     currentSelection: selected,
     onSelect: (detected) => {
+      selectedSnapshotRef.current = detected;
       setSelected(detected);
       setSelectionCopied(false);
       setSelectionMenu(null);
@@ -865,12 +972,20 @@ function DocumentLearningWorkspace() {
     },
   });
 
+  useEffect(() => {
+    if (job.data?.status !== "completed" || job.data.file_id !== fileId) return;
+    selectedSnapshotRef.current = null;
+    mobileSelection.clearSnapshot();
+  }, [fileId, job.data?.file_id, job.data?.status, mobileSelection]);
+
   const activeChunk = chunks.data?.find((item) => item.id === activeChunkId);
   useEffect(() => {
     const page = pageForChunk(activeChunk) ?? Number(citationLocator.match(/(?:第\s*(\d+)\s*页|\b(?:p(?:age)?)[.=: ]*\s*(\d+))/i)?.slice(1).find(Boolean));
     if (Number.isSafeInteger(page) && page > 0) {
       setPageNumber(page);
-      if (isPdf) writeCachedPdfPageEntry(fileId, page);
+      pageFractionRef.current = 0;
+      setRestoreJumpTo(undefined);
+      if (isPdf) writeCachedPdfPageEntry(fileId, page, { fraction: 0 });
     }
     if (activeChunkId) {
       requestAnimationFrame(() =>
@@ -879,14 +994,19 @@ function DocumentLearningWorkspace() {
     }
   }, [activeChunk, activeChunkId, citationLocator, fileId, isPdf]);
 
+  function getActiveSelection(): ReaderSelection | null {
+    return selected ?? selectedSnapshotRef.current ?? mobileSelection.getSnapshot();
+  }
+
   function resolveSelection() {
-    if (!selected || !file) return null;
-    if (Array.from(selected.text).length > 50_000) {
+    const activeSelection = getActiveSelection();
+    if (!activeSelection || !file) return null;
+    if (Array.from(activeSelection.text).length > 50_000) {
       toast.error("选区超过 50,000 字符，请缩小范围后再询问。");
       return null;
     }
-    const page = typeof selected.locator.page === "number" ? selected.locator.page : undefined;
-    const chunk = selected.knownChunk ?? chunkForSelection(selected.text, chunks.data ?? [], page);
+    const page = typeof activeSelection.locator.page === "number" ? activeSelection.locator.page : undefined;
+    const chunk = activeSelection.knownChunk ?? chunkForSelection(activeSelection.text, chunks.data ?? [], page);
     const revisionId = chunk?.document_revision_id ?? revisions.data?.[0]?.id;
     if (!revisionId) {
       toast.error("该选区还未关联到已索引的原文，请先建立索引。");
@@ -896,9 +1016,9 @@ function DocumentLearningWorkspace() {
       file_id: file.id,
       document_revision_id: revisionId,
       chunk_id: chunk?.id ?? null,
-      locator: { ...chunk?.locator_json, ...selected.locator },
+      locator: { ...chunk?.locator_json, ...activeSelection.locator },
       locator_label: chunk?.locator ?? (page ? "第 " + page + " 页" : ""),
-      selected_text: selected.text,
+      selected_text: activeSelection.text,
     };
     return { evidence, chunk };
   }
@@ -910,7 +1030,9 @@ function DocumentLearningWorkspace() {
     knownChunk?: FileTextChunk,
   ) => {
     if (!text.trim()) return;
-    setSelected({ text, locator: locatorHint ?? {}, knownChunk });
+    const nextSelection = { text, locator: locatorHint ?? {}, knownChunk };
+    selectedSnapshotRef.current = nextSelection;
+    setSelected(nextSelection);
     setSelectionCopied(false);
     if (isPhoneViewport()) {
       setSelectionMenu(null);
@@ -929,6 +1051,8 @@ function DocumentLearningWorkspace() {
 
   function cancelMobileSelection() {
     window.getSelection()?.removeAllRanges();
+    selectedSnapshotRef.current = null;
+    mobileSelection.clearSnapshot();
     setMobileSelectionActive(false);
     setSelected(null);
     setSelectionMenu(null);
@@ -970,9 +1094,10 @@ function DocumentLearningWorkspace() {
   }
 
   async function copySelection() {
-    if (!selected) return;
+    const activeSelection = getActiveSelection();
+    if (!activeSelection) return;
     try {
-      await navigator.clipboard.writeText(selected.text);
+      await navigator.clipboard.writeText(activeSelection.text);
       setSelectionCopied(true);
     } catch {
       toast.error("复制失败，请使用 Ctrl+C 复制选中文字");
@@ -980,8 +1105,9 @@ function DocumentLearningWorkspace() {
   }
 
   function markSelection(kind: ReaderMark["kind"]) {
-    if (!selected) return;
-    const mark = createSelectionMark(kind, selected.text, selected.locator);
+    const activeSelection = getActiveSelection();
+    if (!activeSelection) return;
+    const mark = createSelectionMark(kind, activeSelection.text, activeSelection.locator);
     if (!mark) return;
     if (kind === "note") {
       setNoteDraft({ mark, isNew: true });
@@ -1361,6 +1487,7 @@ function DocumentLearningWorkspace() {
       className="document-learning-page bg-background"
       data-mobile-ai-sheet={mobileAiSheetState}
       data-mobile-reader={isPhone ? "true" : undefined}
+      data-mobile-selection-active={isPhone && mobileSelectionActive ? "true" : undefined}
       data-surface={capabilities.surface}
       onPointerDownCapture={interruptMarkNavigation}
       onWheelCapture={interruptMarkNavigation}
@@ -1697,14 +1824,14 @@ function DocumentLearningWorkspace() {
               mimeType={file.mime_type}
               onEmbeddedImage={addEmbeddedImage}
               onPdfPageChange={chooseReaderPage}
-              onPdfVisiblePageChange={isPdf ? changeReaderPage : undefined}
+              onPdfVisiblePageChange={isPdf ? handleVisiblePdfPageChange : undefined}
               onPdfPageCountChange={setPdfPageCount}
               onPdfOutline={setPdfOutline}
               pdfThumbnailHost={thumbnailHost}
               onTextSelection={selectDocumentText}
               pdfPage={pageNumber}
               pdfHighlightsByPage={highlightsByPage}
-              pdfJumpTo={jumpTo}
+              pdfJumpTo={jumpTo ?? restoreJumpTo}
             />
           ) : !hasOriginalPreview ? (
             <ChunkText
@@ -1914,6 +2041,7 @@ function DocumentLearningWorkspace() {
       {isPhone && mobileSelectionActive && selected ? (
         <MobileReaderSelectionBar
           canHighlight={canHighlightSelected}
+          onActionGuard={() => mobileSelection.suspendClear(MOBILE_SELECTION_CLEAR_SUSPEND_MS)}
           onAskAi={() => attachSelectionToChat()}
           onCancel={cancelMobileSelection}
           onExplain={() =>

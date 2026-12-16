@@ -675,6 +675,11 @@ export function useMobileDrawerDrag(options: MobileDrawerDragOptions): void {
       const target = event.target;
       const touch = event.touches[0];
       if (!touch || !(target instanceof Element)) return;
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed) {
+        unbindTouchMove();
+        return;
+      }
       if (!isTouchStartEligible(target, touch.clientX)) {
         unbindTouchMove();
         return;

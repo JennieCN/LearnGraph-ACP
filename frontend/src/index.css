@@ -9378,6 +9378,8 @@ html.is-pwa-standalone body {
   .prose *,
   .document-reader-content,
   .document-reader-content *,
+  .document-pdf-text-layer,
+  .document-pdf-text-layer *,
   [data-document-content],
   [data-document-content] *,
   article,

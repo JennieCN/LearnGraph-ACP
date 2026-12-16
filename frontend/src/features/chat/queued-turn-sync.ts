@@ -3,6 +3,7 @@ import type { QueuedTurnRecord } from "@/api/queued-turns";
 export interface SyncableQueuedItem {
   id: string;
   serverTurnId?: string;
+  idempotencyKey?: string;
   workspaceId: string;
   sessionId: string;
   text: string;
@@ -14,6 +15,22 @@ export interface SyncableQueuedItem {
   requireStreamSvg?: boolean;
   imageSize: string;
   queuedAt: number;
+}
+
+export interface MergeServerQueuedTurnsOptions {
+  /**
+   * Client request IDs (local queue item `id` / server `client_request_id`)
+   * already dispatched directly by this client. Any server record matching one
+   * of these IDs is filtered out instead of being re-inserted into the local
+   * queue, preventing double-send races when local dispatch beats enqueue/sync.
+   */
+  dispatchedClientRequestIds?: ReadonlySet<string>;
+  /**
+   * Optional callback invoked for each server-side queued record filtered out
+   * because its `client_request_id` was already dispatched locally (e.g. so the
+   * caller can asynchronously invoke `completeQueuedTurn`).
+   */
+  onDroppedDispatchedServerTurn?: (record: QueuedTurnRecord) => void;
 }
 
 export function serverTurnToQueueItem<T extends SyncableQueuedItem>(
@@ -31,10 +48,15 @@ export function serverTurnToQueueItem<T extends SyncableQueuedItem>(
     typeof payload.image_size === "string" && payload.image_size
       ? payload.image_size
       : defaults.defaultImageSize;
+  const idempotencyKey =
+    typeof payload.idempotency_key === "string" && payload.idempotency_key
+      ? payload.idempotency_key
+      : undefined;
   const parsedTime = Date.parse(record.created_at);
   return {
     id: record.client_request_id || record.id,
     serverTurnId: record.id,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
     workspaceId: defaults.workspaceId,
     sessionId: defaults.sessionId,
     text: record.content,
@@ -64,9 +86,11 @@ export function mergeServerQueuedTurns<T extends SyncableQueuedItem>(
     sessionId: string;
     defaultImageSize: T["imageSize"];
   },
+  options?: MergeServerQueuedTurnsOptions,
 ): T[] {
   const safeLocal = Array.isArray(localItems) ? localItems : [];
   const safeServer = Array.isArray(serverRecords) ? serverRecords : [];
+  const dispatchedIds = options?.dispatchedClientRequestIds;
   const localByServerId = new Map<string, T>();
   const localByClientId = new Map<string, T>();
   for (const item of safeLocal) {
@@ -79,6 +103,17 @@ export function mergeServerQueuedTurns<T extends SyncableQueuedItem>(
 
   for (const record of safeServer) {
     if (!record || record.status !== "queued") continue;
+    const isAlreadyDispatched = Boolean(
+      dispatchedIds &&
+        ((record.client_request_id && dispatchedIds.has(record.client_request_id)) ||
+          dispatchedIds.has(record.id)),
+    );
+    if (isAlreadyDispatched) {
+      if (record.client_request_id) matchedLocalIds.add(record.client_request_id);
+      matchedLocalIds.add(record.id);
+      options?.onDroppedDispatchedServerTurn?.(record);
+      continue;
+    }
     const existing =
       localByServerId.get(record.id) ??
       localByClientId.get(record.client_request_id);
@@ -100,6 +135,7 @@ export function mergeServerQueuedTurns<T extends SyncableQueuedItem>(
   // cancelled/dispatched on another tab or worker and are dropped cleanly.
   for (const item of safeLocal) {
     if (matchedLocalIds.has(item.id)) continue;
+    if (dispatchedIds?.has(item.id)) continue;
     if (item.serverTurnId) continue;
     merged.push(item);
   }

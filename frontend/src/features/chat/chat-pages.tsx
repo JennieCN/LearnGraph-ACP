@@ -254,7 +254,14 @@ import {
   ConversationContent,
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
-import { useConversationScrollController } from "@/features/chat/use-conversation-scroll-controller";
+import {
+  captureVisibleMessageAnchor,
+  clearChatScrollAnchor,
+  readChatScrollAnchor,
+  saveChatScrollAnchor,
+  useConversationScrollController,
+  type ChatScrollAnchorRecord,
+} from "@/features/chat/use-conversation-scroll-controller";
 import { useStreamWakeLock } from "@/features/chat/use-stream-wake-lock";
 import { clearLastWorkspaceRouteIfMatches } from "@/lib/pwa-route-restore";
 import {
@@ -516,6 +523,7 @@ type ImageSize = NonNullable<MessageCreateRequest["image_size"]>;
 type PendingSendItem = {
   id: string;
   serverTurnId?: string;
+  idempotencyKey?: string;
   workspaceId: string;
   sessionId: string;
   text: string;
@@ -533,6 +541,7 @@ type PendingSendItem = {
 
 /** Draft overrides that let a queued item replay the exact composer state. */
 type PendingSendDraft = {
+  idempotencyKey?: string;
   files?: PromptInputMessage["files"];
   pendingFiles?: FileRecord[];
   stickers?: Sticker[];
@@ -541,6 +550,8 @@ type PendingSendDraft = {
   requireStreamSvg?: boolean;
   imageSize?: ImageSize;
 };
+
+export const RECENTLY_CLEARED_SUBMISSION_GUARD_MS = 1_000;
 
 const IMAGE_EDIT_MIME_TYPES = new Set([
   "image/png",
@@ -1820,22 +1831,58 @@ function applyStreamUpdates(
 
 /**
  * Find the most recent persisted user message that is the durable twin of an
- * optimistic user copy (same session + role + content). Reverse scan prefers
- * the newest match so a repeated question overlays its own counterpart.
+ * optimistic user copy (same session + role + content).
+ *
+ * When `optimistic_prior_last_message_id` is recorded in `provider_trace`,
+ * only scan persisted messages appended *after* that watermark so sending a
+ * repeated short message (e.g. "ok" four times) never falsely matches an older
+ * historical message.
  */
-function findPersistedUserTwin(
+export function findPersistedUserTwin(
   message: Message,
   persisted: Message[],
 ): Message | undefined {
-  for (let index = persisted.length - 1; index >= 0; index -= 1) {
+  const priorLastId =
+    typeof message.provider_trace?.optimistic_prior_last_message_id === "string"
+      ? message.provider_trace.optimistic_prior_last_message_id
+      : null;
+  const createdAtMs =
+    typeof message.provider_trace?.optimistic_created_at_ms === "number" &&
+    Number.isFinite(message.provider_trace.optimistic_created_at_ms)
+      ? message.provider_trace.optimistic_created_at_ms
+      : null;
+
+  let startIndex = 0;
+  let requireTimestampFallback = false;
+  if (priorLastId) {
+    const priorIndex = persisted.findIndex((item) => item.id === priorLastId);
+    if (priorIndex >= 0) {
+      startIndex = priorIndex + 1;
+    } else {
+      requireTimestampFallback = true;
+    }
+  }
+
+  for (let index = persisted.length - 1; index >= startIndex; index -= 1) {
     const item = persisted[index];
     if (
-      item.session_id === message.session_id &&
-      item.role === "user" &&
-      item.content === message.content
+      item.session_id !== message.session_id ||
+      item.role !== "user" ||
+      item.content !== message.content
     ) {
-      return item;
+      continue;
     }
+    if (requireTimestampFallback) {
+      if (createdAtMs === null) continue;
+      const persistedTime = Date.parse(item.created_at);
+      if (
+        !Number.isFinite(persistedTime) ||
+        persistedTime < createdAtMs - 10_000
+      ) {
+        continue;
+      }
+    }
+    return item;
   }
   return undefined;
 }
@@ -1917,7 +1964,8 @@ function findOptimisticCounterpart(
   return undefined;
 }
 
-function readTextSelection(): TextSelectionMenu | null {
+function readTextSelection(options: { requirePoint?: boolean } = {}): TextSelectionMenu | null {
+  const requirePoint = options.requirePoint ?? true;
   const selection = window.getSelection();
   if (!selection || selection.rangeCount === 0 || selection.isCollapsed)
     return null;
@@ -1985,8 +2033,8 @@ function readTextSelection(): TextSelectionMenu | null {
       );
     }
   }
-  const point = selectionToolbarPoint(range);
-  if (!point) return null;
+  const point = requirePoint ? selectionToolbarPoint(range) : null;
+  if (!point && requirePoint) return null;
   return {
     source_message_id: sourceMessageId,
     selected_text: selectedText,
@@ -1994,8 +2042,8 @@ function readTextSelection(): TextSelectionMenu | null {
     suffix,
     occurrenceIndex,
     contentMatched: false,
-    left: point.left,
-    top: point.top,
+    left: point?.left ?? 0,
+    top: point?.top ?? 0,
   };
 }
 
@@ -2171,7 +2219,6 @@ function UserMessage({
       data-message-id={message.id}
       from="user"
       id={`conversation-jump-${message.id}`}
-      {...contextMenu.bind(userContextTarget)}
     >
       {!editing ? (
         <div className="user-message-parts-stack">
@@ -2182,6 +2229,7 @@ function UserMessage({
         <MessageContent
           className={editing ? "w-full sm:max-w-xl" : undefined}
           data-message-content
+          data-native-context-menu="true"
         >
           {editing ? (
             <div className="space-y-2">
@@ -2259,6 +2307,17 @@ function UserMessage({
           )}
         </MessageContent>
       ) : null}
+      {!editing && isPhoneViewport && userContextTarget ? (
+        <MessageActions className="chat-message-actions--user-phone">
+          <MessageAction
+            label={translateUi("消息操作", "Message actions")}
+            title={translateUi("消息操作", "Message actions")}
+            {...contextMenu.trigger(userContextTarget)}
+          >
+            <MoreHorizontal className="size-3.5" />
+          </MessageAction>
+        </MessageActions>
+      ) : null}
       {!editing && !isPhoneViewport && message.provider_trace?.voice_segment !== true ? (
         <MessageActions className="chat-message-actions--user min-h-8 justify-end opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
           {message.provider_trace?.retryable === true && onRetryVoice ? (
@@ -2318,6 +2377,8 @@ export interface LazyMessageMountPolicyInput {
   isMessageInFlight: boolean;
   hasActiveVoiceTask: boolean;
   isEditing: boolean;
+  /** True when this row is within ±2 of the active reading/restore anchor. */
+  isNearReadingAnchor?: boolean;
 }
 
 export interface LazyMessageMountPolicy {
@@ -2337,11 +2398,13 @@ export function computeLazyMessageMountPolicy(
     isMessageInFlight,
     hasActiveVoiceTask,
     isEditing,
+    isNearReadingAnchor = false,
   } = input;
   const eagerWindow = isPhoneViewport
     ? MOBILE_EAGER_MOUNT_WINDOW
     : DESKTOP_EAGER_MOUNT_WINDOW;
-  const isPinned = isMessageInFlight || hasActiveVoiceTask || isEditing;
+  const isPinned =
+    isMessageInFlight || hasActiveVoiceTask || isEditing || isNearReadingAnchor;
   const inEagerTail = messageIndex >= totalVisibleRows - eagerWindow;
   const eagerMount =
     isPinned || inEagerTail || (!isPhoneViewport && role === "user");
@@ -3031,7 +3094,6 @@ function AssistantMessageInner({
       // Lazy versions trigger — see `versionsRequested` above.
       onMouseEnter={() => setVersionsRequested(true)}
       onFocus={() => setVersionsRequested(true)}
-      {...contextMenu.bind(assistantContextTarget)}
     >
       {versions.data && versions.data.length > 1 ? (
         <div className="chat-message-version-row mb-2 flex items-center gap-1 text-xs text-muted-foreground">
@@ -3053,7 +3115,11 @@ function AssistantMessageInner({
           ))}
         </div>
       ) : null}
-      <MessageContent className="message-reading-surface w-full gap-1 overflow-visible" data-message-content>
+      <MessageContent
+        className="message-reading-surface w-full gap-1 overflow-visible"
+        data-message-content
+        data-native-context-menu="true"
+      >
         {visionModelId ? (
           <p className="text-xs text-muted-foreground">
             {translateUi("图像由", "Image generated by ")} {visionModelId} {translateUi("模型提供", " model")}
@@ -3512,8 +3578,56 @@ export function ChatCanvasPage() {
     notifyUserTurnStarted,
     resetConversation,
     restoreScrollSnapshot,
+    restoreToMessageAnchor,
     scrollMessageIntoView,
   } = conversationScroll;
+  const fromPushNotification = Boolean(
+    (location.state as { fromPushNotification?: unknown } | null)?.fromPushNotification,
+  );
+  // Message-ID reading anchor state (survives reload, session switch, and background trim).
+  const [readingAnchorMessageId, setReadingAnchorMessageId] = useState<string | null>(() => {
+    if (!sessionId || sessionId === "new" || fromPushNotification) return null;
+    const saved = readChatScrollAnchor(workspaceId, sessionId);
+    return saved && !saved.atBottom && saved.anchorMessageId ? saved.anchorMessageId : null;
+  });
+  const pendingAnchorRestoreRef = useRef<{
+    scope: string;
+    anchor: ChatScrollAnchorRecord;
+    started: boolean;
+    done: boolean;
+  } | null>(null);
+  const anchorWriteSuppressUntilRef = useRef<number>(0);
+  const backgroundReadingAnchorRef = useRef<ChatScrollAnchorRecord | null>(null);
+  const coldStartAnchorCancelRef = useRef<(() => void) | null>(null);
+  const foregroundAnchorCancelRef = useRef<(() => void) | null>(null);
+  // Synchronous per-session send dispatch lock (closes the pre-stream double-tap window).
+  const sendDispatchLockRef = useRef<
+    Map<string, { idempotencyKey: string; acquiredAt: number }>
+  >(new Map());
+  // Tracks local queue item IDs (client_request_id) already dispatched locally so
+  // late enqueueQueuedTurn / mergeServerQueuedTurns responses never re-insert them.
+  const dispatchedClientRequestIdsRef = useRef<Set<string>>(new Set());
+  const completedServerTurnIdsRef = useRef<Set<string>>(new Set());
+  const completeServerTurnOnce = useCallback(
+    (targetSessionId: string, serverTurnId: string) => {
+      if (!targetSessionId || targetSessionId === "new" || !serverTurnId) return;
+      if (completedServerTurnIdsRef.current.has(serverTurnId)) return;
+      completedServerTurnIdsRef.current.add(serverTurnId);
+      void completeQueuedTurn(targetSessionId, serverTurnId)
+        .then(() =>
+          queryClient.invalidateQueries({
+            queryKey: workspaceQueryKey(workspaceId, "queued-turns", targetSessionId),
+          }),
+        )
+        .catch(() => {
+          completedServerTurnIdsRef.current.delete(serverTurnId);
+        });
+    },
+    [queryClient, workspaceId],
+  );
+  // Mobile selection bar snapshot & 350ms clear guard so button taps never lose selection.
+  const selectionSnapshotRef = useRef<TextSelectionMenu | null>(null);
+  const selectionClearGuardUntilRef = useRef<number>(0);
   const persistedGoalMode = new URLSearchParams(location.search).get("mode") === "goal";
   const draftProjectId = sessionId === "new"
     ? new URLSearchParams(location.search).get("project")
@@ -3903,8 +4017,46 @@ export function ChatCanvasPage() {
   useEffect(() => {
     if (promotingDraftSessionIdRef.current === sessionId) return;
     setStreamConnectionNotice(null);
-    resetConversation();
-  }, [conversationResetKey, resetConversation, sessionId]);
+    coldStartAnchorCancelRef.current?.();
+    coldStartAnchorCancelRef.current = null;
+    foregroundAnchorCancelRef.current?.();
+    foregroundAnchorCancelRef.current = null;
+    backgroundReadingAnchorRef.current = null;
+
+    if (sessionId !== "new" && fromPushNotification) {
+      clearChatScrollAnchor(workspaceId, sessionId);
+      pendingAnchorRestoreRef.current = null;
+      anchorWriteSuppressUntilRef.current = 0;
+      setReadingAnchorMessageId(null);
+      resetConversation();
+      return;
+    }
+
+    const saved =
+      sessionId !== "new" ? readChatScrollAnchor(workspaceId, sessionId) : null;
+    if (saved && !saved.atBottom && saved.anchorMessageId) {
+      pendingAnchorRestoreRef.current = {
+        scope: `${workspaceId}:${sessionId}`,
+        anchor: saved,
+        started: false,
+        done: false,
+      };
+      anchorWriteSuppressUntilRef.current = Date.now() + 3_000;
+      setReadingAnchorMessageId(saved.anchorMessageId);
+      resetConversation({ initialMode: "MANUAL_READING" });
+    } else {
+      pendingAnchorRestoreRef.current = null;
+      anchorWriteSuppressUntilRef.current = 0;
+      setReadingAnchorMessageId(null);
+      resetConversation();
+    }
+  }, [
+    conversationResetKey,
+    fromPushNotification,
+    resetConversation,
+    sessionId,
+    workspaceId,
+  ]);
   const { online: networkOnline } = useNetworkQuality();
   const [modelSearch, setModelSearch] = useState("");
   // Collapsed = icon + chevron, open = current mode word + chevron, matching
@@ -4195,12 +4347,30 @@ export function ChatCanvasPage() {
       return;
     }
     const serverItems = serverQueuedTurnsQuery.data.items;
+    const dispatchedIds = dispatchedClientRequestIdsRef.current;
+    for (const record of serverItems) {
+      if (
+        record &&
+        record.status === "queued" &&
+        ((record.client_request_id && dispatchedIds.has(record.client_request_id)) ||
+          dispatchedIds.has(record.id))
+      ) {
+        completeServerTurnOnce(sessionId, record.id);
+      }
+    }
     setPendingSendQueue((current) => {
-      const next = mergeServerQueuedTurns(current, serverItems, {
-        workspaceId,
-        sessionId,
-        defaultImageSize: IMAGE_SIZE_OPTIONS[0].value,
-      });
+      const next = mergeServerQueuedTurns(
+        current,
+        serverItems,
+        {
+          workspaceId,
+          sessionId,
+          defaultImageSize: IMAGE_SIZE_OPTIONS[0].value,
+        },
+        {
+          dispatchedClientRequestIds: dispatchedIds,
+        },
+      );
       if (
         next.length === current.length &&
         next.every(
@@ -4215,6 +4385,7 @@ export function ChatCanvasPage() {
       return next;
     });
   }, [
+    completeServerTurnOnce,
     serverQueuedTurnsQuery.data,
     serverQueuedTurnsQuery.isSuccess,
     sessionId,
@@ -4437,19 +4608,29 @@ export function ChatCanvasPage() {
 
   useEffect(() => {
     if (!selectionMenu) return;
-    const dismiss = () => setSelectionMenu(null);
+    const dismiss = () => {
+      selectionSnapshotRef.current = null;
+      setSelectionMenu(null);
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") dismiss();
     };
+    window.addEventListener("keydown", onKeyDown);
+    if (isPhoneViewport) {
+      // On phones, the selection bar is bottom-docked and must NEVER be
+      // dismissed by small scrolls or virtual-keyboard viewport resizes.
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+      };
+    }
     window.addEventListener("resize", dismiss);
     window.addEventListener("scroll", dismiss, true);
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("scroll", dismiss, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [selectionMenu]);
+  }, [isPhoneViewport, selectionMenu]);
 
   useEffect(() => {
     if (!goalMode) return;
@@ -4506,17 +4687,145 @@ export function ChatCanvasPage() {
   useEffect(() => {
     if (!isPhoneViewport) {
       setIsDocumentHidden(false);
-      return;
     }
-    const syncVisibility = () => {
-      setIsDocumentHidden(document.visibilityState === "hidden");
-    };
-    syncVisibility();
-    document.addEventListener("visibilitychange", syncVisibility);
-    return () => {
-      document.removeEventListener("visibilitychange", syncVisibility);
-    };
   }, [isPhoneViewport]);
+
+  // Message-ID scroll anchor persistence (250ms scroll throttle + hidden/pagehide/unmount)
+  // and background/foreground stabilization so backgroundTrimmed never unmounts or drifts
+  // the user's current reading region.
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const activeScope = `${workspaceId}:${sessionId}`;
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSavedAt = 0;
+
+    const cancelThrottle = () => {
+      if (throttleTimer !== null) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
+    };
+
+    const recordAnchorNow = (): ChatScrollAnchorRecord | null => {
+      if (!workspaceId || !sessionId || sessionId === "new") return null;
+      const pending = pendingAnchorRestoreRef.current;
+      if (pending && pending.scope === activeScope && !pending.done) {
+        return null;
+      }
+      if (Date.now() < anchorWriteSuppressUntilRef.current) {
+        return null;
+      }
+      const scroller =
+        chatCanvasRef.current?.querySelector<HTMLElement>("[data-conversation-scroll]") ??
+        null;
+      const captured = captureVisibleMessageAnchor(scroller);
+      if (!captured) return null;
+      const record: ChatScrollAnchorRecord = {
+        ...captured,
+        updatedAt: Date.now(),
+      };
+      saveChatScrollAnchor(workspaceId, sessionId, record);
+      lastSavedAt = record.updatedAt;
+      return record;
+    };
+
+    const onScrollCapture = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || !target.hasAttribute("data-conversation-scroll")) {
+        return;
+      }
+      const pending = pendingAnchorRestoreRef.current;
+      if (pending && pending.scope === activeScope && !pending.done) return;
+      if (Date.now() < anchorWriteSuppressUntilRef.current) return;
+
+      const now = Date.now();
+      const elapsed = now - lastSavedAt;
+      if (elapsed >= 250) {
+        cancelThrottle();
+        recordAnchorNow();
+      } else if (throttleTimer === null) {
+        throttleTimer = setTimeout(() => {
+          throttleTimer = null;
+          recordAnchorNow();
+        }, 250 - elapsed);
+      }
+    };
+
+    const onUserScrollIntent = () => {
+      // User manually scrolled/touched: lift write suppression so their new
+      // reading position is recorded promptly.
+      anchorWriteSuppressUntilRef.current = 0;
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        cancelThrottle();
+        const captured = recordAnchorNow();
+        const activeAnchor =
+          captured ??
+          (pendingAnchorRestoreRef.current?.scope === activeScope
+            ? pendingAnchorRestoreRef.current.anchor
+            : backgroundReadingAnchorRef.current);
+        if (activeAnchor) {
+          backgroundReadingAnchorRef.current = activeAnchor;
+          if (!activeAnchor.atBottom && activeAnchor.anchorMessageId) {
+            setReadingAnchorMessageId(activeAnchor.anchorMessageId);
+          }
+        }
+        if (isPhoneViewport) {
+          setIsDocumentHidden(true);
+        }
+        return;
+      }
+
+      // Returning to foreground: suppress drift scroll writes for 400ms and
+      // reconcile back to the saved reading anchor before backgroundTrimmed
+      // remounts can drift the viewport.
+      anchorWriteSuppressUntilRef.current = Date.now() + 400;
+      if (isPhoneViewport) {
+        setIsDocumentHidden(false);
+      }
+      const savedBg = backgroundReadingAnchorRef.current;
+      if (savedBg && !savedBg.atBottom && savedBg.anchorMessageId) {
+        foregroundAnchorCancelRef.current?.();
+        foregroundAnchorCancelRef.current = restoreToMessageAnchor(
+          savedBg.anchorMessageId,
+          savedBg.offsetPx,
+          {
+            maxWaitMs: 400,
+            stableChecks: 1,
+            onCancelled: () => {
+              anchorWriteSuppressUntilRef.current = 0;
+            },
+          },
+        );
+      }
+    };
+
+    const onPageHide = () => {
+      cancelThrottle();
+      recordAnchorNow();
+    };
+
+    const canvasNode = chatCanvasRef.current;
+    canvasNode?.addEventListener("scroll", onScrollCapture, { capture: true, passive: true });
+    canvasNode?.addEventListener("touchstart", onUserScrollIntent, { capture: true, passive: true });
+    canvasNode?.addEventListener("wheel", onUserScrollIntent, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+
+    return () => {
+      cancelThrottle();
+      recordAnchorNow();
+      foregroundAnchorCancelRef.current?.();
+      foregroundAnchorCancelRef.current = null;
+      canvasNode?.removeEventListener("scroll", onScrollCapture, true);
+      canvasNode?.removeEventListener("touchstart", onUserScrollIntent, true);
+      canvasNode?.removeEventListener("wheel", onUserScrollIntent, true);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [isPhoneViewport, restoreToMessageAnchor, sessionId, workspaceId]);
 
   const longGoal = useChatGoal(workspaceId, sessionId);
   const longGoalActive = chatGoalIsActive(longGoal.data);
@@ -5464,6 +5773,105 @@ export function ChatCanvasPage() {
       ...appended,
     ]);
   }, [history.data, localMessages, sessionId]);
+
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+
+  // Cold-start & session-switch message-ID anchor restoration: once history is
+  // loaded and contains the saved anchorMessageId, wait for its real mounted DOM
+  // height to stabilize and restore exact scrollTop in MANUAL_READING mode.
+  useEffect(() => {
+    if (!sessionId || sessionId === "new" || !history.isSuccess) return;
+    const pending = pendingAnchorRestoreRef.current;
+    const scope = `${workspaceId}:${sessionId}`;
+    if (!pending || pending.scope !== scope || pending.started || pending.done) {
+      return;
+    }
+    const hasAnchor = messages.some(
+      (message) => message.id === pending.anchor.anchorMessageId,
+    );
+    if (!hasAnchor) {
+      pending.done = true;
+      anchorWriteSuppressUntilRef.current = 0;
+      return;
+    }
+    pending.started = true;
+    coldStartAnchorCancelRef.current?.();
+    coldStartAnchorCancelRef.current = restoreToMessageAnchor(
+      pending.anchor.anchorMessageId,
+      pending.anchor.offsetPx,
+      {
+        onRestored: () => {
+          pending.done = true;
+          anchorWriteSuppressUntilRef.current = Date.now() + 400;
+        },
+        onCancelled: () => {
+          pending.done = true;
+          anchorWriteSuppressUntilRef.current = 0;
+        },
+      },
+    );
+  }, [history.isSuccess, messages, restoreToMessageAnchor, sessionId, workspaceId]);
+
+  // Phone-only debounced selectionchange listener (120ms): powers the bottom
+  // fixed selection action bar without relying on onMouseUp or losing selection
+  // on small scroll adjustments / button taps.
+  useEffect(() => {
+    if (!isPhoneViewport || typeof document === "undefined") return;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const syncPhoneSelection = () => {
+      const selected = readTextSelection({ requirePoint: false });
+      if (!selected) {
+        if (Date.now() < selectionClearGuardUntilRef.current) {
+          return;
+        }
+        selectionSnapshotRef.current = null;
+        setSelectionMenu(null);
+        return;
+      }
+      const source = messagesRef.current.find(
+        (message) => message.id === selected.source_message_id,
+      );
+      if (!source) {
+        if (Date.now() < selectionClearGuardUntilRef.current) {
+          return;
+        }
+        selectionSnapshotRef.current = null;
+        setSelectionMenu(null);
+        return;
+      }
+      const located = locateSelectionInContent(
+        source.content,
+        selected.selected_text,
+        {
+          occurrenceIndex: selected.occurrenceIndex,
+          prefixHint: selected.prefix,
+          suffixHint: selected.suffix,
+        },
+      );
+      const next: TextSelectionMenu = {
+        ...selected,
+        selected_text: located.selected_text,
+        prefix: located.prefix,
+        suffix: located.suffix,
+        contentMatched: located.contentMatched,
+      };
+      selectionSnapshotRef.current = next;
+      setSelectionMenu(next);
+    };
+    const onSelectionChange = () => {
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        syncPhoneSelection();
+      }, 120);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+    };
+  }, [isPhoneViewport, conversationResetKey]);
 
   // P2-2: Cold-start first-frame preview after iOS background Jetsam kill.
   const [coldStartStreamPreview, setColdStartStreamPreview] =
@@ -7637,8 +8045,38 @@ export function ChatCanvasPage() {
         analysisOnly?: boolean;
         /** Restores the submitted composer draft if the request fails before server acceptance. */
         restoreDraft?: () => void;
+        /** Stable idempotency key shared across submit / queue / retry boundaries. */
+        idempotencyKey?: string;
+        /** Dispatch lock key already acquired by submitPrompt and handed off to send(). */
+        dispatchLockKey?: string;
       } = {},
     ) => {
+      const resolvedIdempotencyKey = options.idempotencyKey ?? `chat-${createUuid()}`;
+      const lockKey = options.dispatchLockKey ?? (sessionId || conversationResetKey);
+      let lockHeld = Boolean(options.dispatchLockKey);
+      if (!lockHeld) {
+        if (sendDispatchLockRef.current.has(lockKey)) {
+          return;
+        }
+        sendDispatchLockRef.current.set(lockKey, {
+          idempotencyKey: resolvedIdempotencyKey,
+          acquiredAt: Date.now(),
+        });
+        lockHeld = true;
+      }
+      const releaseDispatchLock = () => {
+        if (!lockHeld) return;
+        lockHeld = false;
+        const current = sendDispatchLockRef.current.get(lockKey);
+        if (
+          current &&
+          (current.idempotencyKey === resolvedIdempotencyKey ||
+            Boolean(options.dispatchLockKey))
+        ) {
+          sendDispatchLockRef.current.delete(lockKey);
+        }
+      };
+      try {
       if (viewingComposerScopeRef.current !== conversationResetKey || stopState.phase !== "idle") {
         options.restoreDraft?.();
         return;
@@ -7752,6 +8190,16 @@ export function ChatCanvasPage() {
       const stamp = Date.now();
       const operationId = latestOperationId.current + 1;
       latestOperationId.current = operationId;
+      const existingPersistedForWatermark =
+        sessionId === "new"
+          ? []
+          : queryClient.getQueryData<Message[]>(
+              workspaceQueryKey(workspaceId, "messages", sessionId),
+            ) ?? [];
+      const priorLastPersistedMessageId =
+        existingPersistedForWatermark.length > 0
+          ? existingPersistedForWatermark[existingPersistedForWatermark.length - 1]!.id
+          : null;
       const user: Message = {
         id: `temp-user-${stamp}`,
         workspace_id: workspaceId,
@@ -7776,7 +8224,10 @@ export function ChatCanvasPage() {
             data: { sticker_id: sticker.id, asset_version: sticker.content_hash, alt: sticker.name },
           })),
         ],
-        provider_trace: {},
+        provider_trace: {
+          optimistic_prior_last_message_id: priorLastPersistedMessageId,
+          optimistic_created_at_ms: stamp,
+        },
         created_at: new Date().toISOString(),
       };
       const assistant: Message = {
@@ -7934,6 +8385,7 @@ export function ChatCanvasPage() {
       activeStreamSessionId.current = targetSessionId;
       registerSessionStream(targetSessionId, controller, null);
       markSessionRunning(targetSessionId, true);
+      releaseDispatchLock();
       const isViewingStream = () =>
         viewingSessionIdRef.current === targetSessionId ||
         (viewingSessionIdRef.current === "new" &&
@@ -7999,7 +8451,7 @@ export function ChatCanvasPage() {
         selection_context:
           requestedGenerationMode === "text" ? selectionContext : undefined,
       };
-      const idempotencyKey = `chat-${createUuid()}`;
+      const idempotencyKey = resolvedIdempotencyKey;
       const seenEventIds = new Set<string>();
       let lastEventId: string | undefined;
       let completed = false;
@@ -8699,6 +9151,9 @@ export function ChatCanvasPage() {
           }
         }
       }
+      } finally {
+        releaseDispatchLock();
+      }
     },
     [
       queryClient,
@@ -8891,6 +9346,26 @@ export function ChatCanvasPage() {
       _event?: unknown,
       draft?: PendingSendDraft,
     ) => {
+      const lockKey = sessionId || conversationResetKey;
+      if (sendDispatchLockRef.current.has(lockKey)) {
+        return false;
+      }
+      const stableIdempotencyKey = draft?.idempotencyKey ?? `chat-${createUuid()}`;
+      sendDispatchLockRef.current.set(lockKey, {
+        idempotencyKey: stableIdempotencyKey,
+        acquiredAt: Date.now(),
+      });
+      let handedOffToSend = false;
+      const releaseSubmitLock = () => {
+        if (handedOffToSend) return;
+        if (
+          sendDispatchLockRef.current.get(lockKey)?.idempotencyKey ===
+          stableIdempotencyKey
+        ) {
+          sendDispatchLockRef.current.delete(lockKey);
+        }
+      };
+      try {
       if (viewingComposerScopeRef.current !== conversationResetKey) return false;
       if (closeSessionMutation.isPending || sessionIsClosed) return false;
       clearComposerNotice();
@@ -9094,6 +9569,7 @@ export function ChatCanvasPage() {
       if ((generatingNow || offlineQueueable) && (trimmedText || effectiveStickers.length || effectiveFiles.length || effectivePendingFiles.length || effectiveLongPaste !== null)) {
         const queued: PendingSendItem = {
           id: `pending-send-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          idempotencyKey: stableIdempotencyKey,
           workspaceId,
           sessionId,
           text: message.text,
@@ -9122,6 +9598,7 @@ export function ChatCanvasPage() {
             content: message.text,
             mode: "append",
             payload: {
+              idempotency_key: stableIdempotencyKey,
               provider_id: activeModelProvider?.id,
               model_id: selectedModel?.id,
               thinking_mode: effectiveThinkingMode,
@@ -9138,6 +9615,16 @@ export function ChatCanvasPage() {
             },
           })
             .then((saved) => {
+              if (dispatchedClientRequestIdsRef.current.has(queued.id)) {
+                // Local client already dispatched this queued turn before the
+                // server enqueue response returned: complete it on the server
+                // immediately and never re-insert it into pendingSendQueue.
+                completeServerTurnOnce(sessionId, saved.id);
+                setPendingSendQueue((current) =>
+                  current.filter((entry) => entry.id !== queued.id),
+                );
+                return;
+              }
               setPendingSendQueue((current) =>
                 current.map((entry) =>
                   entry.id === queued.id
@@ -9397,6 +9884,7 @@ export function ChatCanvasPage() {
             // 与普通对话共用同一套 provider/model/thinking 协议。
             const restoreDraft = buildRestoreDraft(attachmentFiles);
             clearSubmittedDraft();
+            handedOffToSend = true;
             const sending = send(content, {
               fileIds,
               attachmentFiles,
@@ -9405,6 +9893,8 @@ export function ChatCanvasPage() {
               requireStreamSvg: effectiveRequireStreamSvg,
               sandboxPreflighted: true,
               restoreDraft,
+              idempotencyKey: stableIdempotencyKey,
+              dispatchLockKey: lockKey,
             });
             void sending.catch(() => undefined);
             return true;
@@ -9420,6 +9910,7 @@ export function ChatCanvasPage() {
         } else {
           const restoreDraft = buildRestoreDraft(attachmentFiles);
           clearSubmittedDraft();
+          handedOffToSend = true;
           const sending = send(content, {
             fileIds,
             attachmentFiles:
@@ -9432,6 +9923,8 @@ export function ChatCanvasPage() {
             sandboxPreflighted:
               requestedGenerationMode === "text" && effectiveAgentMode,
             restoreDraft,
+            idempotencyKey: stableIdempotencyKey,
+            dispatchLockKey: lockKey,
           });
           void sending.catch(() => undefined);
           return true;
@@ -9440,10 +9933,14 @@ export function ChatCanvasPage() {
         showComposerNotice(error instanceof Error ? error.message : translateUi("附件处理失败，请检查附件后重新发送。", "Failed to process attachments. Check them and send again."), undefined, "error");
         throw error;
       }
+      } finally {
+        releaseSubmitLock();
+      }
     },
     [
       activeImageProvider,
       activeModelProvider,
+      completeServerTurnOnce,
       longGoal.refetch, longGoalActive, supportsAgentMode, ensureDraftSession,
       effectiveThinkingMode, searchRoute, hasAuthorizedAgentSearchProvider,
       queryClient, rememberCreatedSession, navigate,
@@ -9570,6 +10067,10 @@ export function ChatCanvasPage() {
         setPendingSendQueue(current => current.some(entry => entry.id === item.id) ? current : [item, ...current]);
         return false;
       }
+      // Record this client_request_id as locally dispatched BEFORE awaiting any
+      // network call so late enqueueQueuedTurn or serverQueuedTurnsQuery merges
+      // cannot re-insert it and trigger a duplicate send.
+      dispatchedClientRequestIdsRef.current.add(item.id);
       let claimedOnServer = false;
       if (item.serverTurnId && sessionId && sessionId !== "new") {
         try {
@@ -9593,6 +10094,7 @@ export function ChatCanvasPage() {
           { text: item.text, files: item.files },
           undefined,
           {
+            idempotencyKey: item.idempotencyKey ?? `chat-${item.id}`,
             pendingFiles: item.pendingFiles,
             stickers: item.stickers,
             longPaste: item.longPaste,
@@ -9602,6 +10104,7 @@ export function ChatCanvasPage() {
           },
         );
         if (!ok) {
+          dispatchedClientRequestIdsRef.current.delete(item.id);
           if (claimedOnServer && item.serverTurnId) {
             void requeueQueuedTurn(sessionId, item.serverTurnId).catch(() => undefined);
           }
@@ -9610,19 +10113,14 @@ export function ChatCanvasPage() {
           setPendingSendQueue((current) => [item, ...current]);
           autoDispatchBlockedRef.current = true;
         } else {
-          if (claimedOnServer && item.serverTurnId) {
-            void completeQueuedTurn(sessionId, item.serverTurnId)
-              .then(() =>
-                queryClient.invalidateQueries({
-                  queryKey: workspaceQueryKey(workspaceId, "queued-turns", sessionId),
-                }),
-              )
-              .catch(() => undefined);
+          if (item.serverTurnId) {
+            completeServerTurnOnce(sessionId, item.serverTurnId);
           }
           autoDispatchBlockedRef.current = false;
         }
         return ok;
       } catch {
+        dispatchedClientRequestIdsRef.current.delete(item.id);
         if (claimedOnServer && item.serverTurnId) {
           void requeueQueuedTurn(sessionId, item.serverTurnId).catch(() => undefined);
         }
@@ -9631,7 +10129,15 @@ export function ChatCanvasPage() {
         return false;
       }
     },
-    [submitPrompt, workspaceId, sessionId, setPendingSendQueue, autoDispatchBlockedRef, queryClient],
+    [
+      autoDispatchBlockedRef,
+      completeServerTurnOnce,
+      queryClient,
+      sessionId,
+      setPendingSendQueue,
+      submitPrompt,
+      workspaceId,
+    ],
   );
 
   /** 打断当前回复并立即发送该队列条目。 */
@@ -12332,8 +12838,10 @@ ${detail.text!.trim()}` : detail.text!.trim(),
         <ConversationContent
           className="chat-messages-content chat-outline-lane gap-7 px-0 py-6 sm:py-7"
           onMouseUp={() => {
+            if (isPhoneViewport) return;
             const selected = readTextSelection();
             if (!selected) {
+              selectionSnapshotRef.current = null;
               setSelectionMenu(null);
               return;
             }
@@ -12341,6 +12849,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
               (message) => message.id === selected.source_message_id,
             );
             if (!source) {
+              selectionSnapshotRef.current = null;
               setSelectionMenu(null);
               return;
             }
@@ -12356,13 +12865,15 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 suffixHint: selected.suffix,
               },
             );
-            setSelectionMenu({
+            const nextMenu: TextSelectionMenu = {
               ...selected,
               selected_text: located.selected_text,
               prefix: located.prefix,
               suffix: located.suffix,
               contentMatched: located.contentMatched,
-            });
+            };
+            selectionSnapshotRef.current = nextMenu;
+            setSelectionMenu(nextMenu);
           }}
         >
           {showNewChatWelcome ? null : (
@@ -12394,7 +12905,13 @@ ${detail.text!.trim()}` : detail.text!.trim(),
               ) : null}
               {(() => {
                 // F1-4 / P1-5: cap DOM shells for very long sessions; reveal in steps.
-                const collapseCut =
+                // Never collapse the saved reading anchor message (or its ±2 neighbors).
+                const readingAnchorMessageIndex = readingAnchorMessageId
+                  ? messages.findIndex(
+                      (message) => message.id === readingAnchorMessageId,
+                    )
+                  : -1;
+                const rawCollapseCut =
                   messages.length > historyCollapseThreshold
                     ? Math.max(
                         0,
@@ -12403,10 +12920,21 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                           revealedHistoryCount,
                       )
                     : 0;
+                const collapseCut =
+                  readingAnchorMessageIndex >= 0
+                    ? Math.min(rawCollapseCut, Math.max(0, readingAnchorMessageIndex - 2))
+                    : rawCollapseCut;
                 const visibleMessages =
                   collapseCut > 0 ? messages.slice(collapseCut) : messages;
                 const visibleIds = new Set(visibleMessages.map(message => message.id));
                 const visibleRows = taskRows.filter(row => row.kind === "task-round" || visibleIds.has(row.message.id));
+                const readingAnchorRowIndex = readingAnchorMessageId
+                  ? visibleRows.findIndex(
+                      (row) =>
+                        row.kind !== "task-round" &&
+                        row.message.id === readingAnchorMessageId,
+                    )
+                  : -1;
                 return (
                   <>
                     {collapseCut > 0 ? (
@@ -12451,6 +12979,9 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 const hasActiveVoiceTask = row.tasks.some(
                   (task) => Boolean(task.focusId) || task.playbackStatus === "speaking",
                 );
+                const isNearReadingAnchor =
+                  readingAnchorRowIndex >= 0 &&
+                  Math.abs(messageIndex - readingAnchorRowIndex) <= 2;
                 const { eagerMount, backgroundTrimmed } =
                   computeLazyMessageMountPolicy({
                     isPhoneViewport,
@@ -12461,6 +12992,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                     isMessageInFlight,
                     hasActiveVoiceTask,
                     isEditing: editingMessageId === message.id,
+                    isNearReadingAnchor,
                   });
                 if (message.role === "user")
                   return (
@@ -12749,7 +13281,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
         <ConversationScrollButton portalTarget={scrollButtonHost} />
       </Conversation>
 
-      {selectionMenu ? (
+      {selectionMenu && !isPhoneViewport ? (
         <div
           aria-label={translateUi("划词操作", "Selected text actions")}
           className="chat-selection-menu"
@@ -12920,6 +13452,100 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 {activeTranslationRecord.translatedText}
               </p>
             )}
+          </div>
+        </div>
+      ) : null}
+
+      {selectionMenu && isPhoneViewport ? (
+        <div
+          aria-label={translateUi("划词操作", "Selected text actions")}
+          className="mobile-selection-bar"
+          data-testid="mobile-selection-bar"
+          onPointerDown={(event) => {
+            selectionClearGuardUntilRef.current = Date.now() + 350;
+            event.preventDefault();
+          }}
+          onTouchStart={() => {
+            selectionClearGuardUntilRef.current = Date.now() + 350;
+          }}
+          role="toolbar"
+        >
+          <span className="mobile-selection-bar__preview" title={selectionMenu.selected_text}>
+            {selectionMenu.selected_text}
+          </span>
+          <div className="mobile-selection-bar__actions">
+            <Button
+              onClick={() => {
+                const snap = selectionSnapshotRef.current ?? selectionMenu;
+                if (!snap) return;
+                const quote = `> ${snap.selected_text.replaceAll("\n", "\n> ")}\n\n`;
+                setComposerText((current) => `${current}${current ? "\n\n" : ""}${quote}`);
+                selectionClearGuardUntilRef.current = 0;
+                selectionSnapshotRef.current = null;
+                setSelectionMenu(null);
+                window.getSelection()?.removeAllRanges();
+                window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+              }}
+              onPointerDown={(event) => {
+                selectionClearGuardUntilRef.current = Date.now() + 350;
+                event.preventDefault();
+              }}
+              onTouchStart={() => {
+                selectionClearGuardUntilRef.current = Date.now() + 350;
+              }}
+              size="xs"
+              type="button"
+              variant="secondary"
+            >
+              <MessageSquareQuote className="size-3.5" />
+              {translateUi("追问", "Follow up")}
+            </Button>
+            <Button
+              aria-label={
+                selectionCopy.copied
+                  ? translateUi("划词文本已复制", "Selected text copied")
+                  : translateUi("复制划词文本", "Copy selected text")
+              }
+              onClick={() => {
+                const snap = selectionSnapshotRef.current ?? selectionMenu;
+                if (!snap) return;
+                void selectionCopy.copy(snap.selected_text);
+              }}
+              onPointerDown={(event) => {
+                selectionClearGuardUntilRef.current = Date.now() + 350;
+                event.preventDefault();
+              }}
+              onTouchStart={() => {
+                selectionClearGuardUntilRef.current = Date.now() + 350;
+              }}
+              size="xs"
+              type="button"
+              variant="ghost"
+            >
+              {selectionCopy.copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+              {selectionCopy.copied ? translateUi("已复制", "Copied") : translateUi("复制", "Copy")}
+            </Button>
+            <Button
+              aria-label={translateUi("取消划词", "Cancel selection")}
+              onClick={() => {
+                selectionClearGuardUntilRef.current = 0;
+                selectionSnapshotRef.current = null;
+                setSelectionMenu(null);
+                window.getSelection()?.removeAllRanges();
+              }}
+              onPointerDown={(event) => {
+                selectionClearGuardUntilRef.current = Date.now() + 350;
+                event.preventDefault();
+              }}
+              onTouchStart={() => {
+                selectionClearGuardUntilRef.current = Date.now() + 350;
+              }}
+              size="xs"
+              type="button"
+              variant="ghost"
+            >
+              {translateUi("取消", "Cancel")}
+            </Button>
           </div>
         </div>
       ) : null}
@@ -13871,30 +14497,35 @@ ${detail.text!.trim()}` : detail.text!.trim(),
               }
               onCompositionStart={() => {
                 composerComposingRef.current = true;
-                recentlyClearedSubmissionRef.current = null;
               }}
               onCompositionEnd={(event) => {
                 composerComposingRef.current = false;
                 const recent = recentlyClearedSubmissionRef.current;
                 if (!recent) return;
-                if (Date.now() - recent.clearedAt > 350) {
+                if (Date.now() - recent.clearedAt > RECENTLY_CLEARED_SUBMISSION_GUARD_MS) {
                   recentlyClearedSubmissionRef.current = null;
                   return;
                 }
                 const normalized = event.currentTarget.value.replace(/\r\n?/g, "\n");
+                const trimmed = normalized.trim();
                 if (
-                  normalized === recent.normalizedText ||
-                  normalized.trim() === recent.trimmedText
+                  trimmed.length > 0 &&
+                  (normalized === recent.normalizedText ||
+                    trimmed === recent.trimmedText)
                 ) {
                   event.currentTarget.value = "";
                   setComposerText("");
+                  return;
+                }
+                if (trimmed.length > 0) {
+                  recentlyClearedSubmissionRef.current = null;
                 }
               }}
               onChange={(event) => {
                 const nextValue = event.currentTarget.value;
                 const recent = recentlyClearedSubmissionRef.current;
                 if (recent) {
-                  if (Date.now() - recent.clearedAt > 350) {
+                  if (Date.now() - recent.clearedAt > RECENTLY_CLEARED_SUBMISSION_GUARD_MS) {
                     recentlyClearedSubmissionRef.current = null;
                   } else {
                     const normalized = nextValue.replace(/\r\n?/g, "\n");
@@ -13916,9 +14547,6 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                 setComposerText(nextValue);
               }}
               onKeyDown={(event) => {
-                if (!event.nativeEvent.isComposing) {
-                  recentlyClearedSubmissionRef.current = null;
-                }
                 if (
                   showMentionMenu &&
                   (event.key === "ArrowDown" || event.key === "ArrowUp")

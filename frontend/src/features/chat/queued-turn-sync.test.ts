@@ -101,4 +101,42 @@ describe("mergeServerQueuedTurns", () => {
     expect(merged).toHaveLength(1);
     expect(merged[0].text).toBe("updated text");
   });
+
+  it("filters out server turns already dispatched locally and notifies caller to complete them", () => {
+    const dropped: QueuedTurnRecord[] = [];
+    const dispatchedIds = new Set(["req-already-sent"]);
+
+    const merged = mergeServerQueuedTurns(
+      [],
+      [
+        makeRecord({
+          id: "turn-race-1",
+          client_request_id: "req-already-sent",
+          content: "already sent locally before enqueue finished",
+          payload: { idempotency_key: "chat-stable-1" },
+        }),
+        makeRecord({
+          id: "turn-pending-2",
+          client_request_id: "req-still-queued",
+          content: "still pending",
+          payload: { idempotency_key: "chat-stable-2" },
+        }),
+      ],
+      { workspaceId: "ws-1", sessionId: "sess-1", defaultImageSize: "1024x1024" },
+      {
+        dispatchedClientRequestIds: dispatchedIds,
+        onDroppedDispatchedServerTurn: (record) => dropped.push(record),
+      },
+    );
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({
+      id: "req-still-queued",
+      serverTurnId: "turn-pending-2",
+      idempotencyKey: "chat-stable-2",
+      text: "still pending",
+    });
+    expect(dropped).toHaveLength(1);
+    expect(dropped[0]?.id).toBe("turn-race-1");
+  });
 });

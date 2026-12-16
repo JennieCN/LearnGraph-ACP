@@ -1,5 +1,21 @@
-[data-context-target] { -webkit-touch-callout: none; }
-[data-context-target] :is(input, textarea, select, [contenteditable], [data-native-context-menu], [role="textbox"]) { -webkit-touch-callout: default; }
+[data-context-target]:not([data-native-context-menu]):not([data-message-content]):not(.document-pdf-text-layer) {
+  -webkit-touch-callout: none;
+}
+[data-context-target] :is(
+  input,
+  textarea,
+  select,
+  [contenteditable],
+  [data-native-context-menu],
+  [data-native-context-menu] *,
+  [data-message-content],
+  [data-message-content] *,
+  .document-pdf-text-layer,
+  .document-pdf-text-layer *,
+  [role="textbox"]
+) {
+  -webkit-touch-callout: default;
+}
 .object-menu-anchor { position: fixed; pointer-events: none; visibility: hidden; }
 .object-menu-popover[role="menu"] {
   z-index: 81;
